@@ -7,6 +7,11 @@
 
 #![cfg_attr(not(test), no_std)]
 
+#[cfg(any(test, feature = "aml"))]
+extern crate alloc;
+
+#[cfg(any(test, feature = "aml"))]
+pub mod aml;
 mod iort;
 mod pptt;
 mod tables;
@@ -64,6 +69,8 @@ impl Signature {
     pub const MCFG: Signature = Signature(*b"MCFG");
     pub const PPTT: Signature = Signature(*b"PPTT");
     pub const IORT: Signature = Signature(*b"IORT");
+    pub const DSDT: Signature = Signature(*b"DSDT");
+    pub const SSDT: Signature = Signature(*b"SSDT");
 }
 
 impl fmt::Display for Signature {

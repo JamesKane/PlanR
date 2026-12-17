@@ -122,7 +122,7 @@ I/O, and `qemu-xhci` USB HID keyboard input.
 2. ✅ `lib/regs` (typed MMIO register blocks) and `lib/devtree` (match
    tables, dependency graph, enumeration-order naming, `#$` formats;
    host-tested on `oracle/acpi-corpus`).
-3. AML interpreter (`lib/acpi::aml`): namespace, `_HID`/`_STA`/`_CRS`/
+3. ✅ AML interpreter (`lib/acpi::aml`): namespace, `_HID`/`_STA`/`_CRS`/
    `_PRT`/`_INI`/`_OSC`/power resources/`_S5`/PCC regions, host-tested on
    all 4 sets in `oracle/acpi-corpus` (including Ryzen's 15 SSDTs and
    Orange Pi's DSDT) and fuzzed.

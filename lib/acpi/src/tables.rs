@@ -246,6 +246,52 @@ impl<'a> Fadt<'a> {
         self.0.bytes().get(131).copied().unwrap_or(0) & 0xf
     }
 
+    /// `PM1a` Control register block (for ACPI sleep / S5 power-off):
+    /// `X_PM1a_CNT_BLK` (offset 172) if present and nonzero, else `PM1a_CNT_BLK`
+    /// (offset 64, I/O port).
+    #[must_use]
+    pub fn pm1a_cnt(&self) -> Option<Gas> {
+        let b = self.0.bytes();
+        if let Some(g) = Gas::parse(b, 172)
+            && g.address != 0
+        {
+            return Some(g);
+        }
+        let port = u32_at(b, 64)?;
+        if port == 0 {
+            return None;
+        }
+        Some(Gas {
+            space: AddressSpace::SystemIo,
+            bit_width: 16,
+            bit_offset: 0,
+            access_size: 2,
+            address: u64::from(port),
+        })
+    }
+
+    /// `PM1b` Control register block (optional secondary block for S5 power-off).
+    #[must_use]
+    pub fn pm1b_cnt(&self) -> Option<Gas> {
+        let b = self.0.bytes();
+        if let Some(g) = Gas::parse(b, 184)
+            && g.address != 0
+        {
+            return Some(g);
+        }
+        let port = u32_at(b, 68)?;
+        if port == 0 {
+            return None;
+        }
+        Some(Gas {
+            space: AddressSpace::SystemIo,
+            bit_width: 16,
+            bit_offset: 0,
+            access_size: 2,
+            address: u64::from(port),
+        })
+    }
+
     #[must_use]
     pub fn sdt(&self) -> Sdt<'a> {
         self.0
