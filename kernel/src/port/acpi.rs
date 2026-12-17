@@ -1,8 +1,14 @@
 //! ACPI glue: physical memory access for `lib/acpi`, and the boot report.
 
-use acpi::{Acpi, CacheKind, Error, Iort, IortKind, PhysMem, Pptt, PpttNode, Signature};
-use bootinfo::phys_to_virt;
+use alloc::vec::Vec;
 
+use acpi::aml::{AmlContext, CrsResource, NullHost};
+use acpi::{Acpi, CacheKind, Error, Gas, Iort, IortKind, PhysMem, Pptt, PpttNode, Signature};
+use bootinfo::phys_to_virt;
+use devtree::{BusIdent, Resource};
+
+use crate::port::devmgr;
+use crate::port::lock::SpinLock;
 use crate::port::mm::{self, MapKind};
 use crate::println;
 
@@ -49,6 +55,115 @@ impl core::fmt::Display for Unavailable {
 pub(crate) struct System {
     pub(crate) tables: Acpi<'static, KernelMem>,
     rsdp: u64,
+}
+
+/// Cached S5 power-off info extracted from FADT + AML `\_S5`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct S5Info {
+    pub(crate) pm1a: Option<Gas>,
+    pub(crate) pm1b: Option<Gas>,
+    pub(crate) slp_typa: u8,
+    pub(crate) slp_typb: u8,
+}
+
+static S5_INFO: SpinLock<Option<S5Info>> = SpinLock::new(None);
+static AML_DEVICES: SpinLock<usize> = SpinLock::new(0);
+
+/// Returns cached ACPI S5 power-off parameters if discovered from FADT + AML.
+#[allow(dead_code)]
+pub(crate) fn s5_info() -> Option<S5Info> {
+    *S5_INFO.lock()
+}
+
+/// Loads DSDT + SSDTs into [`AmlContext`], records `\_S5` for power-off, and
+/// populates [`devmgr`] with present ACPI platform devices (`_HID`/`_CRS`).
+pub(crate) fn init_bus(sys: Option<&System>) {
+    let Some(sys) = sys else {
+        return;
+    };
+    let mut ctx = AmlContext::new();
+    if let Some(fadt) = sys.tables.fadt()
+        && let Some(dsdt_phys) = fadt.dsdt()
+        && let Some(hdr) = MEM.read(dsdt_phys, 8)
+    {
+        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if (36..=DUMP_MAX).contains(&len)
+            && let Some(bytes) = MEM.read(dsdt_phys, len)
+        {
+            let _ = ctx.load_table(bytes);
+        }
+    }
+    for t in sys.tables.tables().flatten() {
+        if t.signature() == Signature::SSDT {
+            let _ = ctx.load_table(t.bytes());
+        }
+    }
+
+    let mut host = NullHost;
+    if let Some((slp_typa, slp_typb)) = ctx.s5_sleep_types(&mut host) {
+        let (cnt_a, cnt_b) = sys.tables.fadt().map_or((None, None), |f| (f.pm1a_cnt(), f.pm1b_cnt()));
+        *S5_INFO.lock() = Some(S5Info {
+            pm1a: cnt_a,
+            pm1b: cnt_b,
+            slp_typa,
+            slp_typb,
+        });
+    }
+
+    let root = devmgr::root_id();
+    let mut added = 0usize;
+    for dev in ctx.devices(&mut host) {
+        if !dev.is_present() {
+            continue;
+        }
+        let Some(hid) = dev.hid else {
+            continue;
+        };
+        let mut res = Vec::new();
+        for r in dev.crs {
+            match r {
+                CrsResource::Mmio { base, len, .. } => res.push(Resource::Mmio {
+                    base,
+                    len,
+                    prefetchable: false,
+                }),
+                CrsResource::Io { base, len } => res.push(Resource::IoPort { base, len }),
+                CrsResource::Irq {
+                    gsi, level, active_low, ..
+                } => res.push(Resource::Irq { gsi, level, active_low }),
+                CrsResource::BusRange { .. } | CrsResource::Gpio { .. } | CrsResource::SerialBus { .. } => {}
+            }
+        }
+        devmgr::add_node(
+            root,
+            BusIdent::Acpi {
+                path: dev.path,
+                hid,
+                cid: dev.cid,
+                uid: dev.uid,
+            },
+            res,
+        );
+        added += 1;
+    }
+    *AML_DEVICES.lock() = added;
+    println!(
+        "acpi: AML loaded ({} objects, {added} platform device(s), S5 {})",
+        ctx.len(),
+        if S5_INFO.lock().is_some() { "ready" } else { "none" }
+    );
+}
+
+pub(crate) mod ktests {
+    use crate::port::ktest::TestResult;
+
+    pub(crate) fn aml_bus_enumerated() -> TestResult {
+        if *super::AML_DEVICES.lock() == 0 {
+            return Err("no ACPI platform devices enumerated by AML".into());
+        }
+        Ok(())
+    }
 }
 
 /// Starts every line of a table dump; `xtask acpidump` parses them.

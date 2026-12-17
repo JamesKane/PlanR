@@ -6,7 +6,7 @@
 
 use crate::arch;
 use crate::port::{
-    chan, clock, console, cpu, devmgr, dma, exec, heap, intr, mm, mmu, proc, qlock, syscall, trap, uaccess,
+    acpi, chan, clock, console, cpu, devmgr, dma, exec, heap, intr, mm, mmu, pci, proc, qlock, syscall, trap, uaccess,
 };
 use crate::println;
 
@@ -83,6 +83,14 @@ const TESTS: &[(&str, TestFn)] = &[
     (
         "dma: alloc, sync, and frame recovery",
         dma::ktests::dma_alloc_sync_and_free,
+    ),
+    (
+        "acpi: AML bus enumerates platform devices",
+        acpi::ktests::aml_bus_enumerated,
+    ),
+    (
+        "pci: ECAM discovers QEMU devices",
+        pci::ktests::pci_ecam_discovers_devices,
     ),
     ("exec: programs' memory is freed", exec::ktests::memory_freed),
     ("heap: collections allocate", heap::ktests::collections_work),

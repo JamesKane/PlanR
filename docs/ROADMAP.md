@@ -132,7 +132,7 @@ I/O, and `qemu-xhci` USB HID keyboard input.
 5. ✅ IRQ domains (amd64 MSI/MSI-X + IOAPIC `_PRT`; arm64 GICv3 ITS + LPIs
    with erratum 2941627 + ACPI GED) and DMA broker (coherent/stream/pool,
    direct + bounce, cache maintenance).
-6. ACPI platform bus and PCIe ECAM bus (`MCFG`, multi-window segments,
+6. ✅ ACPI platform bus and PCIe ECAM bus (`MCFG`, multi-window segments,
    BARs, MSI/MSI-X/FLR/PM caps); QEMU `#$` discovery test.
 7. `#S` storage class (`SdQueues`, partition slicing, foreign-disk
    read-only safety rule), `virtio-pci` 1.x transport, and `virtio-blk`

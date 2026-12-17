@@ -20,7 +20,7 @@ use bootinfo::{BootInfo, EntryLevel, RegionKind};
 use port::config::{self, Config, TestMode};
 use port::console::{self, ConsoleSource};
 use port::early::{self, Stage};
-use port::{acpi, clock, cpu, devcons, devmgr, devroot, devrtc, exec, intr, ktest, mm, timer, trap};
+use port::{acpi, clock, cpu, devcons, devmgr, devroot, devrtc, exec, intr, ktest, mm, pci, timer, trap};
 
 /// Marker lines `cargo xtask test` scans the serial log for.
 const OK_MARKER: &str = "kernel: ok";
@@ -134,6 +134,9 @@ extern "C" fn boot_main(info: usize) -> ! {
         ConsoleSource::Default(_) => "default-uart",
     };
     devmgr::init(arch::NAME, cons_kind);
+    acpi::init_bus(acpi.as_ref().ok());
+    pci::init(acpi.as_ref().ok());
+    devmgr::probe_all();
     if interrupts.is_ok() {
         devcons::start_input();
     }

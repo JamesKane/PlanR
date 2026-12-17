@@ -31,6 +31,7 @@ pub(crate) mod lock;
 pub(crate) mod mm;
 pub(crate) mod mmu;
 pub(crate) mod note;
+pub(crate) mod pci;
 pub(crate) mod pgrp;
 pub(crate) mod proc;
 pub(crate) mod qio;

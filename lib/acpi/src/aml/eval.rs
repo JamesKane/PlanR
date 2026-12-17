@@ -1,6 +1,7 @@
 //! Bounded AML bytecode evaluator for `_STA`, `_CRS`, `_HID`, `_CID`, `_UID`,
 //! `_ADR`, `_PRT`, `_S5`, `_INI`, `_OSC`, `_PR0`, `_DEP`, and general methods.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -57,7 +58,7 @@ pub(crate) fn eval_method(
         steps: 0,
         depth: 0,
     };
-    let mut frame = Frame::new(String::from(scope), args);
+    let mut frame = Box::new(Frame::new(String::from(scope), args));
     exec.run_block(&mut frame, body)?;
     Ok(frame.returned.unwrap_or(Value::Integer(0)))
 }
@@ -179,6 +180,147 @@ impl Exec<'_> {
         }
     }
 
+    #[inline(never)]
+    fn eval_buffer(&mut self, frame: &mut Frame, r: &mut Reader<'_>) -> Result<Value, AmlError> {
+        let body = r.pkg_body()?;
+        let mut br = Reader::new(body);
+        let len = self.eval_term(frame, &mut br)?.as_int();
+        let raw = &br.data[br.pos..];
+        let target = usize::try_from(len).unwrap_or(raw.len()).min(1 << 20);
+        let mut buf = raw.to_vec();
+        if buf.len() < target {
+            buf.resize(target, 0);
+        }
+        Ok(Value::Buffer(buf))
+    }
+
+    #[inline(never)]
+    fn eval_package(&mut self, frame: &mut Frame, r: &mut Reader<'_>, var: bool) -> Result<Value, AmlError> {
+        let body = r.pkg_body()?;
+        let mut pr = Reader::new(body);
+        if var {
+            let _ = self.eval_term(frame, &mut pr)?;
+        } else {
+            let _count = pr.u8()?;
+        }
+        let mut items = Vec::new();
+        while pr.remaining() > 0 {
+            if !var
+                && let Some(b) = pr.peek()
+                && is_name_start(b)
+            {
+                let n = pr.name_string()?;
+                let p = self
+                    .ctx
+                    .lookup_path(&frame.scope, &n)
+                    .unwrap_or_else(|| n.resolve_in(&frame.scope));
+                items.push(Value::NameRef(p));
+            } else {
+                items.push(self.eval_term(frame, &mut pr)?);
+            }
+        }
+        Ok(Value::Package(items))
+    }
+
+    #[inline(never)]
+    fn eval_if(&mut self, frame: &mut Frame, r: &mut Reader<'_>) -> Result<Value, AmlError> {
+        let body = r.pkg_body()?;
+        let else_body = if r.peek() == Some(0xa1) {
+            r.pos += 1;
+            Some(r.pkg_body()?)
+        } else {
+            None
+        };
+        let mut ir = Reader::new(body);
+        let cond = self.eval_term(frame, &mut ir)?.as_int() != 0;
+        if cond {
+            self.run_block(frame, &ir.data[ir.pos..])?;
+        } else if let Some(eb) = else_body {
+            self.run_block(frame, eb)?;
+        }
+        Ok(Value::Integer(0))
+    }
+
+    #[inline(never)]
+    fn eval_while(&mut self, frame: &mut Frame, r: &mut Reader<'_>) -> Result<Value, AmlError> {
+        let body = r.pkg_body()?;
+        loop {
+            self.tick()?;
+            let mut wr = Reader::new(body);
+            let cond = self.eval_term(frame, &mut wr)?.as_int() != 0;
+            if !cond {
+                break;
+            }
+            self.run_block(frame, &wr.data[wr.pos..])?;
+            if frame.returned.is_some() {
+                break;
+            }
+            if frame.broke {
+                frame.broke = false;
+                break;
+            }
+            frame.continued = false;
+        }
+        Ok(Value::Integer(0))
+    }
+
+    #[inline(never)]
+    fn eval_binop(&mut self, frame: &mut Frame, r: &mut Reader<'_>, op: u8) -> Result<Value, AmlError> {
+        let a = self.eval_term(frame, r)?.as_int();
+        let b = self.eval_term(frame, r)?.as_int();
+        let t = self.read_target(frame, r)?;
+        let res = match op {
+            0x72 => a.wrapping_add(b),
+            0x74 => a.wrapping_sub(b),
+            0x77 => a.wrapping_mul(b),
+            0x79 => a.wrapping_shl(u32::try_from(b & 63).unwrap_or(0)),
+            0x7a => a.wrapping_shr(u32::try_from(b & 63).unwrap_or(0)),
+            0x7b => a & b,
+            0x7c => !(a & b),
+            0x7d => a | b,
+            0x7e => !(a | b),
+            0x7f => a ^ b,
+            0x85 => a.checked_rem(b).unwrap_or(0),
+            _ => 0,
+        };
+        let val = Value::Integer(res);
+        self.store_target(frame, t, val.clone());
+        Ok(val)
+    }
+
+    #[inline(never)]
+    fn eval_named_or_call(&mut self, frame: &mut Frame, r: &mut Reader<'_>) -> Result<Value, AmlError> {
+        let name = r.name_string()?;
+        let resolved = self
+            .ctx
+            .lookup_path(&frame.scope, &name)
+            .unwrap_or_else(|| name.resolve_in(&frame.scope));
+        let Some(obj) = self.ctx.get(&resolved).cloned() else {
+            self.ctx.record_unresolved(&resolved);
+            return Ok(Value::Integer(0));
+        };
+        match obj {
+            AmlObject::Method {
+                arg_count, scope, body, ..
+            } => {
+                let mut call_args = Vec::with_capacity(usize::from(arg_count));
+                for _ in 0..arg_count {
+                    call_args.push(self.eval_term(frame, r)?);
+                }
+                if self.depth >= MAX_CALL_DEPTH {
+                    return Err(AmlError::DepthExceeded);
+                }
+                self.depth += 1;
+                let mut child = Box::new(Frame::new(scope, &call_args));
+                let res = self.run_block(&mut child, &body);
+                self.depth -= 1;
+                res?;
+                Ok(child.returned.unwrap_or(Value::Integer(0)))
+            }
+            _ => self.read_named(frame, &resolved, r),
+        }
+    }
+
     #[allow(clippy::too_many_lines, clippy::match_same_arms)]
     fn eval_term(&mut self, frame: &mut Frame, r: &mut Reader<'_>) -> Result<Value, AmlError> {
         self.tick()?;
@@ -195,95 +337,26 @@ impl Exec<'_> {
             0x60..=0x67 => Ok(frame.locals[usize::from(op - 0x60)].clone()),
             0x68..=0x6e => Ok(frame.args[usize::from(op - 0x68)].clone()),
             0x08 => {
-                // Local NameOp inside method
                 let name = r.name_string()?;
                 let val = self.eval_term(frame, r)?;
                 self.ctx.insert(name.resolve_in(&frame.scope), AmlObject::Value(val));
                 Ok(Value::Integer(0))
             }
-            0x11 => {
-                // BufferOp
-                let body = r.pkg_body()?;
-                let mut br = Reader::new(body);
-                let len = self.eval_term(frame, &mut br)?.as_int();
-                let raw = &br.data[br.pos..];
-                let target = usize::try_from(len).unwrap_or(raw.len()).min(1 << 20);
-                let mut buf = raw.to_vec();
-                if buf.len() < target {
-                    buf.resize(target, 0);
-                }
-                Ok(Value::Buffer(buf))
-            }
-            0x12 => {
-                // PackageOp
-                let body = r.pkg_body()?;
-                let mut pr = Reader::new(body);
-                let _count = pr.u8()?;
-                let mut items = Vec::new();
-                while pr.remaining() > 0 {
-                    if let Some(b) = pr.peek()
-                        && is_name_start(b)
-                    {
-                        let n = pr.name_string()?;
-                        let p = self
-                            .ctx
-                            .lookup_path(&frame.scope, &n)
-                            .unwrap_or_else(|| n.resolve_in(&frame.scope));
-                        items.push(Value::NameRef(p));
-                    } else {
-                        items.push(self.eval_term(frame, &mut pr)?);
-                    }
-                }
-                Ok(Value::Package(items))
-            }
-            0x13 => {
-                // VarPackageOp
-                let body = r.pkg_body()?;
-                let mut pr = Reader::new(body);
-                let _ = self.eval_term(frame, &mut pr)?;
-                let mut items = Vec::new();
-                while pr.remaining() > 0 {
-                    items.push(self.eval_term(frame, &mut pr)?);
-                }
-                Ok(Value::Package(items))
-            }
+            0x11 => self.eval_buffer(frame, r),
+            0x12 => self.eval_package(frame, r, false),
+            0x13 => self.eval_package(frame, r, true),
             0x70 => {
-                // StoreOp: TermArg SuperName
                 let v = self.eval_term(frame, r)?;
                 let t = self.read_target(frame, r)?;
                 self.store_target(frame, t, v.clone());
                 Ok(v)
             }
             0x71 => {
-                // RefOfOp
                 let _ = self.read_target(frame, r)?;
                 Ok(Value::Integer(0))
             }
-            0x72 | 0x74 | 0x77 | 0x79..=0x7f | 0x85 => {
-                // Binary arithmetic/bitwise with target: op lhs rhs target
-                let a = self.eval_term(frame, r)?.as_int();
-                let b = self.eval_term(frame, r)?.as_int();
-                let t = self.read_target(frame, r)?;
-                let res = match op {
-                    0x72 => a.wrapping_add(b),
-                    0x74 => a.wrapping_sub(b),
-                    0x77 => a.wrapping_mul(b),
-                    0x79 => a.wrapping_shl(u32::try_from(b & 63).unwrap_or(0)),
-                    0x7a => a.wrapping_shr(u32::try_from(b & 63).unwrap_or(0)),
-                    0x7b => a & b,
-                    0x7c => !(a & b),
-                    0x7d => a | b,
-                    0x7e => !(a | b),
-                    0x7f => a ^ b,
-                    0x85 => a.checked_rem(b).unwrap_or(0),
-                    _ => 0,
-                };
-                let val = Value::Integer(res);
-                self.store_target(frame, t, val.clone());
-                Ok(val)
-            }
+            0x72 | 0x74 | 0x77 | 0x79..=0x7f | 0x85 => self.eval_binop(frame, r, op),
             0x73 => {
-                // ConcatenateOp: TermArg TermArg Target
                 let a = self.eval_term(frame, r)?;
                 let b = self.eval_term(frame, r)?;
                 let t = self.read_target(frame, r)?;
@@ -299,7 +372,6 @@ impl Exec<'_> {
                 Ok(val)
             }
             0x75 | 0x76 => {
-                // Increment / Decrement
                 let t = self.read_target(frame, r)?;
                 let cur = self.load_target(frame, &t).as_int();
                 let next = if op == 0x75 {
@@ -312,7 +384,6 @@ impl Exec<'_> {
                 Ok(val)
             }
             0x78 => {
-                // DivideOp: Dividend Divisor Remainder Quotient
                 let a = self.eval_term(frame, r)?.as_int();
                 let b = self.eval_term(frame, r)?.as_int();
                 let rem_t = self.read_target(frame, r)?;
@@ -325,7 +396,6 @@ impl Exec<'_> {
                 Ok(Value::Integer(q))
             }
             0x80 => {
-                // NotOp: Operand Target
                 let a = self.eval_term(frame, r)?.as_int();
                 let t = self.read_target(frame, r)?;
                 let val = Value::Integer(!a);
@@ -333,7 +403,6 @@ impl Exec<'_> {
                 Ok(val)
             }
             0x81 | 0x82 => {
-                // FindSetLeftBit / FindSetRightBit
                 let a = self.eval_term(frame, r)?.as_int();
                 let t = self.read_target(frame, r)?;
                 let res = if a == 0 {
@@ -347,12 +416,8 @@ impl Exec<'_> {
                 self.store_target(frame, t, val.clone());
                 Ok(val)
             }
-            0x83 => {
-                // DerefOfOp
-                self.eval_term(frame, r)
-            }
+            0x83 => self.eval_term(frame, r),
             0x87 => {
-                // SizeOfOp
                 let v = self.eval_term(frame, r)?;
                 let sz = match v {
                     Value::Buffer(b) => b.len() as u64,
@@ -363,7 +428,6 @@ impl Exec<'_> {
                 Ok(Value::Integer(sz))
             }
             0x88 => {
-                // IndexOp: BuffPkgStrObj IndexValue Target
                 let obj = self.eval_term(frame, r)?;
                 let idx = usize::try_from(self.eval_term(frame, r)?.as_int()).unwrap_or(usize::MAX);
                 let t = self.read_target(frame, r)?;
@@ -377,14 +441,12 @@ impl Exec<'_> {
                 Ok(val)
             }
             0x8a..=0x8d | 0x8f => {
-                // CreateDWord/Word/Byte/Bit/QWordField: SourceBuff ByteIdx NameString
                 let _ = self.eval_term(frame, r)?;
                 let _ = self.eval_term(frame, r)?;
                 let _ = r.name_string();
                 Ok(Value::Integer(0))
             }
             0x90 | 0x91 | 0x93..=0x95 => {
-                // Logical / comparison ops
                 let a = self.eval_term(frame, r)?;
                 let b = self.eval_term(frame, r)?;
                 let res = match op {
@@ -398,7 +460,6 @@ impl Exec<'_> {
                 Ok(Value::Integer(if res { u64::MAX } else { 0 }))
             }
             0x92 => {
-                // LNotOp (also prefix for LNotEqual 0x93, LLessEqual 0x94, LGreaterEqual 0x95)
                 if let Some(sub @ 0x93..=0x95) = r.peek() {
                     r.pos += 1;
                     let a = self.eval_term(frame, r)?;
@@ -416,7 +477,6 @@ impl Exec<'_> {
                 }
             }
             0x96 => {
-                // ToBuffer
                 let v = self.eval_term(frame, r)?;
                 let t = self.read_target(frame, r)?;
                 let b = match v {
@@ -430,7 +490,6 @@ impl Exec<'_> {
                 Ok(val)
             }
             0x99 => {
-                // ToInteger
                 let v = self.eval_term(frame, r)?;
                 let t = self.read_target(frame, r)?;
                 let val = Value::Integer(v.as_int());
@@ -438,7 +497,6 @@ impl Exec<'_> {
                 Ok(val)
             }
             0x9e => {
-                // MidOp: Source Index Length Target
                 let src = self.eval_term(frame, r)?;
                 let idx = usize::try_from(self.eval_term(frame, r)?.as_int()).unwrap_or(0);
                 let len = usize::try_from(self.eval_term(frame, r)?.as_int()).unwrap_or(0);
@@ -460,54 +518,14 @@ impl Exec<'_> {
                 self.store_target(frame, t, val.clone());
                 Ok(val)
             }
-            0xa0 => {
-                // IfOp: PkgLength Predicate TermList [ElseOp PkgLength TermList]
-                let body = r.pkg_body()?;
-                let else_body = if r.peek() == Some(0xa1) {
-                    r.pos += 1;
-                    Some(r.pkg_body()?)
-                } else {
-                    None
-                };
-                let mut ir = Reader::new(body);
-                let cond = self.eval_term(frame, &mut ir)?.as_int() != 0;
-                if cond {
-                    self.run_block(frame, &ir.data[ir.pos..])?;
-                } else if let Some(eb) = else_body {
-                    self.run_block(frame, eb)?;
-                }
-                Ok(Value::Integer(0))
-            }
+            0xa0 => self.eval_if(frame, r),
             0xa1 => {
-                // Standalone ElseOp (if skipped earlier)
                 let _ = r.pkg_body()?;
                 Ok(Value::Integer(0))
             }
-            0xa2 => {
-                // WhileOp: PkgLength Predicate TermList
-                let body = r.pkg_body()?;
-                loop {
-                    self.tick()?;
-                    let mut wr = Reader::new(body);
-                    let cond = self.eval_term(frame, &mut wr)?.as_int() != 0;
-                    if !cond {
-                        break;
-                    }
-                    self.run_block(frame, &wr.data[wr.pos..])?;
-                    if frame.returned.is_some() {
-                        break;
-                    }
-                    if frame.broke {
-                        frame.broke = false;
-                        break;
-                    }
-                    frame.continued = false;
-                }
-                Ok(Value::Integer(0))
-            }
-            0xa3 => Ok(Value::Integer(0)), // Noop
+            0xa2 => self.eval_while(frame, r),
+            0xa3 => Ok(Value::Integer(0)),
             0xa4 => {
-                // ReturnOp
                 let v = self.eval_term(frame, r)?;
                 frame.returned = Some(v.clone());
                 Ok(v)
@@ -521,82 +539,51 @@ impl Exec<'_> {
                 Ok(Value::Integer(0))
             }
             0x86 => {
-                // NotifyOp
                 let _ = self.eval_term(frame, r)?;
                 let _ = self.eval_term(frame, r)?;
                 Ok(Value::Integer(0))
             }
-            0x5b => {
-                let ext = r.u8()?;
-                match ext {
-                    0x12 => {
-                        // CondRefOfOp: SuperName Target
-                        let src = self.read_target(frame, r)?;
-                        let dst = self.read_target(frame, r)?;
-                        let exists = match &src {
-                            Target::Named(p) => self.ctx.get(p).is_some(),
-                            Target::Local(_) | Target::Arg(_) => true,
-                            Target::Null => false,
-                        };
-                        if exists {
-                            let v = self.load_target(frame, &src);
-                            self.store_target(frame, dst, v);
-                        }
-                        Ok(Value::Integer(if exists { u64::MAX } else { 0 }))
-                    }
-                    0x21 | 0x22 => {
-                        // Stall / Sleep
-                        let _ = self.eval_term(frame, r)?;
-                        Ok(Value::Integer(0))
-                    }
-                    0x23 => {
-                        // AcquireOp: Mutex Timeout -> 0 (acquired)
-                        let _ = self.read_target(frame, r)?;
-                        let _ = r.u16()?;
-                        Ok(Value::Integer(0))
-                    }
-                    0x27 => {
-                        // ReleaseOp
-                        let _ = self.read_target(frame, r)?;
-                        Ok(Value::Integer(0))
-                    }
-                    0x30 => Ok(Value::Integer(2)), // RevisionOp
-                    _ => Ok(Value::Integer(0)),
-                }
-            }
+            0x5b => self.eval_ext(frame, r),
             b if is_name_start(b) => {
                 r.pos -= 1;
-                let name = r.name_string()?;
-                let resolved = self
-                    .ctx
-                    .lookup_path(&frame.scope, &name)
-                    .unwrap_or_else(|| name.resolve_in(&frame.scope));
-                // Evaluate named object (or invoke method with arguments).
-                let Some(obj) = self.ctx.get(&resolved).cloned() else {
-                    self.ctx.record_unresolved(&resolved);
-                    return Ok(Value::Integer(0));
-                };
-                match obj {
-                    AmlObject::Method {
-                        arg_count, scope, body, ..
-                    } => {
-                        let mut call_args = Vec::with_capacity(usize::from(arg_count));
-                        for _ in 0..arg_count {
-                            call_args.push(self.eval_term(frame, r)?);
-                        }
-                        if self.depth >= MAX_CALL_DEPTH {
-                            return Err(AmlError::DepthExceeded);
-                        }
-                        self.depth += 1;
-                        let mut child = Frame::new(scope, &call_args);
-                        let res = self.run_block(&mut child, &body);
-                        self.depth -= 1;
-                        res?;
-                        Ok(child.returned.unwrap_or(Value::Integer(0)))
-                    }
-                    _ => self.read_named(frame, &resolved, r),
-                }
+                self.eval_named_or_call(frame, r)
             }
+            _ => Ok(Value::Integer(0)),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_ext(&mut self, frame: &mut Frame, r: &mut Reader<'_>) -> Result<Value, AmlError> {
+        let ext = r.u8()?;
+        match ext {
+            0x12 => {
+                let src = self.read_target(frame, r)?;
+                let dst = self.read_target(frame, r)?;
+                let exists = match &src {
+                    Target::Named(p) => self.ctx.get(p).is_some(),
+                    Target::Local(_) | Target::Arg(_) => true,
+                    Target::Null => false,
+                };
+                if exists {
+                    let v = self.load_target(frame, &src);
+                    self.store_target(frame, dst, v);
+                }
+                Ok(Value::Integer(if exists { u64::MAX } else { 0 }))
+            }
+            0x21 | 0x22 => {
+                let _ = self.eval_term(frame, r)?;
+                Ok(Value::Integer(0))
+            }
+            0x23 => {
+                let _ = self.read_target(frame, r)?;
+                let _ = r.u16()?;
+                Ok(Value::Integer(0))
+            }
+            0x27 => {
+                let _ = self.read_target(frame, r)?;
+                Ok(Value::Integer(0))
+            }
+            0x30 => Ok(Value::Integer(2)),
             _ => Ok(Value::Integer(0)),
         }
     }
