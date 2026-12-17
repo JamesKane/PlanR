@@ -145,7 +145,7 @@ I/O, and `qemu-xhci` USB HID keyboard input.
 10. ✅ xHCI host controller (`#u/usb/epN.M`, attaching via PCIe and ACPI
     `PNP0D10`) + user-space `usb/usbd` & `usb/kb` HID keyboard, tested
     with QEMU `qemu-xhci` + `usb-kbd`.
-11. `lib/fat` (read/write FAT32 shared with `xtask`, verified with
+11. ✅ `lib/fat` (read/write FAT32 shared with `xtask`, verified with
     `fsck.vfat`) and `cmd/dossrv` (9P server over `#S/sdX0/esp`).
 12. `gefs` core storage engine (`lib/gefs`): 16 KiB blocks, MetroHash64,
     dual superblocks, arenas & allocation logs, CoW B-epsilon tree,

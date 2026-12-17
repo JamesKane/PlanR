@@ -59,7 +59,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dossrv"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "fat",
+ "ninep",
+ "r",
+]
+
+[[package]]
 name = "elf"
+version = "0.1.0"
+
+[[package]]
+name = "fat"
 version = "0.1.0"
 
 [[package]]
@@ -214,6 +228,7 @@ version = "0.1.0"
 dependencies = [
  "bootarc",
  "elf",
+ "fat",
  "gpt",
  "ksyms",
 ]

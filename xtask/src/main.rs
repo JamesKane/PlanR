@@ -8,7 +8,6 @@ mod arch;
 mod crc32;
 mod demangle;
 mod deps;
-mod fat;
 mod image;
 mod json;
 mod ksyms;
@@ -189,6 +188,7 @@ const USER_PROGRAMS: &[(&str, &[&str])] = &[
     ("awk", &["awk"]),
     ("boot", &["boot"]),
     ("diff", &["diff"]),
+    ("dossrv", &["dossrv"]),
     ("grep", &["grep"]),
     ("init", &["init"]),
     ("mk", &["mk"]),
@@ -684,8 +684,8 @@ fn write_images(built: &[Built], name: &str, config: &str) -> Result<Vec<PathBuf
 
 /// Crates with host unit tests (everything except the bare-metal binaries).
 const HOST_TESTED: &[&str] = &[
-    "ninep", "abi", "acpi", "awk", "bootarc", "bootinfo", "devtree", "diff", "elf", "fbtext", "flate", "frames", "gpt",
-    "grep", "heap", "ksyms", "logring", "mk", "r", "rc", "regexp", "regs", "tar", "uefi", "xtask",
+    "ninep", "abi", "acpi", "awk", "bootarc", "bootinfo", "devtree", "diff", "dossrv", "elf", "fat", "fbtext", "flate",
+    "frames", "gpt", "grep", "heap", "ksyms", "logring", "mk", "r", "rc", "regexp", "regs", "tar", "uefi", "xtask",
 ];
 
 fn with_packages(c: &mut Command, packages: &[&str]) {

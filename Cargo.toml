@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["boot/9boot", "cmd/awk", "cmd/boot", "cmd/cmds", "cmd/diff", "cmd/grep", "cmd/init", "cmd/mk", "cmd/ramfs", "cmd/rc", "cmd/tar", "cmd/utest", "kernel", "lib/9p", "lib/abi", "lib/acpi", "lib/bootarc", "lib/bootinfo", "lib/devtree", "lib/elf", "lib/fbtext", "lib/flate", "lib/frames", "lib/gpt", "lib/heap", "lib/ksyms", "lib/logring", "lib/r", "lib/regexp", "lib/regs", "lib/uefi", "xtask"]
+members = ["boot/9boot", "cmd/awk", "cmd/boot", "cmd/cmds", "cmd/diff", "cmd/dossrv", "cmd/grep", "cmd/init", "cmd/mk", "cmd/ramfs", "cmd/rc", "cmd/tar", "cmd/utest", "kernel", "lib/9p", "lib/abi", "lib/acpi", "lib/bootarc", "lib/bootinfo", "lib/devtree", "lib/elf", "lib/fat", "lib/fbtext", "lib/flate", "lib/frames", "lib/gpt", "lib/heap", "lib/ksyms", "lib/logring", "lib/r", "lib/regexp", "lib/regs", "lib/uefi", "xtask"]
 # Plan R crates build for their own targets via `cargo xtask`; a bare
 # `cargo build` at the root builds only the host tool.
 default-members = ["xtask"]
@@ -72,4 +72,8 @@ strip = "debuginfo"
 [profile.dev.package.grep]
 strip = "debuginfo"
 [profile.release.package.grep]
+strip = "debuginfo"
+[profile.dev.package.dossrv]
+strip = "debuginfo"
+[profile.release.package.dossrv]
 strip = "debuginfo"

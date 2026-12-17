@@ -1,0 +1,8 @@
+//! Links `dossrv` with libr's script.
+
+fn main() {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo");
+    println!("cargo:rustc-link-arg-bins=-T{dir}/../../lib/r/user.ld");
+    println!("cargo:rustc-link-arg-bins=-zmax-page-size=4096");
+    println!("cargo:rerun-if-changed=../../lib/r/user.ld");
+}

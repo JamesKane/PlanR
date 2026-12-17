@@ -41,9 +41,23 @@ check '#r' test -e '#r/rtc'
 ramfs
 check /tmp eval '>/tmp/test-run echo started && ~ `{cat /tmp/test-run} started && rm /tmp/test-run'
 check /dev/sd eval 'disk/parts /dev/sdF0 && test -e /dev/sdF0/esp && disk/gpt /dev/sdF0/data | grep -s esp'
+fn checkdos {
+	mkdir -p /tmp/esp
+	if(! dossrv -f /dev/sdF0/esp -m /tmp/esp)
+		status=dossrv
+	if not {
+		ok=()
+		if(grep -s test /tmp/esp/planr/plan9.ini && echo hello-dossrv >/tmp/esp/planr/dostest.txt && ~ `{cat /tmp/esp/planr/dostest.txt} hello-dossrv && rm /tmp/esp/planr/dostest.txt)
+			ok=1
+		unmount /tmp/esp
+		~ $#ok 1
+	}
+}
+check dossrv checkdos
 fn checkusb {
-	usb/kb -t || return fail
-	if(test -e /dev/usb/ep1.0)
+	if(! usb/kb -t)
+		status=usbkb
+	if not if(test -e /dev/usb/ep1.0)
 		usb/usbd -l | grep -s 03/01/01
 	if not
 		status=''

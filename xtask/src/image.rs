@@ -2,10 +2,10 @@
 
 use std::path::Path;
 
+use fat::{Dir, Volume};
 use gpt::{Guid, Partition, SECTOR};
 
 use crate::arch::Arch;
-use crate::fat::{self, Dir};
 
 /// Whole-disk size. Generous for an ESP; the file is mostly zeros.
 const DISK_BYTES: u64 = 64 << 20;
@@ -44,7 +44,7 @@ pub(crate) fn write(arch: Arch, c: &Contents<'_>, out: &Path) -> Result<(), Stri
         attrs: 0,
         name: String::from("Plan R ESP"),
     };
-    let vol = fat::Volume {
+    let vol = Volume {
         sectors: u32::try_from(last - ESP_FIRST_LBA + 1).map_err(|_| "ESP too large")?,
         hidden: u32::try_from(ESP_FIRST_LBA).expect("small"),
         label: "PLANR ESP",

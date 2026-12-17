@@ -1,0 +1,10 @@
+[package]
+name = "fat"
+description = "Read/write FAT32 file system library and ESP image builder (no_std + alloc)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

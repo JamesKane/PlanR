@@ -1,0 +1,29 @@
+[package]
+name = "dossrv"
+description = "FAT32 9P2000 file server (Plan 9 dossrv)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+autobins = false
+
+[lib]
+bench = false
+
+[[bin]]
+name = "dossrv"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../../lib/abi" }
+fat = { path = "../../lib/fat" }
+ninep = { path = "../../lib/9p", features = ["server"] }
+r = { path = "../../lib/r" }
+
+[dev-dependencies]
+ninep = { path = "../../lib/9p", features = ["server", "client"] }
+
+[lints]
+workspace = true
