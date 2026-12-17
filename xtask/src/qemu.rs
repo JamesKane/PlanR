@@ -48,6 +48,8 @@ pub(crate) struct Machine {
     pub(crate) cpus: u32,
     /// Let the guest reset itself; otherwise a reset exits QEMU.
     pub(crate) reboot: bool,
+    /// Attach a secondary scratch `NVMe` disk (`sdN0`).
+    pub(crate) nvme: bool,
 }
 
 fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Command, String> {
@@ -75,6 +77,15 @@ fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Comm
     c.arg("-drive")
         .arg(format!("if=none,id=disk,format=raw,file={}", img.display()));
     c.args(["-device", "virtio-blk-pci,drive=disk"]);
+    if m.nvme {
+        let nvme_img = dir.join("nvme-scratch.img");
+        let f = std::fs::File::create(&nvme_img).map_err(|e| format!("creating {}: {e}", nvme_img.display()))?;
+        f.set_len(4 << 20)
+            .map_err(|e| format!("sizing {}: {e}", nvme_img.display()))?;
+        c.arg("-drive")
+            .arg(format!("if=none,id=nvme0,format=raw,file={}", nvme_img.display()));
+        c.args(["-device", "nvme,drive=nvme0,serial=planr-nvme"]);
+    }
     if !m.reboot {
         c.arg("-no-reboot");
     }
@@ -85,6 +96,7 @@ pub(crate) fn run_interactive(arch: Arch, img: &Path, gui: bool) -> Result<(), S
     let m = Machine {
         cpus: CPUS,
         reboot: true,
+        nvme: false,
     };
     let mut c = command(arch, &arch.profiles()[0], img, m)?;
     // mon:stdio multiplexes the monitor onto the console: Ctrl-A X quits.

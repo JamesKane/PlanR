@@ -379,6 +379,13 @@ struct BootTest {
 const FOUR_CPUS: qemu::Machine = qemu::Machine {
     cpus: qemu::CPUS,
     reboot: false,
+    nvme: false,
+};
+
+const FOUR_CPUS_STORAGE: qemu::Machine = qemu::Machine {
+    cpus: qemu::CPUS,
+    reboot: false,
+    nvme: true,
 };
 
 /// What the kernel prints when init, having run every test program,
@@ -479,10 +486,10 @@ const BOOT_TESTS: &[BootTest] = &[
     BootTest {
         name: "boot",
         config: "# Plan R test image\ntest=1\n",
-        expect: Expect::Ok(&[INIT_OK]),
+        expect: Expect::Ok(&[INIT_OK, "sd: nvme read, write, flush, and reset: ok"]),
         every_profile: true,
         only: None,
-        machine: FOUR_CPUS,
+        machine: FOUR_CPUS_STORAGE,
         input: &[],
     },
     // Console input, and a real boot: boot, init, termrc and the
@@ -515,7 +522,11 @@ const BOOT_TESTS: &[BootTest] = &[
         expect: Expect::Ok(&[INIT_OK]),
         every_profile: false,
         only: None,
-        machine: qemu::Machine { cpus: 1, reboot: false },
+        machine: qemu::Machine {
+            cpus: 1,
+            reboot: false,
+            nvme: false,
+        },
         input: &[],
     },
     // The amd64 fallbacks KVM would otherwise hide: xAPIC registers in
@@ -584,7 +595,11 @@ const BOOT_TESTS: &[BootTest] = &[
         ]),
         every_profile: false,
         only: None,
-        machine: qemu::Machine { cpus: 1, reboot: false },
+        machine: qemu::Machine {
+            cpus: 1,
+            reboot: false,
+            nvme: false,
+        },
         input: &[],
     },
     // The table dump `cargo xtask acpidump` captures the corpus with.
@@ -610,7 +625,11 @@ const BOOT_TESTS: &[BootTest] = &[
         ]),
         every_profile: false,
         only: None,
-        machine: qemu::Machine { cpus: 1, reboot: true },
+        machine: qemu::Machine {
+            cpus: 1,
+            reboot: true,
+            nvme: false,
+        },
         input: &[],
     },
 ];

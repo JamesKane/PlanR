@@ -229,7 +229,7 @@ impl SdUnit {
         out
     }
 
-    fn write_ctl(&self, cmd: &str) -> Result<()> {
+    pub(crate) fn write_ctl(&self, cmd: &str) -> Result<()> {
         let words: Vec<&str> = cmd.split_ascii_whitespace().collect();
         match words.as_slice() {
             ["rw"] => {

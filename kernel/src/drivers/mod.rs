@@ -2,6 +2,7 @@
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod hpet;
+pub(crate) mod nvme;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod pit;
 pub(crate) mod pl011;

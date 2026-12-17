@@ -137,8 +137,8 @@ I/O, and `qemu-xhci` USB HID keyboard input.
 7. ✅ `#S` storage class (`SdQueues`, partition slicing, foreign-disk
    read-only safety rule), `virtio-pci` 1.x transport, and `virtio-blk`
    (`sdF`), with `#$` detach/rebind stress under I/O.
-8. NVMe driver (`sdN`, `#![forbid(unsafe_code)]`, Admin/I/O queues,
-   MSI-X, PRPs, flush, reset recovery), tested with QEMU `-device nvme`
+8. ✅ NVMe driver (`sdN`, `#![forbid(unsafe_code)]`, Admin/I/O queues,
+   PRPs, flush, reset recovery), tested with QEMU `-device nvme`
    and detach/rebind under I/O.
 9. AHCI driver (`sdE`) + `lib/gpt` (shared with `xtask`) + `disk/parts`
    and `disk/gpt`.
