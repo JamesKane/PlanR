@@ -140,7 +140,7 @@ I/O, and `qemu-xhci` USB HID keyboard input.
 8. ✅ NVMe driver (`sdN`, `#![forbid(unsafe_code)]`, Admin/I/O queues,
    PRPs, flush, reset recovery), tested with QEMU `-device nvme`
    and detach/rebind under I/O.
-9. AHCI driver (`sdE`) + `lib/gpt` (shared with `xtask`) + `disk/parts`
+9. ✅ AHCI driver (`sdE`) + `lib/gpt` (shared with `xtask`) + `disk/parts`
    and `disk/gpt`.
 10. xHCI host controller (`#u/usb/epN.M`, attaching via PCIe and ACPI
     `PNP0D10`) + user-space `usb/usbd` & `usb/kb` HID keyboard, tested

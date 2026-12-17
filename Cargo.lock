@@ -39,6 +39,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "flate",
+ "gpt",
  "r",
  "regexp",
 ]
@@ -72,6 +73,13 @@ version = "0.1.0"
 [[package]]
 name = "frames"
 version = "0.1.0"
+
+[[package]]
+name = "gpt"
+version = "0.1.0"
+dependencies = [
+ "flate",
+]
 
 [[package]]
 name = "grep"
@@ -206,5 +214,6 @@ version = "0.1.0"
 dependencies = [
  "bootarc",
  "elf",
+ "gpt",
  "ksyms",
 ]

@@ -50,6 +50,8 @@ pub(crate) struct Machine {
     pub(crate) reboot: bool,
     /// Attach a secondary scratch `NVMe` disk (`sdN0`).
     pub(crate) nvme: bool,
+    /// Attach a secondary scratch AHCI SATA disk (`sdE0`).
+    pub(crate) ahci: bool,
 }
 
 fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Command, String> {
@@ -86,6 +88,24 @@ fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Comm
             .arg(format!("if=none,id=nvme0,format=raw,file={}", nvme_img.display()));
         c.args(["-device", "nvme,drive=nvme0,serial=planr-nvme"]);
     }
+    if m.ahci {
+        let sata_img = dir.join("ahci-scratch.img");
+        let f = std::fs::File::create(&sata_img).map_err(|e| format!("creating {}: {e}", sata_img.display()))?;
+        f.set_len(4 << 20)
+            .map_err(|e| format!("sizing {}: {e}", sata_img.display()))?;
+        c.arg("-drive")
+            .arg(format!("if=none,id=sata0,format=raw,file={}", sata_img.display()));
+        match arch {
+            Arch::Amd64 => {
+                // Q35 includes an ICH9 AHCI controller at 00:1f.2 with bus ide.0..5.
+                c.args(["-device", "ide-hd,drive=sata0,bus=ide.0"]);
+            }
+            Arch::Arm64 => {
+                c.args(["-device", "ich9-ahci,id=ahci0"]);
+                c.args(["-device", "ide-hd,drive=sata0,bus=ahci0.0"]);
+            }
+        }
+    }
     if !m.reboot {
         c.arg("-no-reboot");
     }
@@ -97,6 +117,7 @@ pub(crate) fn run_interactive(arch: Arch, img: &Path, gui: bool) -> Result<(), S
         cpus: CPUS,
         reboot: true,
         nvme: false,
+        ahci: false,
     };
     let mut c = command(arch, &arch.profiles()[0], img, m)?;
     // mon:stdio multiplexes the monitor onto the console: Ctrl-A X quits.

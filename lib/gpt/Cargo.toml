@@ -1,0 +1,13 @@
+[package]
+name = "gpt"
+description = "GUID Partition Table parser and writer (no_std + alloc)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+flate = { path = "../flate" }
+
+[lints]
+workspace = true

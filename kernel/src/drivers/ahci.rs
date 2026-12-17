@@ -1,0 +1,481 @@
+//! AHCI SATA block storage driver (`#![forbid(unsafe_code)]`), registered on
+//! `#S` with 9front's controller letter `sdE` (`sdE0`, `sdE1`, …).
+
+#![forbid(unsafe_code)]
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{Ordering, fence};
+
+use devtree::{DriverSpec, MatchEntry, Naming, PciMatch, Rank};
+use regs::{MmioSpace as _, reg_block};
+
+use crate::port::devmgr::{self, AttachCx, DriverBinding, StopCx};
+use crate::port::devsd::{self, SdDevice};
+use crate::port::dma::{DmaBuf, KernelMmio};
+use crate::port::error::Result;
+use crate::port::lock::SpinLock;
+use crate::port::pci;
+
+reg_block! {
+    /// AHCI HBA generic host control registers (ABAR / BAR5).
+    pub(crate) struct HbaRegs {
+        ro 0x00 => cap: u32,
+        rw 0x04 => ghc: u32,
+        rw 0x08 => is:  u32,
+        ro 0x0c => pi:  u32,
+        ro 0x10 => vs:  u32,
+    }
+}
+
+const GHC_AE: u32 = 1 << 31;
+const GHC_IE: u32 = 1 << 1;
+
+const PORT_BASE: usize = 0x100;
+const PORT_STRIDE: usize = 0x80;
+
+const P_CLB: usize = 0x00;
+const P_CLBU: usize = 0x04;
+const P_FB: usize = 0x08;
+const P_FBU: usize = 0x0c;
+const P_IS: usize = 0x10;
+const P_IE: usize = 0x14;
+const P_CMD: usize = 0x18;
+const P_TFD: usize = 0x20;
+const P_SIG: usize = 0x24;
+const P_SSTS: usize = 0x28;
+const P_SERR: usize = 0x30;
+const P_CI: usize = 0x38;
+
+const P_CMD_ST: u32 = 1 << 0;
+const P_CMD_SUD: u32 = 1 << 1;
+const P_CMD_POD: u32 = 1 << 2;
+const P_CMD_FRE: u32 = 1 << 4;
+const P_CMD_FR: u32 = 1 << 14;
+const P_CMD_CR: u32 = 1 << 15;
+
+const P_TFD_ERR: u32 = 1 << 0;
+const P_TFD_DRQ: u32 = 1 << 3;
+const P_TFD_BSY: u32 = 1 << 7;
+
+const SATA_SIG_ATA: u32 = 0x0000_0101;
+const FIS_TYPE_REG_H2D: u8 = 0x27;
+
+const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
+const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
+const ATA_CMD_FLUSH_EXT: u8 = 0xea;
+const ATA_CMD_IDENTIFY: u8 = 0xec;
+
+const CL_OFF: usize = 0x000;
+const FB_OFF: usize = 0x400;
+const CT_OFF: usize = 0x500;
+const MAX_XFER: usize = 64 * 1024; // 128 sectors per DMA command
+
+struct PortInner {
+    hba: Arc<HbaRegs<KernelMmio>>,
+    port: usize,
+    mem: DmaBuf,
+    io_buf: DmaBuf,
+}
+
+impl PortInner {
+    fn pread(&self, reg: usize) -> Result<u32> {
+        self.hba
+            .mmio()
+            .read32(PORT_BASE + self.port * PORT_STRIDE + reg)
+            .map_err(|_| "ahci port read failed".into())
+    }
+
+    fn pwrite(&self, reg: usize, val: u32) -> Result<()> {
+        self.hba
+            .mmio()
+            .write32(PORT_BASE + self.port * PORT_STRIDE + reg, val)
+            .map_err(|_| "ahci port write failed".into())
+    }
+
+    fn stop_cmd(&self) -> Result<()> {
+        let mut cmd = self.pread(P_CMD)?;
+        cmd &= !(P_CMD_ST | P_CMD_FRE);
+        self.pwrite(P_CMD, cmd)?;
+        for _ in 0..5_000_000u32 {
+            let cur = self.pread(P_CMD)?;
+            if cur & (P_CMD_CR | P_CMD_FR) == 0 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err("ahci port stop timeout".into())
+    }
+
+    fn start_cmd(&self) -> Result<()> {
+        for _ in 0..5_000_000u32 {
+            if self.pread(P_CMD)? & P_CMD_CR == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let cmd = self.pread(P_CMD)?;
+        self.pwrite(P_CMD, cmd | P_CMD_SUD | P_CMD_POD | P_CMD_FRE | P_CMD_ST)
+    }
+
+    fn exec(&mut self, ata_cmd: u8, lba: u64, count: u16, data_len: usize, is_write: bool) -> Result<()> {
+        // Wait for port idle (BSY=0, DRQ=0).
+        for _ in 0..5_000_000u32 {
+            if self.pread(P_TFD)? & (P_TFD_BSY | P_TFD_DRQ) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+
+        // Clear pending interrupt & error bits.
+        self.pwrite(P_IS, 0xffff_ffff)?;
+        self.pwrite(P_SERR, 0xffff_ffff)?;
+
+        let ct_phys = self.mem.phys() + CT_OFF as u64;
+        let data_phys = self.io_buf.phys();
+        let prdtl: u16 = u16::from(data_len > 0);
+
+        let mem = self.mem.as_mut_slice();
+        // Zero command header slot 0 and command table.
+        mem[CL_OFF..CL_OFF + 32].fill(0);
+        mem[CT_OFF..CT_OFF + 256].fill(0);
+
+        // Command header (slot 0): CFL=5 dwords (20-byte H2D FIS), W bit, PRDTL.
+        let flags = 5u32 | (if is_write { 1 << 6 } else { 0 }) | (u32::from(prdtl) << 16);
+        mem[CL_OFF..CL_OFF + 4].copy_from_slice(&flags.to_le_bytes());
+        #[allow(clippy::cast_possible_truncation)]
+        mem[CL_OFF + 8..CL_OFF + 12].copy_from_slice(&(ct_phys as u32).to_le_bytes());
+        #[allow(clippy::cast_possible_truncation)]
+        mem[CL_OFF + 12..CL_OFF + 16].copy_from_slice(&((ct_phys >> 32) as u32).to_le_bytes());
+
+        // H2D Register FIS at CT_OFF.
+        let fis = &mut mem[CT_OFF..CT_OFF + 20];
+        fis[0] = FIS_TYPE_REG_H2D;
+        fis[1] = 0x80; // Command register update
+        fis[2] = ata_cmd;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            fis[4] = lba as u8;
+            fis[5] = (lba >> 8) as u8;
+            fis[6] = (lba >> 16) as u8;
+            fis[7] = if ata_cmd == ATA_CMD_IDENTIFY { 0 } else { 1 << 6 };
+            fis[8] = (lba >> 24) as u8;
+            fis[9] = (lba >> 32) as u8;
+            fis[10] = (lba >> 40) as u8;
+            fis[12] = count as u8;
+            fis[13] = (count >> 8) as u8;
+        }
+
+        // Single PRDT entry at CT_OFF + 0x80 (up to 64 KiB contiguous DmaBuf).
+        if data_len > 0 {
+            let prdt = &mut mem[CT_OFF + 0x80..CT_OFF + 0x90];
+            #[allow(clippy::cast_possible_truncation)]
+            prdt[0..4].copy_from_slice(&(data_phys as u32).to_le_bytes());
+            #[allow(clippy::cast_possible_truncation)]
+            prdt[4..8].copy_from_slice(&((data_phys >> 32) as u32).to_le_bytes());
+            #[allow(clippy::cast_possible_truncation)]
+            let dbc = (data_len - 1) as u32;
+            prdt[12..16].copy_from_slice(&dbc.to_le_bytes());
+        }
+
+        self.mem.sync_for_device();
+        self.io_buf.sync_for_device();
+        fence(Ordering::SeqCst);
+
+        self.pwrite(P_CI, 1)?;
+        for _ in 0..50_000_000u32 {
+            let ci = self.pread(P_CI)?;
+            let is = self.pread(P_IS)?;
+            if is & (1 << 30) != 0 {
+                // Task file error status
+                let _ = self.pwrite(P_IS, is);
+                return Err("ahci task file error".into());
+            }
+            if ci & 1 == 0 {
+                let _ = self.pwrite(P_IS, is);
+                if self.pread(P_TFD)? & P_TFD_ERR != 0 {
+                    return Err("ahci command error".into());
+                }
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err("ahci command timed out".into())
+    }
+}
+
+struct AhciDev {
+    sectors: u64,
+    model: String,
+    inner: SpinLock<Option<PortInner>>,
+}
+
+impl SdDevice for AhciDev {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        if !buf.len().is_multiple_of(512) {
+            return Err("unaligned ahci read".into());
+        }
+        let mut guard = self.inner.lock();
+        let inner = guard.as_mut().ok_or("ahci detached")?;
+        let mut off = 0usize;
+        while off < buf.len() {
+            let take = (buf.len() - off).min(MAX_XFER);
+            #[allow(clippy::cast_possible_truncation)]
+            let count = (take / 512) as u16;
+            let cur_lba = lba + (off / 512) as u64;
+            inner.exec(ATA_CMD_READ_DMA_EXT, cur_lba, count, take, false)?;
+            inner.io_buf.sync_for_cpu();
+            buf[off..off + take].copy_from_slice(&inner.io_buf.as_slice()[..take]);
+            off += take;
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&self, lba: u64, buf: &[u8]) -> Result<()> {
+        if !buf.len().is_multiple_of(512) {
+            return Err("unaligned ahci write".into());
+        }
+        let mut guard = self.inner.lock();
+        let inner = guard.as_mut().ok_or("ahci detached")?;
+        let mut off = 0usize;
+        while off < buf.len() {
+            let take = (buf.len() - off).min(MAX_XFER);
+            #[allow(clippy::cast_possible_truncation)]
+            let count = (take / 512) as u16;
+            let cur_lba = lba + (off / 512) as u64;
+            inner.io_buf.as_mut_slice()[..take].copy_from_slice(&buf[off..off + take]);
+            inner.exec(ATA_CMD_WRITE_DMA_EXT, cur_lba, count, take, true)?;
+            off += take;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        let mut guard = self.inner.lock();
+        let inner = guard.as_mut().ok_or("ahci detached")?;
+        inner.exec(ATA_CMD_FLUSH_EXT, 0, 0, 0, false)
+    }
+}
+
+struct AhciBinding {
+    units: Vec<(String, Arc<AhciDev>)>,
+    hba: Option<Arc<HbaRegs<KernelMmio>>>,
+}
+
+impl DriverBinding for AhciBinding {
+    fn stop(&mut self, _cx: &mut StopCx) {
+        for (name, dev) in self.units.drain(..) {
+            devsd::unregister_unit(&name);
+            if let Some(inner) = dev.inner.lock().take() {
+                let _ = inner.stop_cmd();
+            }
+        }
+        self.hba = None;
+    }
+}
+
+fn parse_identify(id: &[u8]) -> (u64, String) {
+    let word = |w: usize| u16::from_le_bytes([id[w * 2], id[w * 2 + 1]]);
+    let lba48 = u64::from(word(100))
+        | (u64::from(word(101)) << 16)
+        | (u64::from(word(102)) << 32)
+        | (u64::from(word(103)) << 48);
+    let sectors = if lba48 > 0 {
+        lba48
+    } else {
+        u64::from(word(60)) | (u64::from(word(61)) << 16)
+    };
+    let mut model = Vec::with_capacity(40);
+    for w in 27..47 {
+        let v = word(w);
+        model.push((v >> 8) as u8);
+        #[allow(clippy::cast_possible_truncation)]
+        model.push(v as u8);
+    }
+    let s = core::str::from_utf8(&model).unwrap_or("sata").trim();
+    let model = if s.is_empty() {
+        String::from("sata")
+    } else {
+        String::from(s)
+    };
+    (sectors, model)
+}
+
+fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
+    let pdev = pci::device(cx.id)?;
+    pci::enable_bus_master(pdev.addr, true);
+
+    let abar = pdev
+        .bars
+        .iter()
+        .find(|b| b.index == 5 && !b.is_io && b.base != 0)
+        .ok_or("ahci missing BAR5 (ABAR)")?;
+    let mmio_size = usize::try_from(abar.size.clamp(0x1100, 0x1_0000)).map_err(|_| "ahci BAR5 size")?;
+    let hba = Arc::new(HbaRegs::new(KernelMmio::map(Some(cx.id), abar.base, mmio_size)?));
+
+    // Enable AHCI mode and disable global HBA interrupts (polling mode).
+    let ghc = hba.ghc().read(hba.mmio()).map_err(|_| "ahci ghc read")?;
+    hba.ghc()
+        .write(hba.mmio(), (ghc | GHC_AE) & !GHC_IE)
+        .map_err(|_| "ahci ghc write")?;
+    let pi = hba.pi().read(hba.mmio()).map_err(|_| "ahci pi read")?;
+
+    let mut units = Vec::new();
+    for port in 0..32usize {
+        if pi & (1 << port) == 0 {
+            continue;
+        }
+        let pbase = PORT_BASE + port * PORT_STRIDE;
+        let ssts = hba.mmio().read32(pbase + P_SSTS).unwrap_or(0);
+        if (ssts & 0x0f) != 3 || ((ssts >> 8) & 0x0f) != 1 {
+            continue;
+        }
+
+        let mem = DmaBuf::alloc(Some(cx.id), 4096)?;
+        let io_buf = DmaBuf::alloc(Some(cx.id), MAX_XFER)?;
+        let mut inner = PortInner {
+            hba: Arc::clone(&hba),
+            port,
+            mem,
+            io_buf,
+        };
+        inner.stop_cmd()?;
+        inner.pwrite(P_IE, 0)?;
+        let cl_phys = inner.mem.phys() + CL_OFF as u64;
+        let fb_phys = inner.mem.phys() + FB_OFF as u64;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            inner.pwrite(P_CLB, cl_phys as u32)?;
+            inner.pwrite(P_CLBU, (cl_phys >> 32) as u32)?;
+            inner.pwrite(P_FB, fb_phys as u32)?;
+            inner.pwrite(P_FBU, (fb_phys >> 32) as u32)?;
+        }
+        inner.pwrite(P_SERR, 0xffff_ffff)?;
+        inner.pwrite(P_IS, 0xffff_ffff)?;
+        inner.start_cmd()?;
+
+        // On firmware that did not initialize AHCI (e.g. arm64 UEFI), P_SIG
+        // stays 0xffff_ffff until FRE triggers the initial D2H Register FIS.
+        let mut sig = inner.pread(P_SIG).unwrap_or(0);
+        for _ in 0..100_000u32 {
+            if sig != 0xffff_ffff && sig != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+            sig = inner.pread(P_SIG).unwrap_or(0);
+        }
+        if sig != SATA_SIG_ATA {
+            let _ = inner.stop_cmd();
+            continue;
+        }
+
+        inner.exec(ATA_CMD_IDENTIFY, 0, 0, 512, false)?;
+        inner.io_buf.sync_for_cpu();
+        let (sectors, model) = parse_identify(&inner.io_buf.as_slice()[..512]);
+        if sectors == 0 {
+            let _ = inner.stop_cmd();
+            continue;
+        }
+
+        let dev = Arc::new(AhciDev {
+            sectors,
+            model,
+            inner: SpinLock::new(Some(inner)),
+        });
+        let sd_name = format!("{}{}", cx.unit_name, units.len());
+        let _gate = devsd::register_unit(&sd_name, dev.clone());
+        units.push((sd_name, dev));
+    }
+
+    Ok(Box::new(AhciBinding { units, hba: Some(hba) }))
+}
+
+const SPEC: DriverSpec = DriverSpec {
+    name: "ahci",
+    naming: Naming::SdLetter(b'E'),
+    matches: &[MatchEntry::Pci(PciMatch::class(0x01_06_01).with_rank(Rank::Default))],
+    user_tier: false,
+};
+
+/// Registers the AHCI SATA driver with [`devmgr`].
+pub(crate) fn register() {
+    devmgr::register_driver(SPEC, attach);
+}
+
+pub(crate) mod ktests {
+    use alloc::vec;
+
+    use crate::port::{
+        devmgr, devsd,
+        ktest::{Fail, TestResult},
+        pci,
+    };
+
+    pub(crate) fn ahci_rw_flush_and_reset() -> TestResult {
+        let Some(gate) = devsd::get_unit("sdE0") else {
+            return Err(Fail::Skipped("no AHCI SATA drive"));
+        };
+        let mut orig = vec![0u8; 4096];
+        let mut pattern = vec![0u8; 4096];
+        for (i, b) in pattern.iter_mut().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *b = ((i * 17) ^ 0x5a) as u8;
+            }
+        }
+        let mut readback = vec![0u8; 4096];
+        {
+            let unit = gate.enter().map_err(|_| "sdE0 gate closed")?;
+            let off = 32 * 512;
+            unit.read_range(0, unit.sectors, off, &mut orig)
+                .map_err(|_| "sdE0 read failed")?;
+            let _ = unit.write_ctl("rw");
+            unit.write_range(0, unit.sectors, off, &pattern)
+                .map_err(|_| "sdE0 write failed")?;
+            unit.dev.flush().map_err(|_| "sdE0 flush failed")?;
+            unit.read_range(0, unit.sectors, off, &mut readback)
+                .map_err(|_| "sdE0 readback failed")?;
+            if readback != pattern {
+                return Err("sdE0 readback mismatch".into());
+            }
+            unit.write_range(0, unit.sectors, off, &orig)
+                .map_err(|_| "sdE0 restore failed")?;
+            unit.dev.flush().map_err(|_| "sdE0 restore flush failed")?;
+        }
+
+        let ahci_id = pci::all_devices()
+            .into_iter()
+            .find(|d| d.class == 0x01_06_01)
+            .map(|d| d.id)
+            .ok_or("ahci PCI node not found")?;
+        for _ in 0..2 {
+            devmgr::reset(ahci_id).map_err(|_| "ahci reset failed")?;
+        }
+        if gate.enter().is_ok() {
+            return Err("old sdE0 gate still open after reset".into());
+        }
+        drop(gate);
+
+        let gate2 = devsd::get_unit("sdE0").ok_or("sdE0 missing after reset")?;
+        let unit2 = gate2.enter().map_err(|_| "sdE0 gate closed after reset")?;
+        readback.fill(0);
+        unit2
+            .read_range(0, unit2.sectors, 32 * 512, &mut readback)
+            .map_err(|_| "sdE0 post-reset read failed")?;
+        if readback != orig {
+            return Err("sdE0 post-reset read mismatch".into());
+        }
+        Ok(())
+    }
+}

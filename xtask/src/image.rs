@@ -2,9 +2,10 @@
 
 use std::path::Path;
 
+use gpt::{Guid, Partition, SECTOR};
+
 use crate::arch::Arch;
 use crate::fat::{self, Dir};
-use crate::gpt::{self, Guid, Partition, SECTOR};
 
 /// Whole-disk size. Generous for an ESP; the file is mostly zeros.
 const DISK_BYTES: u64 = 64 << 20;
@@ -40,7 +41,8 @@ pub(crate) fn write(arch: Arch, c: &Contents<'_>, out: &Path) -> Result<(), Stri
         guid: Guid::derived(&format!("planr-{arch}-esp")),
         first_lba: ESP_FIRST_LBA,
         last_lba: last,
-        name: "Plan R ESP",
+        attrs: 0,
+        name: String::from("Plan R ESP"),
     };
     let vol = fat::Volume {
         sectors: u32::try_from(last - ESP_FIRST_LBA + 1).map_err(|_| "ESP too large")?,
@@ -53,7 +55,7 @@ pub(crate) fn write(arch: Arch, c: &Contents<'_>, out: &Path) -> Result<(), Stri
     let mut disk = vec![0u8; usize::try_from(DISK_BYTES).expect("fits")];
     let off = usize::try_from(ESP_FIRST_LBA * SECTOR).expect("fits");
     disk[off..off + fs.len()].copy_from_slice(&fs);
-    gpt::write(&mut disk, Guid::derived(&format!("planr-{arch}-disk")), &[esp])?;
+    gpt::write(&mut disk, Guid::derived(&format!("planr-{arch}-disk")), &[esp]).map_err(|e| e.to_string())?;
 
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

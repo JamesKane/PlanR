@@ -12,4 +12,5 @@ workspace = true
 [dependencies]
 bootarc = { path = "../lib/bootarc" }
 elf = { path = "../lib/elf" }
+gpt = { path = "../lib/gpt" }
 ksyms = { path = "../lib/ksyms" }

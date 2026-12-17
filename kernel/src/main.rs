@@ -136,6 +136,7 @@ extern "C" fn boot_main(info: usize) -> ! {
     devmgr::init(arch::NAME, cons_kind);
     drivers::virtio_blk::register();
     drivers::nvme::register();
+    drivers::ahci::register();
     acpi::init_bus(acpi.as_ref().ok());
     pci::init(acpi.as_ref().ok());
     devmgr::probe_all();

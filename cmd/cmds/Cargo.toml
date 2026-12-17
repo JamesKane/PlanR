@@ -172,6 +172,7 @@ bench = false
 [dependencies]
 abi = { path = "../../lib/abi" }
 flate = { path = "../../lib/flate" }
+gpt = { path = "../../lib/gpt" }
 r = { path = "../../lib/r" }
 regexp = { path = "../../lib/regexp" }
 
@@ -223,5 +224,17 @@ bench = false
 [[bin]]
 name = "unmount"
 path = "src/bin/unmount.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "diskparts"
+path = "src/bin/diskparts.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "diskgpt"
+path = "src/bin/diskgpt.rs"
 test = false
 bench = false

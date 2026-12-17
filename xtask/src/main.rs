@@ -9,7 +9,6 @@ mod crc32;
 mod demangle;
 mod deps;
 mod fat;
-mod gpt;
 mod image;
 mod json;
 mod ksyms;
@@ -207,6 +206,8 @@ const USER_PROGRAMS: &[(&str, &[&str])] = &[
             "cmp",
             "cp",
             "date",
+            "diskgpt",
+            "diskparts",
             "du",
             "echo",
             "gunzip",
@@ -253,6 +254,8 @@ fn archive_path(arch: Arch, bin: &str) -> String {
         "boot" => String::from("boot/boot"),
         "init" => format!("{arch}/init"),
         "newns" => format!("{arch}/bin/auth/newns"),
+        "diskparts" => format!("{arch}/bin/disk/parts"),
+        "diskgpt" => format!("{arch}/bin/disk/gpt"),
         _ => format!("{arch}/bin/{bin}"),
     }
 }
@@ -380,12 +383,14 @@ const FOUR_CPUS: qemu::Machine = qemu::Machine {
     cpus: qemu::CPUS,
     reboot: false,
     nvme: false,
+    ahci: false,
 };
 
 const FOUR_CPUS_STORAGE: qemu::Machine = qemu::Machine {
     cpus: qemu::CPUS,
     reboot: false,
     nvme: true,
+    ahci: true,
 };
 
 /// What the kernel prints when init, having run every test program,
@@ -486,7 +491,11 @@ const BOOT_TESTS: &[BootTest] = &[
     BootTest {
         name: "boot",
         config: "# Plan R test image\ntest=1\n",
-        expect: Expect::Ok(&[INIT_OK, "sd: nvme read, write, flush, and reset: ok"]),
+        expect: Expect::Ok(&[
+            INIT_OK,
+            "sd: nvme read, write, flush, and reset: ok",
+            "sd: ahci read, write, flush, and reset: ok",
+        ]),
         every_profile: true,
         only: None,
         machine: FOUR_CPUS_STORAGE,
@@ -526,6 +535,7 @@ const BOOT_TESTS: &[BootTest] = &[
             cpus: 1,
             reboot: false,
             nvme: false,
+            ahci: false,
         },
         input: &[],
     },
@@ -599,6 +609,7 @@ const BOOT_TESTS: &[BootTest] = &[
             cpus: 1,
             reboot: false,
             nvme: false,
+            ahci: false,
         },
         input: &[],
     },
@@ -629,6 +640,7 @@ const BOOT_TESTS: &[BootTest] = &[
             cpus: 1,
             reboot: true,
             nvme: false,
+            ahci: false,
         },
         input: &[],
     },
@@ -662,7 +674,7 @@ fn write_images(built: &[Built], name: &str, config: &str) -> Result<Vec<PathBuf
 
 /// Crates with host unit tests (everything except the bare-metal binaries).
 const HOST_TESTED: &[&str] = &[
-    "ninep", "abi", "acpi", "awk", "bootarc", "bootinfo", "devtree", "diff", "elf", "fbtext", "flate", "frames",
+    "ninep", "abi", "acpi", "awk", "bootarc", "bootinfo", "devtree", "diff", "elf", "fbtext", "flate", "frames", "gpt",
     "grep", "heap", "ksyms", "logring", "mk", "r", "rc", "regexp", "regs", "tar", "uefi", "xtask",
 ];
 

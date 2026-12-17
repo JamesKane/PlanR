@@ -1,5 +1,6 @@
 //! Device drivers.
 
+pub(crate) mod ahci;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod hpet;
 pub(crate) mod nvme;

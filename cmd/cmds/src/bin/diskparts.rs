@@ -1,0 +1,139 @@
+//! `disk/parts [-p] [unit ...]`: reads GPT partition tables from `#S` disks
+//! and publishes their partitions to `<unit>/ctl` (or prints them with `-p`).
+
+#![no_std]
+#![no_main]
+#![allow(clippy::result_large_err)]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use abi::DMDIR;
+use r::{Access, OpenFlags, OpenMode};
+
+r::main!(run);
+
+const fn rdonly() -> OpenMode {
+    OpenMode {
+        access: Access::Read,
+        flags: OpenFlags::empty(),
+    }
+}
+
+const fn wronly() -> OpenMode {
+    OpenMode {
+        access: Access::Write,
+        flags: OpenFlags::empty(),
+    }
+}
+
+fn pread_exact(fd: r::Fd, mut off: u64, buf: &mut [u8]) -> Result<(), String> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = r::pread(fd, &mut buf[done..], off).map_err(|e| format!("{e}"))?;
+        if n == 0 {
+            return Err(String::from("unexpected EOF"));
+        }
+        done += n;
+        off += n as u64;
+    }
+    Ok(())
+}
+
+fn process_unit(unit: &str, print_only: bool) -> Result<(), String> {
+    let data_path = format!("{unit}/data");
+    let data_c = r::cstr(data_path.as_bytes()).map_err(|_| String::from("bad path"))?;
+    let fd = r::open(&data_c, rdonly()).map_err(|e| format!("{data_path}: {e}"))?;
+
+    let mut hdr_sec = [0u8; 512];
+    if pread_exact(fd, 512, &mut hdr_sec).is_err() {
+        let _ = r::close(fd);
+        return Ok(());
+    }
+    let Ok(hdr) = gpt::parse_header(&hdr_sec) else {
+        let _ = r::close(fd);
+        return Ok(());
+    };
+    let elen = (hdr.num_entries as usize).saturating_mul(hdr.entry_size as usize);
+    if elen == 0 || elen > 128 * 1024 {
+        let _ = r::close(fd);
+        return Ok(());
+    }
+    let mut entries = vec![0u8; elen];
+    let read_res = pread_exact(fd, hdr.entries_lba * gpt::SECTOR, &mut entries);
+    let _ = r::close(fd);
+    if read_res.is_err() {
+        return Ok(());
+    }
+    let Ok(tbl) = gpt::parse(&hdr_sec, &entries) else {
+        return Ok(());
+    };
+
+    if print_only {
+        for (i, p) in tbl.partitions.iter().enumerate() {
+            let name = p.sd_name(i);
+            r::println!("part {name} {} {}", p.first_lba, p.last_lba + 1);
+        }
+        return Ok(());
+    }
+
+    let ctl_path = format!("{unit}/ctl");
+    let ctl_c = r::cstr(ctl_path.as_bytes()).map_err(|_| String::from("bad ctl path"))?;
+    let cfd = r::open(&ctl_c, wronly()).map_err(|e| format!("{ctl_path}: {e}"))?;
+    for (i, p) in tbl.partitions.iter().enumerate() {
+        let name = p.sd_name(i);
+        let cmd = format!("part {name} {} {}\n", p.first_lba, p.last_lba + 1);
+        let _ = r::write(cfd, cmd.as_bytes());
+    }
+    let _ = r::close(cfd);
+    Ok(())
+}
+
+fn discover_units() -> Vec<String> {
+    let Ok(c) = r::cstr(b"#S") else {
+        return Vec::new();
+    };
+    let Ok(fd) = r::open(&c, rdonly()) else {
+        return Vec::new();
+    };
+    let dirs = r::dirreadall(fd).unwrap_or_default();
+    let _ = r::close(fd);
+    let mut out = Vec::new();
+    for d in dirs {
+        if d.mode & DMDIR != 0 && d.name.starts_with("sd") {
+            out.push(format!("#S/{}", d.name));
+        }
+    }
+    out
+}
+
+fn run(args: r::Args) -> Result<(), &'static str> {
+    let mut print_only = false;
+    let mut units = Vec::new();
+    for arg in args.iter().skip(1) {
+        let Ok(s) = core::str::from_utf8(arg) else {
+            return Err("bad utf8 arg");
+        };
+        if s == "-p" {
+            print_only = true;
+        } else if s.starts_with('-') {
+            r::eprintln!("usage: disk/parts [-p] [unit ...]");
+            r::exits(Some(b"usage"));
+        } else {
+            units.push(String::from(s));
+        }
+    }
+    if units.is_empty() {
+        units = discover_units();
+    }
+    for u in &units {
+        if let Err(e) = process_unit(u, print_only) {
+            r::eprintln!("disk/parts: {e}");
+        }
+    }
+    Ok(())
+}
