@@ -44,6 +44,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "devtree"
+version = "0.1.0"
+dependencies = [
+ "acpi",
+]
+
+[[package]]
 name = "diff"
 version = "0.1.0"
 dependencies = [
@@ -164,6 +171,10 @@ version = "0.1.0"
 dependencies = [
  "r",
 ]
+
+[[package]]
+name = "regs"
+version = "0.1.0"
 
 [[package]]
 name = "tar"

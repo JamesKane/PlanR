@@ -148,7 +148,8 @@ fn c_str(b: &[u8]) -> &str {
 pub struct Iort<'a>(Sdt<'a>);
 
 impl<'a> Iort<'a> {
-    pub(crate) fn new(t: Sdt<'a>) -> Self {
+    #[must_use]
+    pub fn new(t: Sdt<'a>) -> Self {
         Iort(t)
     }
 
