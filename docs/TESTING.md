@@ -33,35 +33,36 @@ the 2002 Plan 9 `libsec`:
 - **Constant-time checks:** dudect-style timing tests on host for
   secret-dependent primitives.
 
-### Userland behaviour: Plan 9's source, plan9port and 9front
+### Userland behaviour: 9front and plan9port
 
-"Familiar day-to-day use" is checked against Plan 9 itself. The
-reference is Plan 9's own source (`../plan9`, the Fourth Edition tree):
-programs and libraries are ported from it, and checked against it:
+"Familiar day-to-day use" is checked against Plan 9 (9front). The
+reference is 9front's own source (`../9front`, with live VMs in
+`../9front-vm`): programs and libraries are ported from it, and checked
+against it:
 
-- **Plan 9's code on the host:** where a piece of Plan 9 runs on Linux,
-  it is the oracle. Plan 9's rc, built from the tree with plan9port's
-  libraries (`scripts/build-plan9-rc.sh`), runs `cargo xtask oracle`'s
-  `oracle/rc` and `oracle/cmd` corpora (see `oracle/README.md`); libc
-  routines (`fltfmt.c`, `strtol.c`, `cleanname.c`, `tokenize.c`, …) were
-  built the same way and compared with libr's ports on many thousands of
-  random inputs.
-- **plan9port** on the host: its commands stand in for Plan 9's in
-  `oracle/cmd` where their code is the same: so far for the file and
-  text commands (`grep`, `sed`, `sort`, `tr`, `uniq`, …), and later for
-  `awk`, `diff` and `mk`, as far as it agrees with Plan 9's source. Known, intentional differences are listed
-  in an allow-file. What the host cannot answer (the commands plan9port
-  lacks, Plan 9's kernel, ramfs and error strings, and every case where
-  plan9port's code differs from Plan 9's) is in `oracle/expect`, with
-  each script's output written down beside it, checked line by line
-  against Plan 9's source.
-- **9front or Bell Labs Plan 9 in QEMU:** reference for namespace,
+- **9front's code on the host:** where a piece of 9front runs on Linux,
+  it is the oracle. 9front's `rc`, built from `../9front/sys/src/cmd/rc`
+  with plan9port's libraries (`scripts/build-plan9-rc.sh`), runs
+  `cargo xtask oracle`'s `oracle/rc` and `oracle/cmd` corpora (see
+  `oracle/README.md`); libc routines (`fltfmt.c`, `strtol.c`,
+  `cleanname.c`, `tokenize.c`, …) were built the same way and compared
+  with libr's ports on many thousands of random inputs.
+- **plan9port** on the host: its commands stand in for 9front's in
+  `oracle/cmd` where their code agrees — file and text commands (`grep`,
+  `sed`, `sort`, `tr`, `uniq`, …), `awk`, `diff`, and `mk`. Known,
+  intentional differences are listed in an allow-file. What the host
+  cannot answer (the commands plan9port lacks, Plan 9's kernel, ramfs and
+  error strings, and every case where plan9port differs from 9front — such
+  as 9front's UTF-8 `awk`, `\ No newline at end of file` in `diff`, and
+  `rc`-based `mk` recipes) is in `oracle/expect`, with each script's
+  output written down beside it, checked against 9front's source and
+  `../9front-vm`.
+- **9front in QEMU (`../9front-vm`):** live reference for namespace,
   `/proc`, `/net`, `rio` and 9P server behaviour where plan9port has
-  nothing comparable. The Bell Labs release here is 386-only, so in
-  practice 9front amd64 is the useful live reference.
-- **9P conformance:** a 9P test client run against Plan R servers and
-  against plan9port/9front servers. The same suite checks both our client
-  and our servers.
+  nothing comparable.
+- **9P conformance:** `lib/9p`'s typed client (`ninep::client`) and
+  server (`ninep::srv`) conformance tests run both against each other on
+  the host, alongside `#M` integration tests (`t9p`, `tramfs`) in QEMU.
 
 ### Firmware/ACPI corpus
 

@@ -15,7 +15,6 @@
 //! to cancel: by the time it is read, what it names has been answered.
 
 use alloc::borrow::Cow;
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
@@ -24,12 +23,9 @@ use core::fmt;
 
 use abi::{Dir, QTDIR};
 
+pub use crate::common::{Chatty, Ename, MSIZE_MIN, Result, Stat, Transport};
+use crate::common::{read_msg, write_all};
 use crate::{Elems, IOHDRSZ, MAXWELEM, NOFID, ORCLOSE, OREAD, Qid, Rmsg, Tmsg};
-
-/// An error's text, as `Rerror` carries it.
-pub type Ename = Cow<'static, str>;
-
-pub type Result<T> = core::result::Result<T, Ename>;
 
 pub const EUNKNOWNFID: &str = "unknown fid";
 pub const EDUPFID: &str = "duplicate fid";
@@ -49,44 +45,6 @@ pub const ENOCREATE: &str = "create prohibited";
 pub const ENOWRITE: &str = "write prohibited";
 pub const ENOREMOVE: &str = "remove prohibited";
 pub const ENOWSTAT: &str = "wstat prohibited";
-
-/// The smallest message size a session may have.
-pub const MSIZE_MIN: u32 = 256;
-
-/// What a file system tells `stat` of a file: an [`abi::Dir`] that owns
-/// its strings. Type and device are the kernel's to fill in.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Stat {
-    pub qid: Qid,
-    pub mode: u32,
-    pub atime: u32,
-    pub mtime: u32,
-    pub length: u64,
-    pub name: String,
-    pub uid: String,
-    pub gid: String,
-    pub muid: String,
-}
-
-impl Stat {
-    /// This entry, borrowing its strings.
-    #[must_use]
-    pub fn as_dir(&self) -> Dir<'_> {
-        Dir {
-            ty: 0,
-            dev: 0,
-            qid: self.qid,
-            mode: self.mode,
-            atime: self.atime,
-            mtime: self.mtime,
-            length: self.length,
-            name: &self.name,
-            uid: &self.uid,
-            gid: &self.gid,
-            muid: &self.muid,
-        }
-    }
-}
 
 /// A file system [`Srv`] serves. `File` is what a fid holds: a handle on
 /// one file, cloned when a fid is, and dropped when the last fid holding
@@ -159,16 +117,6 @@ struct Fid<F> {
     dir_offset: u64,
     dir_index: usize,
 }
-
-/// Where a server reads requests and writes replies.
-pub trait Transport {
-    /// Reads some bytes; 0 at end of file.
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
-    fn write(&mut self, buf: &[u8]) -> Result<usize>;
-}
-
-/// A trace of the messages, for `-D`.
-pub type Chatty = Box<dyn FnMut(fmt::Arguments<'_>)>;
 
 /// A server for `fs`; see the module.
 pub struct Srv<F: Fs> {
@@ -498,38 +446,4 @@ impl<F: Fs> Srv<F> {
             wqids: Elems::new(&qids[..n]).expect("at most MAXWELEM"),
         })
     }
-}
-
-/// Reads one message into `buf`; `None` at end of file before one starts.
-fn read_msg(t: &mut impl Transport, buf: &mut [u8]) -> Result<Option<usize>> {
-    let mut have = 0;
-    loop {
-        let need = if have < 4 {
-            4
-        } else {
-            let n = crate::msg_size(&buf[..have]).unwrap_or(0);
-            if n < crate::HDRSZ || n > buf.len() {
-                return Err("9P message of a bad size".into());
-            }
-            if have == n {
-                return Ok(Some(n));
-            }
-            n
-        };
-        match t.read(&mut buf[have..need])? {
-            0 if have == 0 => return Ok(None),
-            0 => return Err("end of file in a 9P message".into()),
-            got => have += got,
-        }
-    }
-}
-
-fn write_all(t: &mut impl Transport, mut b: &[u8]) -> Result<()> {
-    while !b.is_empty() {
-        match t.write(b)? {
-            0 => return Err("9P write wrote nothing".into()),
-            n => b = &b[n.min(b.len())..],
-        }
-    }
-    Ok(())
 }

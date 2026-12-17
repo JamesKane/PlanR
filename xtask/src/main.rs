@@ -453,10 +453,15 @@ const CONS_INPUT: &[qemu::Typed] = &[
         after: "3armed",
         send: b"\x7f",
     },
+    // Exercise diff, awk, mk, and cpurc interactively in /tmp.
+    qemu::Typed {
+        after: "3done",
+        send: b"mkdir /tmp/p3; cd /tmp/p3; echo one >a; echo two >b; diff a b | awk '/^>/{print \"p3-\" $2}'; awk 'BEGIN{printf \"out: a b\\n\\tcat $prereq | wc -l >$target\\n\"}' >mkfile && mk out && test -x /rc/bin/cpurc && echo p3mk-^`{cat out}\r",
+    },
     // ^D ends it, running `sigexit`; init starts rc again, which halts
     // the machine.
     qemu::Typed {
-        after: "3done",
+        after: "p3mk-2",
         send: b"fn sigexit {echo $#x^bye}\r\x04",
     },
     qemu::Typed {
@@ -492,6 +497,7 @@ const BOOT_TESTS: &[BootTest] = &[
             "rc+ ",
             "1-loop",
             "3caught",
+            "p3-two",
             "3bye",
         ]),
         every_profile: false,

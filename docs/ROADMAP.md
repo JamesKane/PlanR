@@ -280,15 +280,18 @@ plus a toy 9P server). All of them pass on both architectures.
 User test programs are small `no_std` Rust binaries built by `xtask`
 on a first `lib/r` (the full libr is P3).
 
-## P3: Userland bootstrap (in progress)
+## P3: Userland bootstrap (done in QEMU/CI; board `test=1` run pending physical hardware)
 
 - **`libr`:** the Plan R runtime. Syscall wrappers, `print`/`fmt`
   (Plan 9 `%` verbs as a Rust formatting layer), `bio`-style buffered I/O,
-  args (`ARGBEGIN` replacement), UTF-8/Rune, errors with `errstr`,
-  threads/procs, channels (`libthread` model), regexp (`libregexp`
-  semantics), `ndb`, `auth` stubs. Built on `core` + `alloc` only.
+  args (`ARGBEGIN` replacement), UTF-8/Rune, errors with `errstr`, and
+  regexp (`lib/regexp`, `libregexp` semantics). Built on `core` + `alloc`
+  only. (`ndb` and `auth` moved to P5 with `cs`/`dns`/`factotum`;
+  `libthread`-style user threads/channels moved to P5/P6 where
+  `factotum`/`rio` need them.)
 - **`lib9p` (ours):** a typed 9P2000 codec (`enum Tmsg`/`Rmsg`), server
-  and client framework. The same codec is used by `#M` in the kernel.
+  (`feature = "server"`) and client (`feature = "client"`) framework. The
+  same codec is used by `#M` in the kernel.
 - Commands, in order: `rc` (full rewrite, same grammar), `echo cat ls cp mv
   rm mkdir pwd bind mount unmount ns ps kill date sleep wc grep sed awk
   sort uniq tee test cmp diff tr du`, `mk`, `ramfs`. (`srv` and `9fs`
@@ -298,7 +301,7 @@ on a first `lib/r` (the full libr is P3).
 
 **Exit:** interactive `rc` on the serial console in QEMU. Oracle tests:
 the same `rc` scripts and text-tool pipelines give byte-identical output
-on Plan R and on host plan9port (see [TESTING.md](TESTING.md)).
+on Plan R and on 9front / host plan9port (see [TESTING.md](TESTING.md)).
 
 **Slices** (agreed 2026-10-19; one commit each):
 1. ✅ Console input: UART receive interrupts (16550, PL011) into an input
@@ -336,9 +339,12 @@ on Plan R and on host plan9port (see [TESTING.md](TESTING.md)).
     and `kill` tested; libr's rune tables.
 11. ✅ `awk` and `diff` (ported from 9front's `/sys/src/cmd/{awk,diff}`).
 12. ✅ `mk` (ported from 9front's `/sys/src/cmd/mk`).
-13. The exit test: a scripted interactive `rc` session over serial and
-    the full oracle corpus, in CI on both arches; `test=1` on both
-    reference boards (interactive use there waits for USB HID in P4).
+13. ✅ The exit test: `lib/9p` client framework (`ninep::client`),
+    `/rc/bin/cpurc`, a scripted interactive `rc` session over serial
+    (exercising `tcons`, `rc`, `diff`, `awk`, and `mk`), and the full
+    94-script oracle corpus, green in CI on both arches (physical Ryzen
+    and Orange Pi 6 Plus `test=1` runs remain a manual hardware check;
+    interactive use there waits for USB HID in P4).
 
 ## P4: Devices & storage
 

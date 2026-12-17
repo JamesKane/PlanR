@@ -9,6 +9,8 @@ publish.workspace = true
 [features]
 # The server framework (`srv`, `tree`, `ram`), which needs `alloc`.
 server = []
+# The client framework (`client`), which needs `alloc`.
+client = []
 
 [dependencies]
 abi = { path = "../abi" }

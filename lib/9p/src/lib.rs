@@ -25,11 +25,16 @@
 
 #![cfg_attr(not(test), no_std)]
 
-#[cfg(any(test, feature = "server"))]
+#[cfg(any(test, feature = "client", feature = "server"))]
 extern crate alloc;
 
 use core::fmt;
 
+#[cfg(any(test, feature = "client", feature = "server"))]
+mod common;
+
+#[cfg(any(test, feature = "client"))]
+pub mod client;
 #[cfg(any(test, feature = "server"))]
 pub mod ram;
 #[cfg(any(test, feature = "server"))]

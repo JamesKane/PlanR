@@ -1,13 +1,15 @@
 # Handoff
 
 Where work stands, for picking it up in a new session. Last updated
-2026-12-17: P3 slices 1 to 12 (console input, libr base, libr system
-layer, the 9P server framework and `ramfs`, `rc` parts 1 and 2, the
-oracle harness, the file commands, the name-space commands and the real
-boot and init, regular expressions and the text commands, `awk` and
-`diff`, and `mk`) are done, all four parts of the kernel audit
-(`chan.c`, `sysfile.c`, `dev*.c`, and `sysproc.c`/`proc.c`) are done,
-and `rc` and the oracle are aligned to 9front (`../9front`).
+2026-12-17: P3 (userland bootstrap, slices 1–13) is complete in QEMU and
+CI (console input, libr base & system layer, 9P server & client
+frameworks, `ramfs`, `rc`, the 94-script oracle harness, file/namespace/
+text commands, `awk`, `diff`, `mk`, `boot`/`init`/`termrc`/`cpurc`, and
+the interactive serial `cons` exit test), all four parts of the kernel
+audit (`chan.c`, `sysfile.c`, `dev*.c`, and `sysproc.c`/`proc.c`) are
+done, and `rc` and the oracle are aligned to 9front (`../9front`).
+Physical Ryzen & Orange Pi 6 Plus `test=1` board runs remain a manual
+hardware check; P4 (Devices & storage) is next.
 
 ## State
 
@@ -1151,12 +1153,30 @@ and `rc` and the oracle are aligned to 9front (`../9front`).
       - **Oracle:** `oracle/cmd/mk.rc` and `oracle/expect/mk.{rc,out}`
         (94 scripts total), green on both amd64 and arm64.
 
+  13. P3 exit (2026-12-17):
+      - **`lib/9p` client framework** (`lib/9p/src/client.rs`,
+        `feature = "client"`): typed synchronous 9P2000 `Client<T: Transport>`
+        sharing `Stat`/`Transport`/`Ename`/`Chatty` and wire framing with
+        `srv` (`common.rs`), supporting `version`, `auth`, `attach`,
+        `mount`, `flush`, `walk_raw`, `clone_fid`, `walk`, `walk_path`
+        (multi-chunk past `MAXWELEM`), `open`, `create`, `read`/`read_all`/
+        `readdir`, `write`/`write_all`, `clunk`, `remove`, `stat`, and
+        `wstat`, with host conformance tests against `Srv<RamFs>`.
+      - **`root/rc/bin/cpurc`**: minimal 9front-derived CPU server startup
+        script matching `root/rc/bin/termrc` for Plan R's devices so
+        `init -c` works cleanly.
+      - **Interactive `cons` exit test & docs**: extended `CONS_INPUT` in
+        `xtask/src/main.rs` to run `diff`, `awk`, `mk`, and verify
+        `/rc/bin/cpurc` inside the live interactive serial `rc` session;
+        aligned `docs/TESTING.md` and `docs/ROADMAP.md` to 9front and
+        recorded `libthread` (P5/P6) and `ndb`/`auth` (P5) deferrals.
+
 - **P1** is done apart from BTI, which waits on the toolchain. Its slices
   and the board results are in `docs/ROADMAP.md` and in git history
   (`5905e4d`..`96d70d8`).
 - **Tree:** `cargo xtask ci` is green (fmt, pedantic clippy with
   `-D warnings`, `deps`, host tests, every QEMU boot test on every
-  profile, and all 88 oracle scripts on amd64 and arm64 against
+  profile, and all 94 oracle scripts on amd64 and arm64 against
   9front).
 
 ## Next steps
@@ -1165,8 +1185,13 @@ and `rc` and the oracle are aligned to 9front (`../9front`).
 `/home/jkane/Projects/OS/9front`, with `../9front-vm` for live VM
 checks). Open work in order:
 
-1. **P3 slice 13**: `lib/9p` client framework, `cpurc`, roadmap/doc
-   alignment, and P3 exit test on QEMU and both reference boards.
+1. **(Manual hardware check)** Run `test=1` (`hwcheck.ini`) on both
+   reference boards (Ryzen and Orange Pi 6 Plus) to record P3 hardware
+   results alongside P2's below.
+2. **P4: Devices & storage** — PCIe enumeration via ACPI MCFG, AML
+   interpreter, virtio 1.x (`blk`, `net`, `rng`, `console`, `input`,
+   `gpu`, `9p`), NVMe/AHCI/xHCI, `#S` sd / `#u` usb, FAT ESP + native
+   CoW disk file system.
 
 Each piece is its own commit after `cargo xtask ci` is green (about 20
 minutes; run it in the background), with this file and, for a slice,
