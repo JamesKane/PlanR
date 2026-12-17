@@ -1,0 +1,12 @@
+cat foo.src >foo.dst
+echo built:foo:yes:backquoted
+built:foo:yes:backquoted
+srcdata
+survived
+echo partial >delbad
+exit fail
+delbad:failed
+delbad:deleted
+cyc:failed
+mk: cycle in graph detected at target cycA
+done

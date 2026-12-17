@@ -1,13 +1,13 @@
 # Handoff
 
 Where work stands, for picking it up in a new session. Last updated
-2026-12-17: P3 slices 1 to 11 (console input, libr base, libr system
+2026-12-17: P3 slices 1 to 12 (console input, libr base, libr system
 layer, the 9P server framework and `ramfs`, `rc` parts 1 and 2, the
 oracle harness, the file commands, the name-space commands and the real
-boot and init, regular expressions and the text commands, and `awk`
-and `diff`) are done, all four parts of the kernel audit (`chan.c`,
-`sysfile.c`, `dev*.c`, and `sysproc.c`/`proc.c`) are done, and `rc`
-and the oracle are aligned to 9front (`../9front`).
+boot and init, regular expressions and the text commands, `awk` and
+`diff`, and `mk`) are done, all four parts of the kernel audit
+(`chan.c`, `sysfile.c`, `dev*.c`, and `sysproc.c`/`proc.c`) are done,
+and `rc` and the oracle are aligned to 9front (`../9front`).
 
 ## State
 
@@ -1136,6 +1136,21 @@ and the oracle are aligned to 9front (`../9front`).
         `oracle/expect/{awk,diff}.{rc,out,err}` (92 scripts total), green
         on both amd64 and arm64.
 
+  12. `mk` (2026-12-17), ported from 9front's `/sys/src/cmd/mk`:
+      - **`cmd/mk`** (host-tested library + Plan R binary): `rc`-quoted
+        word splitting and variable expansion (`$var`, `${var}`,
+        `${var:a%b=c%d}` / `&` pattern substitution), line assembly with
+        `\`-continuations and `` `{cmd} `` backquotes, `< file` and
+        `<| cmd` includes, `=U=` unexported assignments and command-line
+        overrides (`MKFLAGS`, `MKARGS`), `%`/`&` and `:R:` regex
+        metarules (`lib/regexp` with `$stem0`..`$stem9`), rule attributes
+        (`:D :E :N :P :Q :R :U :V :n`), DAG construction with cycle,
+        vacuous, and ambiguity detection, pretending/unpretending,
+        parallel job execution up to `$NPROC` via `/bin/rc`, `shprint`,
+        and CLI flags (`-a -d -e -f -i -k -n -s -t -u -w`).
+      - **Oracle:** `oracle/cmd/mk.rc` and `oracle/expect/mk.{rc,out}`
+        (94 scripts total), green on both amd64 and arm64.
+
 - **P1** is done apart from BTI, which waits on the toolchain. Its slices
   and the board results are in `docs/ROADMAP.md` and in git history
   (`5905e4d`..`96d70d8`).
@@ -1150,8 +1165,8 @@ and the oracle are aligned to 9front (`../9front`).
 `/home/jkane/Projects/OS/9front`, with `../9front-vm` for live VM
 checks). Open work in order:
 
-1. **P3 slice 12** (`mk`) and **P3 slice 13** (P3 exit test on QEMU and
-   both reference boards).
+1. **P3 slice 13**: `lib/9p` client framework, `cpurc`, roadmap/doc
+   alignment, and P3 exit test on QEMU and both reference boards.
 
 Each piece is its own commit after `cargo xtask ci` is green (about 20
 minutes; run it in the background), with this file and, for a slice,

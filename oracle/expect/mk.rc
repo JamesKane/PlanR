@@ -1,0 +1,37 @@
+# 9front mk specifics: rc recipes, <| pipe include, `{...} backquotes,
+# :R: regex rules ($stem1), :E: continue-on-error, :D: delete-on-error,
+# :P comparator, NPROC parallelism, cycle detection, and Plan 9 exit status.
+echo srcdata >foo.src
+
+cat >mkfile <<'!'
+<| echo 'PIPED=yes'
+BQ=`{echo backquoted}
+
+(.*)\.dst:R: \1.src
+	cat $prereq >$target
+	echo built:$stem1:$PIPED:$BQ
+
+errignore:VEQ:
+	test -f nonexistent
+	echo survived
+
+delbad:D:
+	echo partial >$target
+	exit fail
+
+cycA: cycB
+	echo a
+cycB: cycA
+	echo b
+!
+
+mk foo.dst
+cat foo.dst
+mk errignore
+mk delbad >[2]/dev/null
+~ $status *': error' && echo delbad:failed
+test -e delbad && echo delbad:kept || echo delbad:deleted
+mk cycA >[2]cyc.err
+~ $status *': error' && echo cyc:failed
+cat cyc.err
+echo done

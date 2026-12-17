@@ -192,6 +192,7 @@ const USER_PROGRAMS: &[(&str, &[&str])] = &[
     ("diff", &["diff"]),
     ("grep", &["grep"]),
     ("init", &["init"]),
+    ("mk", &["mk"]),
     ("ramfs", &["ramfs"]),
     ("rc", &["rc"]),
     (
@@ -634,7 +635,7 @@ fn write_images(built: &[Built], name: &str, config: &str) -> Result<Vec<PathBuf
 /// Crates with host unit tests (everything except the bare-metal binaries).
 const HOST_TESTED: &[&str] = &[
     "ninep", "abi", "acpi", "awk", "bootarc", "bootinfo", "diff", "elf", "fbtext", "frames", "grep", "heap", "ksyms",
-    "logring", "r", "rc", "regexp", "uefi", "xtask",
+    "logring", "mk", "r", "rc", "regexp", "uefi", "xtask",
 ];
 
 fn with_packages(c: &mut Command, packages: &[&str]) {

@@ -1,0 +1,40 @@
+# mk: rules, variables, ${var:a%b=c%d} substitution, % metarules,
+# :V: virtual, :Q: quiet, -n dry run, -a force all, -f alternate file,
+# command-line variable overrides, < include, and up-to-date detection.
+echo alpha >a.in
+echo beta >b.in
+sleep 1
+
+cat >inc.mk <<'!'
+TAG=frominc
+!
+
+cat >mkfile <<'!'
+<inc.mk
+SRC=a.in b.in
+OUT=${SRC:%.in=%.out}
+GREET=hello
+
+all:V: $OUT
+	cat $prereq >combined
+
+%.out: %.in
+	cat $prereq >$target
+
+quiet:VQ:
+	echo quiet:$GREET:$TAG
+!
+
+mk -n
+mk
+cat combined
+mk a.out
+mk -a a.out
+mk quiet
+mk 'GREET=override' quiet
+
+cat >alt.mk <<'!'
+one:VQ:
+	echo from-alt
+!
+mk -f alt.mk
