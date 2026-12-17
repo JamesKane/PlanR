@@ -117,7 +117,7 @@ exercises `dossrv` on the ESP, `ls /dev/sd*`, `#$` detach/rebind under
 I/O, and `qemu-xhci` USB HID keyboard input.
 
 **Slices** (one commit each; amd64 + arm64 in CI):
-1. `lib/flate`, `gzip`/`gunzip`, and `tar` (pure `no_std`+`alloc` library
+1. ✅ `lib/flate`, `gzip`/`gunzip`, and `tar` (pure `no_std`+`alloc` library
    + commands, host-tested and oracle-tested).
 2. `lib/regs` (typed MMIO register blocks) and `lib/devtree` (match
    tables, dependency graph, enumeration-order naming, `#$` formats;

@@ -1,0 +1,12 @@
+[package]
+name = "flate"
+description = "RFC 1951 DEFLATE, RFC 1952 GZIP, RFC 1950 ZLIB, CRC-32 and Adler-32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

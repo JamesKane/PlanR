@@ -171,6 +171,7 @@ bench = false
 
 [dependencies]
 abi = { path = "../../lib/abi" }
+flate = { path = "../../lib/flate" }
 r = { path = "../../lib/r" }
 regexp = { path = "../../lib/regexp" }
 
@@ -204,6 +205,18 @@ bench = false
 [[bin]]
 name = "ps"
 path = "src/bin/ps.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "gunzip"
+path = "src/bin/gunzip.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "gzip"
+path = "src/bin/gzip.rs"
 test = false
 bench = false
 

@@ -38,6 +38,7 @@ name = "cmds"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "flate",
  "r",
  "regexp",
 ]
@@ -55,6 +56,10 @@ version = "0.1.0"
 
 [[package]]
 name = "fbtext"
+version = "0.1.0"
+
+[[package]]
+name = "flate"
 version = "0.1.0"
 
 [[package]]
@@ -157,6 +162,15 @@ dependencies = [
 name = "regexp"
 version = "0.1.0"
 dependencies = [
+ "r",
+]
+
+[[package]]
+name = "tar"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "flate",
  "r",
 ]
 

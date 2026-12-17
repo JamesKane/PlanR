@@ -1,0 +1,34 @@
+# gzip and gunzip (9front semantics)
+
+# stdin/stdout pipeline at multiple levels
+echo 'hello plan r gzip world' | gzip -n -1 | gunzip
+echo 'aaaaaaaaaabbbbbbbbbbcccccccccc' | gzip -n -9 | gunzip
+
+# file compression and decompression (.gz)
+seq 1 200 >nums
+gzip -n nums
+test -f nums.gz && echo gz-exists
+gunzip -t nums.gz
+rm nums
+gunzip nums.gz
+test -f nums && echo restored
+wc -l nums
+
+# .tar -> .tgz -> .tar naming
+echo payload >demo.tar
+gzip -n demo.tar
+test -f demo.tgz && echo tgz-exists
+rm demo.tar
+gunzip demo.tgz
+cat demo.tar
+
+# multi-member gzip stream
+echo part1 | gzip -n >m1.gz
+echo part2 | gzip -n >m2.gz
+cat m1.gz m2.gz | gunzip
+
+# bad input fails cleanly
+echo notgzip >bad.gz
+gunzip -c bad.gz >/dev/null >[2=1]
+~ $status '' || echo bad-rejected
+exit ''

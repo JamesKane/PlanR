@@ -1,0 +1,33 @@
+# tar (9front POSIX ustar + PAX + gzip)
+
+mkdir src
+mkdir src/sub
+echo alpha >src/a.txt
+echo beta >src/sub/b.txt
+
+# create and list uncompressed archive
+tar cf out.tar src
+tar tf out.tar
+
+# extract into a clean directory
+mkdir dst1
+@{cd dst1; tar xf ../out.tar}
+cat dst1/src/a.txt
+cat dst1/src/sub/b.txt
+
+# gzip-compressed archive (-z / .tgz)
+tar czf out.tgz src
+tar tf out.tgz
+mkdir dst2
+@{cd dst2; tar xzf ../out.tgz src/sub}
+test -f dst2/src/sub/b.txt && echo sel-ok
+test -f dst2/src/a.txt || echo sel-filtered
+
+# -k keeps existing files
+echo keepme >dst2/src/sub/b.txt
+@{cd dst2; tar xkf ../out.tar}
+cat dst2/src/sub/b.txt
+
+# stdin/stdout pipeline
+tar c src | tar t
+exit ''
