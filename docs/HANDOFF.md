@@ -1188,10 +1188,13 @@ checks). Open work in order:
 1. **(Manual hardware check)** Run `test=1` (`hwcheck.ini`) on both
    reference boards (Ryzen and Orange Pi 6 Plus) to record P3 hardware
    results alongside P2's below.
-2. **P4: Devices & storage** — PCIe enumeration via ACPI MCFG, AML
-   interpreter, virtio 1.x (`blk`, `net`, `rng`, `console`, `input`,
-   `gpu`, `9p`), NVMe/AHCI/xHCI, `#S` sd / `#u` usb, FAT ESP + native
-   CoW disk file system.
+2. **P4: Devices & storage** (15 slices in `docs/ROADMAP.md`) —
+   front-loaded `lib/flate` + `gzip`/`tar`, driver framework (`lib/regs`,
+   `lib/devtree`, `#$`, IRQ domains, DMA), AML interpreter, PCIe/ACPI
+   buses, `#S` (`virtio-blk` `sdF`, NVMe `sdN`, AHCI `sdE`), `#u` xHCI +
+   `usb/kb`, `lib/gpt` + `disk/{parts,gpt}`, `lib/fat` + `dossrv`, Rust
+   rewrite of 9front's `gefs` (`lib/gefs` + `cmd/gefs`, ADR 0011), and
+   persistent root boot + ACPI `_S5` power-off.
 
 Each piece is its own commit after `cargo xtask ci` is green (about 20
 minutes; run it in the background), with this file and, for a slice,

@@ -57,10 +57,10 @@ Dispositions: **Rewrite** (same behaviour/interface) · **Redesign**
 | Milestone | Commands |
 |---|---|
 | P3 core | `rc echo cat ls cp mv rm mkdir pwd bind mount unmount ns ps kill date sleep wc grep sed awk sort uniq tee test cmp diff tr du touch chmod basename cleanname seq xd strings tail mk ramfs srv` |
-| P4 storage | `disk/* (prep, fdisk → gpt), dossrv (FAT), new fs`, `9660srv`, `tar`, `gzip`/`flate` |
+| P4 storage | `disk/* (parts, gpt), dossrv (FAT), gefs` (Rust rewrite of 9front's `gefs`, [ADR 0011](adr/0011-gefs-disk-fs.md)), `tar`, `gzip`/`gunzip` (`lib/flate`), `usb/{usbd,kb}` (`9660srv` Later) |
 | P5 network | `ip/* (ipconfig, ping, …), ndb/* (cs, dns, query), auth/* (factotum, keyfs, secstore, authsrv, …), cpu, import, exportfs, aan, srvfs, listen, hget→webfs, tlsclient, tlssrv, ssh` (ssh client/server rewritten for SSH-2 only) |
 | P6 interactive | `rio acme sam samterm plumb page stats winwatch faces vnc screenlock colors clock` |
-| Later | `upas` (mail; redesign), `troff` family & `postscript` (consider a smaller modern doc path), `acid`, `db`, `cwfs/fossil/venti` (Q5), `replica`, `vac`, `usb/*` as user-space drivers, `games` |
+| Later | `upas` (mail; redesign), `troff` family & `postscript` (consider a smaller modern doc path), `acid`, `db`, `9660srv`, `cwfs/fossil/venti`, `replica`, `vac`, remaining `usb/*` class drivers, `games` |
 | Drop | `?a ?c ?l ?i` compilers/assemblers/linkers, `pcc cpp` (APE2 uses a standard compiler), `ssh1`, `cifs`/`nfs` client & server (re-evaluate later), `fax`, `telco`, `scuzz`, `cdfs`, `tapefs` |
 
 ## Fonts and other assets

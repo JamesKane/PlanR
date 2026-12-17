@@ -30,9 +30,9 @@ P0 Foundations ✅
 | **P1** Boot & bring-up | ✅ Done | `9boot` UEFI loader, amd64 & arm64 (EL2/EL1) bring-up, ACPI table parser + corpus, traps/backtraces, APIC/GICv3, timers, SMP, GOP console & log ring, SMEP/SMAP/UMIP/PAN. Passed on both reference boards. Deferred: arm64 BTI (needs stable Rust support). |
 | **P2** Kernel core | ✅ Done | Buddy frames, slab heap, `trait Mmu`, preemptive SMP scheduler, syscall ABI (`lib/abi`), segments/CoW `rfork`/ELF `exec`, `Chan`/`Dev` & namespaces (`#/ #c #d #e #p #r #s #| #M #P`), `qio`, notes, timers, semaphores. Audited against 9front; passed on both reference boards. |
 | **P3** Userland bootstrap | ✅ Done (QEMU/CI) | `lib/r`, `lib/regexp`, `lib/9p` (codec, server, client), `ramfs`, `rc`, full core file/namespace/text commands (`awk`, `diff`, `mk`, `grep`, `sed`, …), `boot`/`init`/`termrc`/`cpurc`, interactive serial `cons` test, 94-script 9front oracle suite on amd64 & arm64. Pending: manual `test=1` confirmation on physical Ryzen & Orange Pi 6 Plus. |
-| **P4** Devices & storage | **Next** | PCIe/ECAM, AML interpreter, virtio 1.x, NVMe/AHCI/xHCI, `#S`/`#u`, FAT ESP & native CoW disk fs. |
-| **P5** Network & distribution | Ready to start (libs) | `/net` IPv4/IPv6 + TCP, `cs`/`dns`/`ndb`/`srv`/`9fs`, `lib/sec` crypto, TLS 1.3, PAKE auth (`factotum`), `cpu`/`import`/`exportfs`. |
-| **P6** Graphics & interactive | Ready to start (libs) | `#i` draw + `memdraw`/`memlayer`, vector font rasterizer, `rio`, `acme`, `sam`, `plumber`. |
+| **P4** Devices & storage | **Next** | `flate`/`gzip`/`tar`, driver framework (`#$`), AML interpreter, PCIe/ECAM, MSI-X/ITS, DMA, `virtio-blk`, NVMe, AHCI, `#S`/`#u` + xHCI/USB HID, FAT32 (`dossrv`), Rust `gefs` ([ADR 0011](adr/0011-gefs-disk-fs.md)). |
+| **P5** Network & distribution | Ready to start (libs) | `virtio-net`, `virtio-rng`, `/net` IPv4/IPv6 + TCP, `cs`/`dns`/`ndb`/`srv`/`9fs`, `lib/sec` crypto, TLS 1.3, PAKE auth (`factotum`), `cpu`/`import`/`exportfs`. |
+| **P6** Graphics & interactive | Ready to start (libs) | `virtio-gpu`, `virtio-input`, `#i` draw + `memdraw`/`memlayer`, vector font rasterizer, `rio`, `acme`, `sam`, `plumber`. |
 | **P7** Real hardware | Blocked on P4 | Ryzen 9 7900X / X870E first, then Orange Pi 6 Plus (NVMe, RTL8125/8126, netboot, `rio`). |
 | **P8** Toolchain & self-hosting | Unblocked (parallel) | Custom Rust targets, APE2, Rust `std` port, cross-built LLVM/`rustc`/`cargo`, native reproducible rebuild. |
 | **P9** Accelerators & SoC | Blocked on P7 | IOMMU, `#H` user-space driver framework, `/dev/accel`, GPU/NPU/DPU, ACPI power & heterogeneous scheduler. |
@@ -87,24 +87,86 @@ P0 Foundations ✅
 
 ## P4: Devices & storage
 
-- PCIe enumeration via ACPI MCFG (ECAM), BARs, MSI/MSI-X.
-- **AML interpreter (ours):** enough for `_PRT`, `_CRS`, `_STA`, `_INI`,
-  `_OSC`, `_PS0/_PS3`, power buttons and shutdown/reboot (`_S5`).
-  Fuzzed and host-tested against tables in `oracle/acpi-corpus` (QEMU and
-  both target boards).
-- virtio 1.x over PCI: `blk`, `net`, `rng`, `console`, `input`, `gpu`
-  (2D first), `9p` (host share for development).
-- Native drivers: NVMe, AHCI, xHCI (keyboard, mouse, mass storage, hubs).
-- `#S` sd, `#u` usb as file servers, following the Plan 9 model.
-- File systems: FAT (ESP, read/write, ours) and **a new native disk file
-  system** (Q5) — copy-on-write with checksums and snapshots, inspired by
-  venti/fossil and 9front's gefs, not compatible with them.
+- Archiving & compression (front-loaded): `lib/flate`, `gzip`/`gunzip`,
+  and `tar`, tested against 9front / host oracles.
+- Driver framework ([DRIVER-MODEL.md](DRIVER-MODEL.md)): `lib/regs`,
+  `lib/devtree`, kernel device manager, bindings/gates/verifier, `#$`
+  device tree fs, IRQ domains (MSI/MSI-X, GICv3 ITS), and DMA broker.
+- **AML interpreter (ours):** `lib/acpi::aml` for `_HID`/`_CID`/`_STA`/
+  `_CRS`/`_PRT`/`_INI`/`_OSC`/`_PR0`/`_PR3`/`_PS0`/`_PS3`, PCC operation
+  regions, and shutdown/power-off (`_S5`), host-tested and fuzzed against
+  `oracle/acpi-corpus`.
+- PCIe enumeration via ACPI MCFG (ECAM), BARs, capabilities, FLR.
+- Storage & USB drivers: `virtio-pci` + `virtio-blk` (`sdF`), NVMe
+  (`sdN`), AHCI (`sdE`) behind `#S` (following 9front's controller
+  letters and enforcing Plan R's read-only-by-default safety rule on
+  foreign disks); xHCI (PCIe + ACPI `PNP0D10`) behind `#u` with
+  user-space `usb/usbd` + `usb/kb` HID keyboard. (Non-storage virtio
+  devices align with their phases: `virtio-net`/`virtio-rng` in P5,
+  `virtio-gpu`/`virtio-input` in P6.)
+- File systems & disk tools: `lib/gpt` + `disk/{parts,gpt}`, `lib/fat` +
+  `dossrv` (read/write FAT32 ESP), and a **Rust rewrite of 9front's
+  `gefs`** (`lib/gefs` + `cmd/gefs`, [ADR 0011](adr/0011-gefs-disk-fs.md)),
+  byte-for-byte on-disk compatible so 9front's `gefs -c` verifies our
+  images and `xtask` builds populated persistent roots on the host.
 
-**Exit:** QEMU boots from a virtio/NVMe disk image with a persistent root;
-`ls /dev/sd*` and USB HID work; reboot and power-off go through ACPI.
+**Exit:** QEMU (`amd64` and `arm64`, `virtio-blk` and `nvme`) boots from
+a persistent `gefs` root disk, writes files and snapshots across a clean
+ACPI power-off/reboot, passes `gefs -c` (cross-checked with 9front),
+exercises `dossrv` on the ESP, `ls /dev/sd*`, `#$` detach/rebind under
+I/O, and `qemu-xhci` USB HID keyboard input.
+
+**Slices** (one commit each; amd64 + arm64 in CI):
+1. `lib/flate`, `gzip`/`gunzip`, and `tar` (pure `no_std`+`alloc` library
+   + commands, host-tested and oracle-tested).
+2. `lib/regs` (typed MMIO register blocks) and `lib/devtree` (match
+   tables, dependency graph, enumeration-order naming, `#$` formats;
+   host-tested on `oracle/acpi-corpus`).
+3. AML interpreter (`lib/acpi::aml`): namespace, `_HID`/`_STA`/`_CRS`/
+   `_PRT`/`_INI`/`_OSC`/power resources/`_S5`/PCC regions, host-tested on
+   all 4 sets in `oracle/acpi-corpus` (including Ryzen's 15 SSDTs and
+   Orange Pi's DSDT) and fuzzed.
+4. Kernel device manager (`DeviceRef`, `Binding`, `Gate`, context tokens,
+   grant ledger, verifier mode, detach/reset/rebind), `#$` device tree
+   fs, early-device adoption, and reverse-topological `quiesce`.
+5. IRQ domains (amd64 MSI/MSI-X + IOAPIC `_PRT`; arm64 GICv3 ITS + LPIs
+   with erratum 2941627 + ACPI GED) and DMA broker (coherent/stream/pool,
+   direct + bounce, cache maintenance).
+6. ACPI platform bus and PCIe ECAM bus (`MCFG`, multi-window segments,
+   BARs, MSI/MSI-X/FLR/PM caps); QEMU `#$` discovery test.
+7. `#S` storage class (`SdQueues`, partition slicing, foreign-disk
+   read-only safety rule), `virtio-pci` 1.x transport, and `virtio-blk`
+   (`sdF`), with `#$` detach/rebind stress under I/O.
+8. NVMe driver (`sdN`, `#![forbid(unsafe_code)]`, Admin/I/O queues,
+   MSI-X, PRPs, flush, reset recovery), tested with QEMU `-device nvme`
+   and detach/rebind under I/O.
+9. AHCI driver (`sdE`) + `lib/gpt` (shared with `xtask`) + `disk/parts`
+   and `disk/gpt`.
+10. xHCI host controller (`#u/usb/epN.M`, attaching via PCIe and ACPI
+    `PNP0D10`) + user-space `usb/usbd` & `usb/kb` HID keyboard, tested
+    with QEMU `qemu-xhci` + `usb-kbd`.
+11. `lib/fat` (read/write FAT32 shared with `xtask`, verified with
+    `fsck.vfat`) and `cmd/dossrv` (9P server over `#S/sdX0/esp`).
+12. `gefs` core storage engine (`lib/gefs`): 16 KiB blocks, MetroHash64,
+    dual superblocks, arenas & allocation logs, CoW B-epsilon tree,
+    `ream`, and `check`; host-tested, fuzzed, crash-recovery tested, and
+    cross-checked against 9front's `gefs -c`.
+13. `gefs` snapshots, users & 9P2000 server (`cmd/gefs`): deadlists, O(1)
+    snapshots (`adm`/`main`/`empty`/`dump`), `adm/{users,ctl,status}`,
+    tested via `ninep::client` on host and over `virtio-blk`/`nvme` in
+    QEMU.
+14. Persistent root boot (`cmd/boot` discovering Plan R partitions via
+    `disk/parts` and mounting `gefs` as `/`), `xtask` host `gefs` disk
+    image builder, and `/dev/reboot` power-off through AML `_S5`.
+15. P4 exit test & CI gate (`*-real` QEMU profile on amd64 & arm64):
+    persistent `gefs` root across reboot + snapshot + `gefs -c` (and
+    9front cross-check), `dossrv`, `ls /dev/sd*`, detach stress, and
+    USB HID.
 
 ## P5: Network & distribution
 
+- `virtio-net` (`#l`) and `virtio-rng` (feeding `#c/random` and
+  `getrandom`) built on P4's `virtio-pci` transport.
 - **IP stack (ours)** behind the familiar `/net` interface:
   `/net/{tcp,udp,icmp,ipifc,arp,ndp,…}/clone|ctl|data|status|local|remote`.
   IPv4 and IPv6 from the start, with modern TCP (SACK, window scaling,
@@ -132,7 +194,8 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
 
 ## P6: Graphics & interactive
 
-- Framebuffer from GOP, then virtio-gpu.
+- Framebuffer from GOP, plus `virtio-gpu` (2D first) and `virtio-input`
+  built on P4's `virtio-pci` transport.
 - `#i` draw device with `memdraw`/`memlayer` rewritten in Rust; the draw
   protocol modernized (32-bit color, alpha, high-DPI scale factor).
 - `libdraw`, `libframe`, `libplumb` equivalents in `libr`.

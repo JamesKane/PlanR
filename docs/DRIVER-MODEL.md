@@ -222,9 +222,9 @@ pub enum WaitReason {
   order, PCI depth-first by segment, bus, device, function), and the
   number is assigned when the driver is chosen, before attach. Attaches
   then run in parallel, but names never depend on timing.
-- `sd` keeps Plan 9's letter scheme: the controller letter is assigned
-  in the same deterministic order (`sdC`, `sdD`, …). Whether NVMe gets its
-  own letter range is open (§10).
+- `sd` follows 9front's controller letters (`sdN` for NVMe, `sdE` for
+  AHCI, `sdF` for virtio-blk), assigned in deterministic enumeration
+  order.
 
 ### 4.4 Dependencies and ordering
 
@@ -707,8 +707,9 @@ class or a Mali driver with a generic name.
 |---|---|
 | **P1** (now) | Nothing new. The existing early devices (`uart16550`, `pl011`, `hpet`, interrupt controllers, timers) stay as they are; they become `Early<D>` values adopted into the tree later (A§5.4) |
 | **P2** | The `Dev` trait and `Chan`, which class devices and `#$` are built on. Context tokens for the new locks (`Sleepable`) |
-| **P4** | `lib/devtree` (matching, graph, naming, `#$` formats; host-tested on the ACPI corpus). Device manager, bindings, gates, ledger, verifier. IRQ domains (LAPIC/IOAPIC, GIC/ITS, PCI MSI-X, ACPI GED). ACPI and PCI buses. DMA direct and bounce backends. virtio-pci, virtio-blk, NVMe, AHCI on `#S`; xHCI on `#u`; virtio-net on `#l`. `#$`. Early-device adoption. Shutdown ordering. Detach stress test |
-| **P5** | `#l` grows the native NICs' queue-pair features as the IP stack needs them |
+| **P4** | `lib/devtree` (matching, graph, naming, `#$` formats; host-tested on the ACPI corpus). Device manager, bindings, gates, ledger, verifier. IRQ domains (LAPIC/IOAPIC, GIC/ITS, PCI MSI-X, ACPI GED). ACPI and PCI buses. DMA direct and bounce backends. `virtio-pci`, `virtio-blk`, NVMe, AHCI on `#S`; xHCI on `#u`. `#$`. Early-device adoption. Shutdown ordering. Detach stress test |
+| **P5** | `virtio-net` on `#l`, `virtio-rng`, and `#l`'s native NIC queue-pair features as the IP stack needs them |
+| **P6** | `virtio-gpu` and `virtio-input` on `virtio-pci` |
 | **P7** | Real hardware: ACPI-attached xHCI, RTL8125/8126, SBSA watchdog, dependency edges from power resources and PCC on the Orange Pi |
 | **P9** | IOMMU (AMD-Vi, SMMUv3) and interrupt remapping. `#H`. `dma export`/`import`. `gpufs` for Mali CSF, then RDNA. `displayfs`. NPU if documentation allows (Q9). Runtime PM |
 
@@ -735,8 +736,8 @@ server-exit teardown in CI, long before a GPU is involved.
 3. **Firmware licensing.** `mali_csffw.bin` is distributed by Arm in
    linux-firmware under its own license *(terms to check)*; the server
    loads it from `/lib/firmware`. Ties to Q9.
-4. **`sd` letters for NVMe.** Follow 9front's convention, or Plan R's
-   own? (§4.3).
+4. ~~**`sd` letters for NVMe.**~~ **Resolved:** follow 9front (`sdN` for
+   NVMe, `sdE` for AHCI, `sdF` for virtio-blk).
 5. **`Serialized` and kprocs.** Should a serialized driver's kproc take
    the binding's lock (simpler drivers) or run beside class calls (lower
    latency)? AbyssBSD takes the lock (A§17.1); same here, until the P4
