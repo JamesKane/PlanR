@@ -75,7 +75,7 @@ fn image_of(c: &Chan) -> Result<Image> {
             return Err("exec file too large".into());
         }
         data.resize(at + IO_MAX, 0);
-        let n = c.read(&mut data[at..], at as u64)?;
+        let n = c.dev.read(c, &mut data[at..], at as u64)?;
         data.truncate(at + n);
         if n == 0 {
             return Ok(Image::owned(data.into()));

@@ -238,6 +238,14 @@ fn unions() -> Check {
     r::bind(c"#r", c"/dev", BindFlags::BEFORE).map_err(|_| "bind -b #r /dev failed")?;
     ensure(lists(c"/dev", "rtc")?, "/dev lacks rtc")?;
     ensure(lists(c"/dev", "cons")?, "/dev lacks cons")?;
+    // Union directory read ignores non-zero offsets and rewinds at 0.
+    let dfd = r::open(c"/dev", READ).map_err(|_| "open /dev failed")?;
+    let mut ubuf = [0u8; 4096];
+    let n1 = r::pread(dfd, &mut ubuf, 999).map_err(|_| "union pread at non-zero failed")?;
+    ensure(n1 > 0, "union pread returned 0")?;
+    let n0 = r::pread(dfd, &mut ubuf, 0).map_err(|_| "union pread rewind failed")?;
+    ensure(n0 > 0, "union pread rewind returned 0")?;
+    r::close(dfd).map_err(|_| "close /dev failed")?;
     let mut buf = [0u8; 64];
     let n = slurp(c"/dev/rtc", &mut buf)?;
     ensure(number(&buf[..n]).is_some(), "/dev/rtc")?;
@@ -270,6 +278,12 @@ fn descriptors() -> Check {
     )?;
     ensure(r::dup(fd, Some(20)) == Ok(20), "dup to 20")?;
     r::close(20).map_err(|_| "close 20 failed")?;
+    fails(
+        r::dup(fd, Some(100)),
+        b"fd out of range or not open",
+        "dup past table + DELTAFD",
+    )?;
+    ensure(r::fd2path(fd, &mut []) == Ok(0), "fd2path with 0-byte buffer")?;
 
     r::bind(c"#d", c"/fd", BindFlags::empty()).map_err(|_| "bind #d /fd failed")?;
     let mut nb = [0u8; 64];
@@ -334,6 +348,62 @@ fn directories() -> Check {
         b"file is a directory",
         "seek in a directory",
     )?;
+    fails(
+        r::seek(fd, 0, Whence::Current),
+        b"file is a directory",
+        "seek current in a directory",
+    )?;
+    fails(
+        r::seek(fd, 0, Whence::End),
+        b"file is a directory",
+        "seek end in a directory",
+    )?;
+    // `mountfix`: reading `/` rewrites replaced mount points (such as `env`,
+    // where `#e` is bound) to the mounted device's stat keeping the name,
+    // while leaving union mount points that still contain the original alone.
+    // Using a small buffer also exercises `dirrock` overflow.
+    r::bind(c"#r", c"/mnt", BindFlags::BEFORE).map_err(|_| "bind -b #r /mnt failed")?;
+    let mut dbuf = [0u8; 128];
+    let mut saw_env_mounted = false;
+    let mut saw_mnt_unrewritten = false;
+    loop {
+        let n = r::read(fd, &mut dbuf).map_err(|_| "small dir read of / failed")?;
+        if n == 0 {
+            break;
+        }
+        for d in r::dirs(&dbuf[..n]) {
+            if d.name == "env" && d.ty == u16::from(b'e') {
+                saw_env_mounted = true;
+            }
+            if d.name == "mnt" && d.ty == u16::from(b'/') {
+                saw_mnt_unrewritten = true;
+            }
+        }
+    }
+    r::unmount(Some(c"#r"), c"/mnt").map_err(|_| "unmount #r /mnt failed")?;
+    ensure(saw_env_mounted, "mountfix did not rewrite /env")?;
+    ensure(saw_mnt_unrewritten, "mountfix rewrote union mount /mnt")?;
+    // 9front `sysfstat` names the result by the last element of its path.
+    let efd = r::open(c"/env", READ).map_err(|_| "cannot open /env")?;
+    let mut fsb = [0u8; 128];
+    let fn_ = r::fstat(efd, &mut fsb).map_err(|_| "fstat /env failed")?;
+    r::close(efd).map_err(|_| "close /env failed")?;
+    let (fd_dir, _) = Dir::decode(&fsb[..fn_]).ok_or("bad fstat /env")?;
+    ensure(fd_dir.name == "env", "fstat /env name")?;
+    fails(
+        r::pread(fd, &mut dbuf, 1),
+        b"seek in directory",
+        "pread of plain directory at wrong offset",
+    )?;
+    ensure(
+        r::pread(fd, &mut dbuf, 0).is_ok_and(|n| n > 0),
+        "pread at 0 rewinds plain directory",
+    )?;
+    ensure(r::seek(fd, 0, Whence::Start) == Ok(0), "seek to 0 on directory")?;
+    ensure(
+        r::read(fd, &mut dbuf).is_ok_and(|n| n > 0),
+        "read after seek(0) on directory",
+    )?;
     r::close(fd).map_err(|_| "close failed")
 }
 
@@ -359,6 +429,11 @@ fn errors() -> Check {
         b"'/env' file is a directory",
         "a directory opened to write",
     )?;
+    fails(
+        r::open(c"/env/greeting", mode_excl()),
+        b"bad arg in system call",
+        "open with OEXCL",
+    )?;
     let mut b = [0u8; 64];
     let n = Dir::DONT_TOUCH.encode(&mut b).unwrap_or(0);
     fails(r::wstat(c"#c/cons", &b[..n]), b"permission denied", "wstat on #c/cons")?;
@@ -366,6 +441,16 @@ fn errors() -> Check {
         r::wstat(c"#c/cons", &b[..n - 1]),
         b"malformed stat buffer",
         "a short wstat buffer",
+    )?;
+    let bad_name = Dir {
+        name: "a/b",
+        ..Dir::DONT_TOUCH
+    };
+    let n = bad_name.encode(&mut b).unwrap_or(0);
+    fails(
+        r::wstat(c"/env/greeting", &b[..n]),
+        b"bad character in file name: a/b",
+        "wstat with slash in name",
     )?;
     fails(
         r::stat(c"/env/greeting", &mut b[..1]),
@@ -383,6 +468,12 @@ fn errors() -> Check {
         r::write(fd, b"x"),
         b"inappropriate use of fd",
         "write on a read-only fd",
+    )?;
+    fails(r::seek(fd, -1, Whence::Start), b"negative i/o offset", "negative seek")?;
+    fails(
+        r::seek(fd, -100, Whence::End),
+        b"negative i/o offset",
+        "negative seek from end",
     )?;
     r::close(fd).map_err(|_| "close failed")
 }

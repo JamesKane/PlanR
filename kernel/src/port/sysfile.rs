@@ -18,7 +18,8 @@ use crate::port::dev::Dev;
 use crate::port::devmnt;
 use crate::port::devpipe::PIPE;
 use crate::port::error::{
-    EBADARG, EBADCHAR, EBADSTAT, EBADUSEFD, EGREG, EISDIR, EISMTPT, EISSTREAM, ENOATTACH, ESHORTSTAT, Error, Result,
+    EBADARG, EBADCHAR, EBADSTAT, EBADUSEFD, EGREG, EISDIR, EISMTPT, EISSTREAM, ENEGOFF, ENOATTACH, ESHORTSTAT, Error,
+    Result,
 };
 use crate::port::pgrp::{self, NameSpace};
 use crate::port::uaccess;
@@ -46,25 +47,46 @@ pub(crate) fn name_arg(p: u64) -> Result<String> {
     })
 }
 
-fn mode_arg(raw: u64) -> Result<OpenMode> {
-    OpenMode::from_raw(raw).ok_or_else(|| EBADARG.into())
+fn open_mode_arg(raw: u64, allow_excl: bool) -> Result<OpenMode> {
+    let mode = OpenMode::from_raw(raw).ok_or(EBADARG)?;
+    if !allow_excl && mode.flags.contains(OpenFlags::EXCL) {
+        return Err(EBADARG.into());
+    }
+    Ok(mode)
 }
 
 /// An offset argument: a non-negative `i64`.
 fn offset_arg(raw: u64) -> Result<u64> {
-    i64::try_from(raw)
-        .map(|_| raw)
-        .map_err(|_| "negative i/o offset".into())
+    i64::try_from(raw).map(|_| raw).map_err(|_| ENEGOFF.into())
 }
 
-fn chan_of(fd: u64) -> Result<Arc<Chan>> {
-    pgrp::fgrp()?.get(fd)
+/// Plan 9's `fdtochan`: the open chan on `fd`, checking that it is not
+/// carrying a mount (`CMSG`) when `chkmnt`, and that its open mode allows
+/// `mode` (if `Some`).
+fn fdtochan(fd: u64, mode: Option<Access>, chkmnt: bool) -> Result<Arc<Chan>> {
+    let c = pgrp::fgrp()?.get(fd)?;
+    if chkmnt && c.is_transport() {
+        return Err(EBADUSEFD.into());
+    }
+    if let Some(want) = mode {
+        let have = c.mode.ok_or(EBADUSEFD)?.access;
+        let have = if have == Access::Exec { Access::Read } else { have };
+        let ok = match want {
+            Access::Read | Access::Write => have == want || have == Access::ReadWrite,
+            Access::ReadWrite => have == Access::ReadWrite,
+            Access::Exec => have == Access::Read || have == Access::ReadWrite,
+        };
+        if !ok {
+            return Err(EBADUSEFD.into());
+        }
+    }
+    Ok(c)
 }
 
 /// `open(name, mode) -> fd`
 pub(crate) fn open(name: u64, mode: u64) -> Result<u64> {
     let name = name_arg(name)?;
-    let mode = mode_arg(mode)?;
+    let mode = open_mode_arg(mode, false)?;
     let c = {
         let ns = NameSpace::current()?;
         chan::open(&ns.names(), &name, mode)?
@@ -76,7 +98,7 @@ pub(crate) fn open(name: u64, mode: u64) -> Result<u64> {
 /// `create(name, mode, perm) -> fd`
 pub(crate) fn create(name: u64, mode: u64, perm: u64) -> Result<u64> {
     let name = name_arg(name)?;
-    let mode = mode_arg(mode)?;
+    let mode = open_mode_arg(mode, true)?;
     let perm = u32::try_from(perm).map_err(|_| EBADARG)?;
     let c = {
         let ns = NameSpace::current()?;
@@ -96,15 +118,18 @@ pub(crate) fn close(fd: u64) -> Result<u64> {
 /// `read(fd, buf, n)` at the descriptor's offset, or `pread` at `offset`.
 pub(crate) fn read(fd: u64, buf: u64, n: u64, offset: Option<u64>) -> Result<u64> {
     let offset = offset.map(offset_arg).transpose()?;
-    let c = chan_of(fd)?;
-    if !c.readable() {
-        return Err(EBADUSEFD.into());
-    }
+    let c = fdtochan(fd, Some(Access::Read), true)?;
     let n = usize::try_from(n).unwrap_or(usize::MAX).min(IO_MAX);
     uaccess::check(buf, n)?;
     let mut k = alloc::vec![0u8; n];
+    if c.qid.is_dir() {
+        let ns = NameSpace::current()?;
+        let got = c.read_dir(ns.pgrp(), &mut k, offset)?.min(n);
+        uaccess::copy_out(buf, &k[..got])?;
+        return Ok(got as u64);
+    }
     let at = offset.unwrap_or_else(|| c.offset.load(Ordering::Relaxed));
-    let got = c.read(&mut k, at)?.min(n);
+    let got = c.dev.read(&c, &mut k, at)?.min(n);
     uaccess::copy_out(buf, &k[..got])?;
     if offset.is_none() {
         c.offset.fetch_add(got as u64, Ordering::Relaxed);
@@ -116,47 +141,55 @@ pub(crate) fn read(fd: u64, buf: u64, n: u64, offset: Option<u64>) -> Result<u64
 /// `offset`.
 pub(crate) fn write(fd: u64, buf: u64, n: u64, offset: Option<u64>) -> Result<u64> {
     let offset = offset.map(offset_arg).transpose()?;
-    let c = chan_of(fd)?;
-    if !c.writable() {
-        return Err(EBADUSEFD.into());
-    }
+    let c = fdtochan(fd, Some(Access::Write), true)?;
     if c.qid.is_dir() {
         return Err(EISDIR.into());
     }
     let n = usize::try_from(n).map_err(|_| EBADARG)?;
     uaccess::check(buf, n)?;
-    let at = offset.unwrap_or_else(|| c.offset.load(Ordering::Relaxed));
+    let at = match offset {
+        Some(off) => off,
+        None => c.offset.fetch_add(n as u64, Ordering::Relaxed),
+    };
     let mut k = alloc::vec![0u8; n.min(IO_MAX)];
     let mut done = 0;
-    while done < n {
-        let len = (n - done).min(IO_MAX);
-        uaccess::copy_in(&mut k[..len], buf + done as u64)?;
-        let w = c.dev.write(&c, &k[..len], at + done as u64)?.min(len);
-        done += w;
-        if w < len {
-            break;
+    let res: Result<()> = (|| {
+        while done < n {
+            let len = (n - done).min(IO_MAX);
+            uaccess::copy_in(&mut k[..len], buf + done as u64)?;
+            let w = c.dev.write(&c, &k[..len], at + done as u64)?.min(len);
+            done += w;
+            if w < len {
+                break;
+            }
         }
+        Ok(())
+    })();
+    if offset.is_none() && done < n {
+        c.offset.fetch_sub((n - done) as u64, Ordering::Relaxed);
     }
-    if offset.is_none() {
-        c.offset.fetch_add(done as u64, Ordering::Relaxed);
-    }
+    res?;
     Ok(done as u64)
 }
 
-/// Plan 9's `pathlast`: the last element of a name, empty for `/`.
-fn pathlast(name: &str) -> &str {
-    name.rfind('/').map_or(name, |i| &name[i + 1..])
+/// 9front's `pathlast`: the last element of a non-empty name, empty for `/`.
+fn pathlast(name: &str) -> Option<&str> {
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.rfind('/').map_or(name, |i| &name[i + 1..]))
+    }
 }
 
-/// The chan's stat, named by the last element of its name, as Plan 9's
-/// `sysstat` has `dirsetname` do.
+/// The chan's stat, named by the last element of its path, as 9front's
+/// `sysstat` and `sysfstat` have `dirsetname` do.
 fn stat_of(c: &Chan) -> Result<Vec<u8>> {
     let b = c.dev.stat(c)?;
-    let (d, _) = Dir::decode(&b).ok_or(EBADSTAT)?;
-    let d = Dir {
-        name: pathlast(c.name()),
-        ..d
+    let Some(name) = pathlast(c.name()) else {
+        return Ok(b);
     };
+    let (d, _) = Dir::decode(&b).ok_or(EBADSTAT)?;
+    let d = Dir { name, ..d };
     let mut out = alloc::vec![0u8; d.size()];
     d.encode(&mut out).ok_or(EBADSTAT)?;
     Ok(out)
@@ -185,15 +218,17 @@ pub(crate) fn stat(name: u64, buf: u64, n: u64) -> Result<u64> {
     stat_out(&s, buf, n)
 }
 
-/// `fstat(fd, buf, n) -> n`: the device's own stat, name and all, as
-/// Plan 9's.
+/// `fstat(fd, buf, n) -> n`: named by the last element of its path, as
+/// 9front's `sysfstat` does.
 pub(crate) fn fstat(fd: u64, buf: u64, n: u64) -> Result<u64> {
-    let c = chan_of(fd)?;
-    let s = c.dev.stat(&c)?;
+    let c = fdtochan(fd, None, false)?;
+    let s = stat_of(&c)?;
     stat_out(&s, buf, n)
 }
 
-/// The `Dir` a `wstat` call passes, in `n` bytes at `buf`.
+/// The `Dir` a `wstat` call passes, in `n` bytes at `buf` (Plan 9's
+/// `validstat`): checks framing and that any new name holds no `/` or
+/// control characters.
 fn stat_in(buf: u64, n: u64) -> Result<Vec<u8>> {
     let n = usize::try_from(n)
         .ok()
@@ -202,7 +237,12 @@ fn stat_in(buf: u64, n: u64) -> Result<Vec<u8>> {
     let mut b = alloc::vec![0u8; n];
     uaccess::copy_in(&mut b, buf)?;
     match Dir::decode(&b) {
-        Some((_, used)) if used == n => Ok(b),
+        Some((d, used)) if used == n => {
+            if d.name != "/" {
+                chan::validname(d.name, false)?;
+            }
+            Ok(b)
+        }
         _ => Err(EBADSTAT.into()),
     }
 }
@@ -232,13 +272,14 @@ pub(crate) fn wstat(name: u64, buf: u64, n: u64) -> Result<u64> {
 /// `fwstat(fd, buf, n)`
 pub(crate) fn fwstat(fd: u64, buf: u64, n: u64) -> Result<u64> {
     let b = stat_in(buf, n)?;
-    wstat_chan(&*chan_of(fd)?, &b)
+    let c = fdtochan(fd, None, true)?;
+    wstat_chan(&c, &b)
 }
 
 /// `seek(fd, offset, whence) -> offset`: a directory seeks only to its
 /// start, and a pipe not at all.
 pub(crate) fn seek(fd: u64, offset: u64, whence: u64) -> Result<u64> {
-    let c = chan_of(fd)?;
+    let c = fdtochan(fd, None, true)?;
     if c.dev.dc() == '|' {
         return Err(EISSTREAM.into());
     }
@@ -250,18 +291,25 @@ pub(crate) fn seek(fd: u64, offset: u64, whence: u64) -> Result<u64> {
             return Err(EISDIR.into());
         }
         c.offset.store(0, Ordering::Relaxed);
+        c.reset_dir();
         return Ok(0);
     }
     let base = match whence {
         Whence::Start => 0,
         Whence::Current => c.offset.load(Ordering::Relaxed),
-        Whence::End => Dir::decode(&c.dev.stat(&c)?).ok_or(EBADSTAT)?.0.length,
+        Whence::End => {
+            let b = c
+                .dev
+                .stat(&c)
+                .map_err(|_| Error::from("internal error: stat error in seek"))?;
+            Dir::decode(&b).ok_or("internal error: stat error in seek")?.0.length
+        }
     };
     let new = i64::try_from(base)
         .ok()
         .and_then(|b| b.checked_add(off))
         .and_then(|n| u64::try_from(n).ok())
-        .ok_or("negative seek offset")?;
+        .ok_or(ENEGOFF)?;
     c.offset.store(new, Ordering::Relaxed);
     Ok(new)
 }
@@ -282,10 +330,10 @@ pub(crate) fn remove(name: u64) -> Result<u64> {
 /// `fd2path(fd, buf, n)`: the name the descriptor's file was opened by,
 /// with a NUL, cut to fit.
 pub(crate) fn fd2path(fd: u64, buf: u64, n: u64) -> Result<u64> {
-    let c = chan_of(fd)?;
+    let c = fdtochan(fd, None, false)?;
     let n = usize::try_from(n).map_err(|_| EBADARG)?;
     if n == 0 {
-        return Err(EBADARG.into());
+        return Ok(0);
     }
     let mut s = c.name().as_bytes().to_vec();
     s.truncate(n - 1);
@@ -384,18 +432,22 @@ fn mode_read() -> OpenMode {
 }
 
 /// `mount(fd, afd, old, flags, aname) -> id`: attaches to the 9P server on `fd`
-/// and mounts its tree `aname` (null for the default) on `old`, as `bind`
-/// would; `afd` is a file from `fauth`, or -1.
+/// and mounts its tree `aname` on `old`, as `bind` would; `afd` is a file
+/// from `fauth`, or -1.
 pub(crate) fn mount(fd: u64, afd: u64, old: u64, flags: u64, aname: u64) -> Result<u64> {
     let flags = bind_flags(flags)?;
-    let aname = if aname == 0 { String::new() } else { name_arg(aname)? };
+    let aname = name_arg(aname)?;
     chan::validname(&aname, true)?;
     let ns = NameSpace::current()?;
     if ns.pgrp().noattach() {
         return Err(ENOATTACH.into());
     }
-    let c = chan_of(fd)?;
-    let afile = if afd == u64::MAX { None } else { Some(chan_of(afd)?) };
+    let c = fdtochan(fd, Some(Access::ReadWrite), false)?;
+    let afile = if afd == u64::MAX {
+        None
+    } else {
+        Some(fdtochan(afd, Some(Access::ReadWrite), false)?)
+    };
     let root = devmnt::attach(&c, afile.as_deref(), &aname)?;
     drop(afile);
     let old = name_arg(old)?;
@@ -422,7 +474,7 @@ pub(crate) fn fversion(fd: u64, msize: u64, buf: u64, n: u64) -> Result<u64> {
     }
     let v = String::from_utf8(v).map_err(|_| EBADARG)?;
     let msize = u32::try_from(msize).map_err(|_| EBADARG)?;
-    let got = devmnt::fversion(&chan_of(fd)?, msize, &v)?;
+    let got = devmnt::fversion(&fdtochan(fd, Some(Access::ReadWrite), false)?, msize, &v)?;
     if n > 0 {
         if got.len() > n {
             return Err("i/o count too small".into());
@@ -435,10 +487,11 @@ pub(crate) fn fversion(fd: u64, msize: u64, buf: u64, n: u64) -> Result<u64> {
 /// `fauth(fd, aname) -> fd`: a file for authenticating to the 9P server
 /// on `fd`, for `mount` to pass on.
 pub(crate) fn fauth(fd: u64, aname: u64) -> Result<u64> {
-    let aname = if aname == 0 { String::new() } else { name_arg(aname)? };
+    let aname = name_arg(aname)?;
+    chan::validname(&aname, true)?;
     if NameSpace::current()?.pgrp().noattach() {
         return Err(ENOATTACH.into());
     }
-    let a = devmnt::auth(&chan_of(fd)?, &aname)?;
+    let a = devmnt::auth(&fdtochan(fd, Some(Access::ReadWrite), false)?, &aname)?;
     Ok(pgrp::fgrp()?.add(a, false)? as u64)
 }

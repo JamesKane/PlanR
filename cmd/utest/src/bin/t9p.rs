@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use abi::{DMDIR, QTDIR, QTFILE};
 use ninep::{NOFID, Qid, Rmsg, Tmsg};
-use r::{Access, BindFlags, Dir, NoteHow, OpenFlags, OpenMode, RforkFlags as F};
+use r::{Access, BindFlags, Dir, NoteHow, OpenFlags, OpenMode, RforkFlags as F, Whence};
 
 r::main!(run);
 
@@ -161,13 +161,34 @@ fn session(c: r::Fd) -> Check {
 }
 
 fn mount(c: r::Fd) -> Check {
+    // A chan carrying a 9P session (`CMSG`) rejects read, write, seek and
+    // fwstat, while fstat and fd2path still work.
+    let mut buf = [0u8; 64];
+    let mut st = [0u8; 128];
+    let dn = Dir::DONT_TOUCH.encode(&mut st).unwrap_or(0);
+    fails(r::read(c, &mut buf), b"inappropriate use of fd", "read on CMSG fd")?;
+    fails(r::write(c, b"x"), b"inappropriate use of fd", "write on CMSG fd")?;
+    fails(
+        r::seek(c, 0, Whence::Start),
+        b"inappropriate use of fd",
+        "seek on CMSG fd",
+    )?;
+    fails(r::fwstat(c, &st[..dn]), b"inappropriate use of fd", "fwstat on CMSG fd")?;
+    r::fstat(c, &mut st).map_err(|_| "fstat on CMSG fd failed")?;
+    r::fd2path(c, &mut buf).map_err(|_| "fd2path on CMSG fd failed")?;
+    // A null `aname` is a bad address, as in Plan 9.
+    // SAFETY: tests the kernel's null-pointer check on `aname`.
+    let null_spec = unsafe { r::syscall(abi::Sys::Mount, [c as u64, u64::MAX, c"/mnt".as_ptr() as u64, 0, 0, 0]) };
+    ensure(
+        null_spec.is_err() && r::Error::last().as_bytes() == b"bad address in system call",
+        "mount with null aname",
+    )?;
     // A mount closes the descriptor it is given, as Plan 9's does, so it
     // gets a copy; creating in it needs `CREATE`, as in Plan 9.
     let m = r::dup(c, None).map_err(|_| "dup failed")?;
     r::mount(m, None, c"/n", BindFlags::CREATE, c"").map_err(|_| "mount failed")?;
     fails(r::close(m), b"fd out of range or not open", "mount left its fd open")?;
     fails(r::open(c"#M", READ), b"mount/attach disallowed", "#M attached by name")?;
-    let mut buf = [0u8; 64];
     let n = read_file(c"/n/hello", &mut buf).map_err(|_| "read /n/hello failed")?;
     ensure(&buf[..n] == HELLO, "/n/hello's contents")
 }

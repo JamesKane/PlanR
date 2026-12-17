@@ -31,12 +31,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::{Access, DMDIR, ERRMAX, OpenFlags, OpenMode, Qid};
+use abi::{Access, DMDIR, Dir, ERRMAX, OpenFlags, OpenMode, Qid};
 
 use crate::port::dev::{self, Dev};
-use crate::port::error::{EBADCHAR, EBADOFFSET, EBADSHARP, EEXIST, ENOATTACH, ENOCREATE, ENOTDIR, Error, Result};
+use crate::port::error::{
+    EBADCHAR, EBADSHARP, EEXIST, ENOATTACH, ENOCREATE, ENOTDIR, ESEEKDIR, ESHORTSTAT, Error, Result,
+};
 use crate::port::lock::SpinLock;
 use crate::port::pgrp::{Mount, Pgrp};
 
@@ -126,8 +128,9 @@ pub(crate) struct Chan {
     /// Reached by crossing a mount point at its last element (Plan 9's
     /// `ismtpt`), so not to be removed or renamed.
     pub(crate) ismtpt: bool,
-    /// Where a read of the union has got to.
-    union_read: SpinLock<Option<UnionRead>>,
+    /// State for reading a directory: its device offset, union position
+    /// and any entries `mountfix` held over (`dirrock`).
+    dir_state: SpinLock<Option<DirState>>,
     /// The device's own state for the file, which chans walked from it
     /// share (Plan 9's `c->aux`): a pipe's queues, say.
     aux: Option<Arc<dyn Any + Send + Sync>>,
@@ -136,13 +139,26 @@ pub(crate) struct Chan {
     mux: SpinLock<Option<Arc<dyn Any + Send + Sync>>>,
 }
 
-/// How far through a union a directory read has got.
-struct UnionRead {
+/// State for reading a directory (plain or union): Plan 9's `devoffset`,
+/// `dri`/`umc` and `dirrock`.
+struct DirState {
+    devoffset: u64,
     member: usize,
     open: Option<Arc<Chan>>,
-    /// The offset in the member, and in the union.
     inner: u64,
-    outer: u64,
+    rock: Vec<u8>,
+}
+
+impl DirState {
+    fn new() -> DirState {
+        DirState {
+            devoffset: 0,
+            member: 0,
+            open: None,
+            inner: 0,
+            rock: Vec::new(),
+        }
+    }
 }
 
 impl fmt::Debug for Chan {
@@ -169,7 +185,7 @@ impl Chan {
             offset: AtomicU64::new(0),
             union: None,
             ismtpt: false,
-            union_read: SpinLock::new(None),
+            dir_state: SpinLock::new(None),
             aux: None,
             mux: SpinLock::new(None),
         }
@@ -260,60 +276,179 @@ impl Chan {
             .is_some_and(|m| matches!(m.access, Access::Write | Access::ReadWrite))
     }
 
-    /// Reads at `offset`; a union directory reads its members in turn,
-    /// each from its start, so it reads on only from where the last read
-    /// stopped, or from 0.
-    pub(crate) fn read(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
-        let Some(members) = self.union.as_ref().filter(|_| self.qid.is_dir()) else {
-            return self.dev.read(self, buf, offset);
+    /// Resets directory-read state (device offset, union position and
+    /// `dirrock`): called when seeking a directory to 0.
+    pub(crate) fn reset_dir(&self) {
+        let old = self.dir_state.lock().take();
+        drop(old);
+    }
+
+    /// Reads a directory (plain or union), rewriting mount-point entries
+    /// via `mountfix` and stashing overflow in `dirrock`.
+    ///
+    /// Plan 9's rules: offset 0 rewinds; a `pread` of a plain directory at
+    /// any offset other than its current one fails with `seek in directory`;
+    /// a union read ignores any non-zero offset and skips members whose open
+    /// or read fails.
+    pub(crate) fn read_dir(&self, pgrp: &Pgrp, buf: &mut [u8], offset: Option<u64>) -> Result<usize> {
+        let cur = self.offset.load(Ordering::Relaxed);
+        let at = offset.unwrap_or(cur);
+        let mut st = if at == 0 {
+            self.offset.store(0, Ordering::Relaxed);
+            self.reset_dir();
+            DirState::new()
+        } else {
+            if self.union.is_none() && at != cur {
+                return Err(ESEEKDIR.into());
+            }
+            self.dir_state.lock().take().unwrap_or_else(DirState::new)
         };
-        let mut st = self.union_read.lock().take();
-        if offset == 0 {
-            st = None;
+        if buf.is_empty() {
+            let old = self.dir_state.lock().replace(st);
+            drop(old);
+            return Ok(0);
         }
-        let mut st = st.unwrap_or(UnionRead {
-            member: 0,
-            open: None,
-            inner: 0,
-            outer: 0,
-        });
-        if st.outer != offset {
-            return Err(EBADOFFSET.into());
+        let r = if st.rock.is_empty() {
+            match self.read_dir_raw(&mut st, buf) {
+                Ok((0, _)) => Ok(0),
+                Ok((raw_n, src)) => mountfix(pgrp, src.0, src.1, buf, raw_n, &mut st.rock),
+                Err(e) => Err(e),
+            }
+        } else {
+            drain_rock(&mut st.rock, buf)
+        };
+        let old = self.dir_state.lock().replace(st);
+        drop(old);
+        if let Ok(got) = r {
+            self.offset.fetch_add(got as u64, Ordering::Relaxed);
         }
-        let r = loop {
+        r
+    }
+
+    /// Reads one raw batch of directory entries from the device or the next
+    /// union member, returning `(bytes, (source_dev, source_devno))`.
+    fn read_dir_raw(&self, st: &mut DirState, buf: &mut [u8]) -> Result<(usize, (&'static dyn Dev, u32))> {
+        let Some(members) = self.union.as_ref() else {
+            let n = self.dev.read(self, buf, st.devoffset)?.min(buf.len());
+            st.devoffset += n as u64;
+            return Ok((n, (self.dev, self.devno)));
+        };
+        let read = OpenMode {
+            access: Access::Read,
+            flags: OpenFlags::empty(),
+        };
+        loop {
             let Some(m) = members.get(st.member) else {
-                break Ok(0);
+                return Ok((0, (self.dev, self.devno)));
             };
             if st.open.is_none() {
-                let read = OpenMode {
-                    access: Access::Read,
-                    flags: OpenFlags::empty(),
-                };
-                // A member that cannot be read is left out.
                 let mut c = m.to.unopened();
                 c.path = self.path.clone();
                 st.open = m.to.dev.open(c, read).ok();
             }
-            let n = match &st.open {
+            let got = match &st.open {
                 Some(c) => match c.dev.read(c, buf, st.inner) {
-                    Ok(n) => n,
-                    Err(e) => break Err(e),
+                    Ok(n) if n > 0 => Some((n.min(buf.len()), (c.dev, c.devno))),
+                    Ok(_) | Err(_) => None,
                 },
-                None => 0,
+                None => None,
             };
-            if n > 0 {
+            if let Some((n, src)) = got {
                 st.inner += n as u64;
-                st.outer += n as u64;
-                break Ok(n);
+                return Ok((n, src));
             }
             st.member += 1;
             st.open = None;
             st.inner = 0;
-        };
-        let old = self.union_read.lock().replace(st);
-        drop(old);
-        r
+        }
     }
+}
+
+/// Copies as many whole `Dir` entries as fit from `rock` into `buf`.
+fn drain_rock(rock: &mut Vec<u8>, buf: &mut [u8]) -> Result<usize> {
+    let mut copied = 0;
+    while copied < rock.len() {
+        let Some((_, used)) = Dir::decode(&rock[copied..]) else {
+            rock.clear();
+            break;
+        };
+        if copied + used > buf.len() {
+            break;
+        }
+        copied += used;
+    }
+    if copied == 0 {
+        return Err(ESHORTSTAT.into());
+    }
+    buf[..copied].copy_from_slice(&rock[..copied]);
+    rock.drain(..copied);
+    Ok(copied)
+}
+
+/// Plan 9's `mountfix`: rewrites each directory entry in `buf[..raw_n]` that
+/// is a mount point to the stat of what is mounted there, keeping its name.
+/// Entries that overflow `buf` are kept in `rock` for the next read.
+fn mountfix(
+    pgrp: &Pgrp,
+    src_dev: &dyn Dev,
+    src_devno: u32,
+    buf: &mut [u8],
+    raw_n: usize,
+    rock: &mut Vec<u8>,
+) -> Result<usize> {
+    // Fast path: if no entry in this batch needs rewriting, nothing changes.
+    let mut any = false;
+    let mut off = 0;
+    while off < raw_n {
+        let Some((d, used)) = Dir::decode(&buf[off..raw_n]) else {
+            return Ok(raw_n);
+        };
+        if pgrp
+            .findmount(src_dev, src_devno, d.qid)
+            .is_some_and(|(_, members)| !members.iter().any(|m| m.to.is(src_dev, src_devno, d.qid)))
+        {
+            any = true;
+            break;
+        }
+        off += used;
+    }
+    if !any {
+        return Ok(raw_n);
+    }
+    let mut out = Vec::with_capacity(buf.len());
+    let mut off = 0;
+    while off < raw_n {
+        let Some((d, used)) = Dir::decode(&buf[off..raw_n]) else {
+            break;
+        };
+        let entry = &buf[off..off + used];
+        off += used;
+        let rewritten = pgrp.findmount(src_dev, src_devno, d.qid).and_then(|(_, members)| {
+            // If it is a union directory and the original is still in the
+            // union, do not rewrite the entry (9front `mountfix`).
+            if members.iter().any(|m| m.to.is(src_dev, src_devno, d.qid)) {
+                return None;
+            }
+            let target = &members[0].to;
+            let sb = target.dev.stat(target).ok()?;
+            let (md, _) = Dir::decode(&sb)?;
+            let fixed = Dir { name: d.name, ..md };
+            let mut enc = alloc::vec![0u8; fixed.size()];
+            fixed.encode(&mut enc)?;
+            Some(enc)
+        });
+        let bytes = rewritten.as_deref().unwrap_or(entry);
+        if rock.is_empty() && out.len() + bytes.len() <= buf.len() {
+            out.extend_from_slice(bytes);
+        } else {
+            rock.extend_from_slice(bytes);
+        }
+    }
+    if out.is_empty() && !rock.is_empty() {
+        return Err(ESHORTSTAT.into());
+    }
+    buf[..out.len()].copy_from_slice(&out);
+    Ok(out.len())
 }
 
 impl Drop for Chan {

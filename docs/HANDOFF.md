@@ -1,11 +1,11 @@
 # Handoff
 
 Where work stands, for picking it up in a new session. Last updated
-2026-10-19: P3 slices 1 to 10 (console input, libr base, libr system
+2026-12-17: P3 slices 1 to 10 (console input, libr base, libr system
 layer, the 9P server framework and `ramfs`, `rc` parts 1 and 2, the
 oracle harness, the file commands, the name-space commands and the real
 boot and init, regular expressions and the text commands) are done, and
-part 1 of the kernel audit against Plan 9's source (names, `chan.c`).
+parts 1 and 2 of the kernel audit (`chan.c` and `sysfile.c`).
 
 ## State
 
@@ -988,75 +988,80 @@ part 1 of the kernel audit against Plan 9's source (names, `chan.c`).
        unknown device and exec of a directory, and its `.err` (and
        `cp`'s, `mv`'s, `chmod`'s) holds Plan 9's text; `expect/ns` was
        wrong: binding a union binds its first member, which `ns` names.
-     - Still to audit: the rest of `sysfile.c` (read's directory
-       offsets and `mountfix`, `fdtochan`'s checks, `seek`, `dup`,
-       `fd2path`), the devices against their `dev*.c`, and `sysproc.c`
-       and `proc.c`.
+     - Still to audit (after part 1): the rest of `sysfile.c` (done in
+       part 2 below), the devices against their `dev*.c`, and
+       `sysproc.c` and `proc.c`.
+
+  The kernel audit, part 2 (2026-12-17): the rest of `sysfile.c`,
+  against 9front's `sys/src/9/port/sysfile.c`:
+     - **Directory reads and `mountfix`** (`port/chan.rs`, `sysfile.rs`):
+       `Chan::read_dir` maintains `devoffset`, union position and
+       `dirrock`. Offset 0 rewinds; a `pread` of a plain directory at
+       any offset other than its current one fails with `seek in
+       directory`; a union read ignores non-zero offsets and skips
+       members whose open or read fails. `mountfix` rewrites replaced
+       mount-point entries to the mounted device's stat while keeping
+       their names (leaving union mount points that still contain the
+       original alone, as 9front does), stashing overflow in `dirrock`.
+     - **`fdtochan` and file calls** (`port/sysfile.rs`, `pgrp.rs`):
+       `read`, `write`, `seek` and `fwstat` reject a `CMSG` transport fd
+       with `inappropriate use of fd`; `mount`, `fversion` and `fauth`
+       require `ORDWR`; `open` rejects `OEXCL` with `bad arg in system
+       call`. `write` advances the offset before the device write and
+       rolls back any unwritten bytes. `seek` returns `negative i/o
+       offset`, rejects `Current`/`End` on directories with `file is a
+       directory`, and maps a failed `stat` to `internal error: stat
+       error in seek`. `fstat` names the result by `pathlast(c.path)`
+       like `stat` (9front `sysfstat`). `wstat`/`fwstat` validate the
+       new name with `validname` (no `/`). `dup(old, new)` enforces
+       `DELTAFD` (20) past the current table. `fd2path` with a 0-byte
+       buffer succeeds. `mount` and `fauth` reject a null `aname` as
+       `bad address in system call`.
+     - **Tests:** `tfile` and `t9p` exercise `mountfix` (including
+       `dirrock` overflow and unrewritten union mounts), directory
+       `pread`/`seek`, `fstat` naming, `CMSG` rejections, `OEXCL` on
+       `open`, `wstat` name validation, `DELTAFD` in `dup`, 0-byte
+       `fd2path`, negative `seek`, and null `aname` on `mount`.
 
 - **P1** is done apart from BTI, which waits on the toolchain. Its slices
   and the board results are in `docs/ROADMAP.md` and in git history
   (`5905e4d`..`96d70d8`).
-- **Tree:** `cargo xtask ci` is green: fmt, pedantic clippy with
-  `-D warnings`, the dependency check, host tests, and every QEMU boot
-  test on every profile.
+- **Tree:** fmt, pedantic clippy (`-D warnings`), `deps`, host tests,
+  and all QEMU boot tests on every profile are green.
 
 ## Next steps
 
-**Resume here.** Last commit: `fa77ac8` (kernel audit part 1, names),
-CI green. Two pieces of work are open; take them in this order unless
-the user says otherwise:
+**Resume here.** Reference tree is now 9front (`../9front`,
+`/home/jkane/Projects/OS/9front`, with `../9front-vm` for live VM
+checks). Open work in order:
 
-1. **Kernel audit, part 2: the rest of `sysfile.c`**
-   (`../plan9/sys/src/9/port/sysfile.c` against
-   `kernel/src/port/sysfile.rs` and `chan.rs`). Differences already
-   found, each to port and to check with a user test or an
-   `oracle/expect` case:
-   - `read` of a directory: Plan 9 keeps the offset itself; a `pread`
-     of a plain directory at any other offset is `seek in directory`;
-     a union read ignores the offset (0 rewinds) and skips a member
-     whose open or read fails. Plan R's `Chan::read` gives `bad offset
-     in directory read` and stops at a member's error.
-   - `mountfix`: a directory read rewrites the entry of each mount point
-     to the stat of what is mounted there, keeping the name (and keeps
-     what overflows in `dirrock`). Plan R does not.
-   - `fdtochan`: read, write, seek and fwstat of a chan that carries a
-     mount (`CMSG`) are `inappropriate use of fd`; the open mode must
-     match exactly (`OTRUNC` against `OREAD`).
-   - `write` moves the offset before the device write and back by what
-     was not written.
-   - `seek`: a negative result is `negative i/o offset` (Plan R says
-     `negative seek offset`); whence 1 or 2 on a directory is `file is a
-     directory`; a stat that fails is `internal error: stat error in
-     seek`.
-   - `dup(old, new)`: `new` past the table plus 20 (`growfd`'s
-     `DELTAFD`) is `fd out of range or not open`.
-   - `fd2path` with a 0-byte buffer is not an error.
-   - `open`: only the low bits are checked (`openmode`: above `OEXEC`
-     is `bad arg in system call`).
-   - `wstat`/`fwstat`: `validstat` also checks the new name with
-     `validname` (no `/`).
-   - `mount` with a null spec is a bad address in Plan 9; Plan R takes
-     it as empty (decide: follow Plan 9, check libr's callers).
-2. **Kernel audit, part 3: the devices**, each `dev*.rs` against its
-   `dev*.c` (`devroot devcons devenv devproc devpipe devdup devsrv
-   devmnt`): permissions and errors on open (Plan 9's `#e` refuses a
+1. **Align `cmd/rc` and the oracle to 9front:**
+   update `scripts/build-plan9-rc.sh` and `scripts/plan9rc/pre.h` to
+   build 9front's `rc`, and port 9front's `rc` fixes/improvements
+   (heredocs in functions, pipeline `$status`, `file:line:` error
+   locations, indented `pcmd`/`whatis` output, quiet `whatis` on missing
+   names, `-b` flag and `rcmain`) so `cargo xtask ci` (including
+   `oracle`) is green against 9front.
+2. **Kernel audit, part 3: the devices**, each `dev*.rs` against
+   9front's `dev*.c` (`devroot devcons devenv devproc devpipe devdup
+   devsrv devmnt`): permissions and errors on open (`#e` refuses a
    directory opened to write with `permission denied`; Plan R says
    `file is a directory`), `devstat`'s names for directories, `#p`'s
    `trace` file and `procgen`, `#s`'s create and `OTRUNC`, `mntwalk`
-   when a server answers a walk with no qids (Plan 9 keeps the last
-   error text). Then **part 4**: `sysproc.c` and `proc.c` (rfork,
-   exec, exits, await, notes, errstr, segments).
-3. **P3 slice 11**: `awk` and `diff`, ported from `../plan9/sys/src/cmd`
+   when a server answers a walk with no qids (keeping the last error
+   text). Then **part 4**: `sysproc.c` and `proc.c` (rfork, exec,
+   exits, await, notes, errstr, segments).
+3. **P3 slice 11**: `awk` and `diff`, ported from `../9front/sys/src/cmd`
    (`awk`: its `awkgram.y` grammar, `run.c` interpreter and `re.c`;
-   `diff`). The user asked for the audit before or with it.
+   `diff`).
 
 Each piece is its own commit after `cargo xtask ci` is green (about 20
 minutes; run it in the background), with this file and, for a slice,
-the ROADMAP tick updated. Port from `../plan9`, not plan9port; when they
-differ, the case goes in `oracle/expect`, each line worked out from Plan
-9's source. Error texts in tests are Plan 9's: an error inside `namec`
-names the file (`'/x' file does not exist`), and a walk that stops
-partway is `'a/b' does not exist`.
+the ROADMAP tick updated. Port from `../9front`, not plan9port; when
+they differ, the case goes in `oracle/expect`, each line worked out from
+9front's source (or checked in `../9front-vm`). Error texts in tests are
+Plan 9/9front's: an error inside `namec` names the file (`'/x' file does
+not exist`), and a walk that stops partway is `'a/b' does not exist`.
 
 The P3 slices were agreed on 2026-10-19 (`docs/ROADMAP.md`; `srv` and
 `9fs` moved to P5).
@@ -1064,16 +1069,16 @@ The P3 slices were agreed on 2026-10-19 (`docs/ROADMAP.md`; `srv` and
 plan9port is built on this host (2026-10-19, by
 `scripts/install-plan9port.sh`, in `~/plan9port`; `$PLAN9` is not set,
 and xtask defaults to `~/plan9port`). Its compiler and libraries build
-Plan 9's own rc for the oracle (`scripts/build-plan9-rc.sh`, needs
-bison), and its commands stand in for Plan 9's in `oracle/cmd`. Their
-error strings are Unix's, so scripts that show them send stderr to
-`/dev/null` or go in `oracle/expect`; `cp mv pwd chmod` are missing
-from `$PLAN9/bin`, so those are in `expect` too.
+9front's `rc` for the oracle (`scripts/build-plan9-rc.sh`, needs bison),
+and its commands stand in for 9front's in `oracle/cmd`. Their error
+strings are Unix's, so scripts that show them send stderr to `/dev/null`
+or go in `oracle/expect`; `cp mv pwd chmod` are missing from
+`$PLAN9/bin`, so those are in `expect` too.
 
-The reference for behaviour is Plan 9's own tree, `../plan9`
-(`/home/jkane/Projects/OS/plan9`, Fourth Edition 2025-10-28): port from
-its `sys/src`, and check a case against plan9port only where the two
-agree; where they differ, Plan 9 wins and the case goes in
+The reference for behaviour is 9front, `../9front`
+(`/home/jkane/Projects/OS/9front`, with live VMs in `../9front-vm`):
+port from its `sys/src`, and check a case against plan9port only where
+the two agree; where they differ, 9front wins and the case goes in
 `oracle/expect`.
 
 The slice 12 plan, for reference: an `init` in the boot archive that

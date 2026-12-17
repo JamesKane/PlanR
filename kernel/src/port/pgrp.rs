@@ -235,6 +235,9 @@ impl Pgrp {
 
 /// The most file descriptors a process may have open.
 pub(crate) const NFD: usize = 1024;
+/// How many slots a descriptor table starts with and grows by (Plan 9's
+/// `DELTAFD`): `dup(old, new)` rejects `new` past the table plus this.
+const DELTAFD: usize = 20;
 
 #[derive(Debug, Clone)]
 struct Fd {
@@ -253,7 +256,7 @@ impl Fgrp {
     /// No descriptors open.
     pub(crate) fn new() -> Arc<Fgrp> {
         Arc::new(Fgrp {
-            fds: SpinLock::new(Vec::new()),
+            fds: SpinLock::new(alloc::vec![None; DELTAFD]),
         })
     }
 
@@ -266,8 +269,9 @@ impl Fgrp {
             drop(chan);
             return Err(ENOFD.into());
         }
-        if fd == fds.len() {
-            fds.push(None);
+        if fd >= fds.len() {
+            let grow = (fds.len() + DELTAFD).min(NFD);
+            fds.resize(grow, None);
         }
         fds[fd] = Some(Fd { chan, cexec });
         Ok(fd)
@@ -316,7 +320,8 @@ impl Fgrp {
     }
 
     /// Makes `new` (the lowest free descriptor if `None`) another
-    /// descriptor for `old`'s chan, closing what `new` held.
+    /// descriptor for `old`'s chan, closing what `new` held. `new` past
+    /// the table plus [`DELTAFD`] fails, as Plan 9's `growfd` does.
     pub(crate) fn dup(&self, old: u64, new: Option<u64>) -> Result<usize> {
         let chan = self.get(old)?;
         let Some(new) = new else {
@@ -325,7 +330,13 @@ impl Fgrp {
         let new = usize::try_from(new).ok().filter(|&n| n < NFD).ok_or(EBADFD)?;
         let mut fds = self.fds.lock();
         if new >= fds.len() {
-            fds.resize(new + 1, None);
+            let grow = (fds.len() + DELTAFD).min(NFD);
+            if new >= grow {
+                drop(fds);
+                drop(chan);
+                return Err(EBADFD.into());
+            }
+            fds.resize(grow, None);
         }
         let gone = fds[new].replace(Fd { chan, cexec: false });
         drop(fds);
