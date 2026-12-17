@@ -1,0 +1,34 @@
+# 9front diff specifics: -u unified format, "\ No newline at end of file",
+# exact exit statuses ("", "some", "usage", "error"), and error messages.
+cat >a <<'!'
+one
+two
+three
+four
+five
+!
+cat >b <<'!'
+one
+two
+THREE
+four
+five
+!
+diff -u a b
+~ $status *': some' && echo status:some
+diff -m -u a b
+~ $status *': some' && echo status:some
+diff a a
+echo status:$status
+echo -n 'x
+y' >nn1
+echo -n 'x
+z' >nn2
+diff nn1 nn2
+diff -Z a b
+~ $status *': usage' && echo badflag:usage
+diff a
+~ $status *': usage' && echo few:usage
+diff a nonexistent
+~ $status *': error' && echo missing:error
+echo ok

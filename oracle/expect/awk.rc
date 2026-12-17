@@ -1,0 +1,14 @@
+# 9front awk specifics: UTF-8 length/toupper/tolower, ENVIRON from /env,
+# utf(), delete whole array, -safe restrictions, and Plan 9 exit statuses.
+awk 'BEGIN { print utf(65), utf(233), length("café"), toupper("abé"), tolower("ABÉ") }'
+MYVAR=planr awk 'BEGIN { print ENVIRON["MYVAR"] }'
+awk 'BEGIN { a[1]=1; a[2]=2; print length(a); delete a; print length(a) }'
+awk 'BEGIN { exit 0 }'
+echo zero:$status
+awk 'BEGIN { exit 1 }'
+~ $status *': error' && echo one:error
+awk 'BEGIN { exit "custom" }'
+~ $status *': custom' && echo custom:ok
+awk -safe 'BEGIN { system("echo no") }' >[2]/dev/null
+~ $status *': syntax error' && echo safe:ok
+echo done

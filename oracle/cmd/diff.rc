@@ -1,0 +1,58 @@
+# diff: normal, -e, -f, -n, -c, -a, -m, -b, -w, -r, directories,
+# missing trailing newline, and exit status.
+cat >a <<'!'
+alpha
+beta
+gamma
+delta
+epsilon
+zeta
+eta
+theta
+!
+cat >b <<'!'
+alpha
+BETA
+gamma
+delta
+epsilon
+zeta
+eta
+THETA
+iota
+!
+
+diff a a && echo equal
+diff a b && echo same || echo changed
+diff -e a b
+diff -f a b
+diff -n a b
+diff -c a b
+diff -a a b
+diff -m a b
+
+cat >ws1 <<'!'
+one   two   
+three	four
+!
+cat >ws2 <<'!'
+one two
+three four
+!
+diff -b ws1 ws2 && echo b-eq
+diff -w ws1 ws2 && echo w-eq
+
+mkdir d1 d2 d1/sub d2/sub
+echo hello >d1/same
+echo hello >d2/same
+echo one >d1/chg
+echo two >d2/chg
+echo left >d1/only1
+echo right >d2/only2
+echo sub1 >d1/sub/f
+echo sub2 >d2/sub/f
+diff d1 d2
+diff -r d1 d2
+diff d1/chg d2
+diff d1 d2/chg
+echo done

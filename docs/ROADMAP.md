@@ -334,7 +334,7 @@ on Plan R and on host plan9port (see [TESTING.md](TESTING.md)).
    `rc -i`); the P2 test programs run by `/sys/test/run` with `test=1`.
 10. ✅ Regexp (`lib/regexp`, from `libregexp`), `grep sed tr sort uniq`,
     and `kill` tested; libr's rune tables.
-11. `awk` and `diff`.
+11. ✅ `awk` and `diff` (ported from 9front's `/sys/src/cmd/{awk,diff}`).
 12. `mk`.
 13. The exit test: a scripted interactive `rc` session over serial and
     the full oracle corpus, in CI on both arches; `test=1` on both

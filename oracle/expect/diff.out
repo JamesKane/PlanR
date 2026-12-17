@@ -1,0 +1,32 @@
+--- a
++++ b
+@@ -1,5 +1,5 @@
+ one
+ two
+-three
++THREE
+ four
+ five
+status:some
+diff -u a b
+--- a
++++ b
+@@ -1,5 +1,5 @@
+ one
+ two
+-three
++THREE
+ four
+ five
+status:some
+status:
+2c2
+< y
+\ No newline at end of file
+---
+> z
+\ No newline at end of file
+badflag:usage
+few:usage
+missing:error
+ok

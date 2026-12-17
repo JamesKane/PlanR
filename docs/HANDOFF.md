@@ -1,13 +1,13 @@
 # Handoff
 
 Where work stands, for picking it up in a new session. Last updated
-2026-12-17: P3 slices 1 to 10 (console input, libr base, libr system
+2026-12-17: P3 slices 1 to 11 (console input, libr base, libr system
 layer, the 9P server framework and `ramfs`, `rc` parts 1 and 2, the
 oracle harness, the file commands, the name-space commands and the real
-boot and init, regular expressions and the text commands) are done,
-all four parts of the kernel audit (`chan.c`, `sysfile.c`, `dev*.c`,
-and `sysproc.c`/`proc.c`) are done, and `rc` and the oracle are aligned
-to 9front (`../9front`).
+boot and init, regular expressions and the text commands, and `awk`
+and `diff`) are done, all four parts of the kernel audit (`chan.c`,
+`sysfile.c`, `dev*.c`, and `sysproc.c`/`proc.c`) are done, and `rc`
+and the oracle are aligned to 9front (`../9front`).
 
 ## State
 
@@ -1111,6 +1111,31 @@ to 9front (`../9front`).
        semaphores, and invalid `exits` strings; full CI (all QEMU profiles
        and 88 oracle scripts on amd64 and arm64) is green.
 
+  11. `awk` and `diff` (2026-12-17), ported from 9front's
+      `/sys/src/cmd/{awk,diff}`:
+      - **`cmd/diff`** (host-tested library + Plan R binary): Harold
+        Stone's / Hunt-McIlroy LCS (`prune`, equivalence classes,
+        candidate chain, verification), binary-file heuristic, `-b`/`-w`
+        whitespace modes, all 9front output modes (normal, `-e`, `-f`,
+        `-n`, `-c`, `-a`, `-u`, `-m`), `\ No newline at end of file`,
+        directory recursion (`-r`, `Only in`, `Common subdirectories`),
+        stdin `-`, and 9front exit statuses (`""`, `"some"`, `"usage"`,
+        `"error"`).
+      - **`cmd/awk`** (host-tested library + Plan R binary): lexer,
+        recursive-descent parser for `awkgram.y`, 9front `re.c`
+        preprocessor over `lib/regexp`, dual string/number `Value` using
+        `r::num` (`strtol`, `strtod`, `format_float`), `printf`/`sprintf`,
+        pure-Rust `no_std` IEEE-754 math (`sqrt`, `exp`, `ln`, `pow`,
+        `sin`, `cos`, `atan2`, `trunc`), and interpreter (`BEGIN`/`END`,
+        pattern & range rules, fields/paragraph mode `RS=""`, arrays and
+        multi-subscripts, `delete` element/whole array, user functions
+        with pass-by-ref arrays, all builtins including 9front `utf()`,
+        `next`/`nextfile`, `getline`, file & pipe redirections via `rc`,
+        `system`, `ENVIRON` from `/env`, `-F`, `-f`, `-v`, `-safe`).
+      - **Oracle:** `oracle/cmd/{awk,diff}.rc` and
+        `oracle/expect/{awk,diff}.{rc,out,err}` (92 scripts total), green
+        on both amd64 and arm64.
+
 - **P1** is done apart from BTI, which waits on the toolchain. Its slices
   and the board results are in `docs/ROADMAP.md` and in git history
   (`5905e4d`..`96d70d8`).
@@ -1125,10 +1150,7 @@ to 9front (`../9front`).
 `/home/jkane/Projects/OS/9front`, with `../9front-vm` for live VM
 checks). Open work in order:
 
-1. **P3 slice 11**: `awk` and `diff`, ported from `../9front/sys/src/cmd`
-   (`awk`: its `awkgram.y` grammar, `run.c` interpreter and `re.c`;
-   `diff`).
-2. **P3 slice 12** (`mk`) and **P3 slice 13** (P3 exit test on QEMU and
+1. **P3 slice 12** (`mk`) and **P3 slice 13** (P3 exit test on QEMU and
    both reference boards).
 
 Each piece is its own commit after `cargo xtask ci` is green (about 20

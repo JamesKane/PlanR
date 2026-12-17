@@ -1,0 +1,3 @@
+usage: diff [-abcefmnrw] file1 ... file2
+usage: diff [-abcefmnrw] file1 ... file2
+diff: can't stat nonexistent

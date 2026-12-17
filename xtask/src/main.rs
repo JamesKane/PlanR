@@ -187,7 +187,9 @@ struct Built {
 /// User programs for the boot archive: each package, and the binaries of
 /// it. Each goes in `/$cputype/bin` ([`archive_path`]).
 const USER_PROGRAMS: &[(&str, &[&str])] = &[
+    ("awk", &["awk"]),
     ("boot", &["boot"]),
+    ("diff", &["diff"]),
     ("grep", &["grep"]),
     ("init", &["init"]),
     ("ramfs", &["ramfs"]),
@@ -631,8 +633,8 @@ fn write_images(built: &[Built], name: &str, config: &str) -> Result<Vec<PathBuf
 
 /// Crates with host unit tests (everything except the bare-metal binaries).
 const HOST_TESTED: &[&str] = &[
-    "ninep", "abi", "acpi", "bootarc", "bootinfo", "elf", "fbtext", "frames", "grep", "heap", "ksyms", "logring", "r",
-    "rc", "regexp", "uefi", "xtask",
+    "ninep", "abi", "acpi", "awk", "bootarc", "bootinfo", "diff", "elf", "fbtext", "frames", "grep", "heap", "ksyms",
+    "logring", "r", "rc", "regexp", "uefi", "xtask",
 ];
 
 fn with_packages(c: &mut Command, packages: &[&str]) {

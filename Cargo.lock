@@ -11,6 +11,14 @@ name = "acpi"
 version = "0.1.0"
 
 [[package]]
+name = "awk"
+version = "0.1.0"
+dependencies = [
+ "r",
+ "regexp",
+]
+
+[[package]]
 name = "boot"
 version = "0.1.0"
 dependencies = [
@@ -32,6 +40,13 @@ dependencies = [
  "abi",
  "r",
  "regexp",
+]
+
+[[package]]
+name = "diff"
+version = "0.1.0"
+dependencies = [
+ "r",
 ]
 
 [[package]]
