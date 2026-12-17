@@ -42,6 +42,18 @@ impl Parser {
         }
     }
 
+    /// A parser whose input is wrapped in `{ ... }\n`, as 9front's
+    /// `newlexer` does for `-b`, `eval` and `finit`.
+    #[must_use]
+    pub fn new_block(input: Box<dyn Input>) -> Parser {
+        Parser {
+            lex: Lexer::new_block(input),
+            peeked: None,
+            iflast: false,
+            here: Vec::new(),
+        }
+    }
+
     fn peek(&mut self) -> Result<&Tok> {
         if self.peeked.is_none() {
             self.peeked = Some(self.lex.lex()?);
@@ -58,8 +70,9 @@ impl Parser {
         Err(SyntaxError {
             msg,
             token: self.lex.token.clone(),
-            line: self.lex.lineno,
+            line: self.lex.line,
             twice: false,
+            twice_line: None,
         })
     }
 
@@ -81,28 +94,23 @@ impl Parser {
 
     /// Reads one line of commands: `None` at the end of the input. After
     /// an error the rest of the line is skipped, so the next call starts
-    /// afresh.
+    /// afresh. Here documents are read raw (variable substitution happens
+    /// at execution time, as in 9front).
     pub fn line(&mut self) -> Result<Option<Cmd>> {
-        self.line_with(&|l| l.to_vec())
-    }
-
-    /// [`Parser::line`], with `subst` making each line of a here document
-    /// whose tag is not quoted what goes in its text.
-    pub fn line_with(&mut self, subst: &dyn Fn(&[u8]) -> Vec<u8>) -> Result<Option<Cmd>> {
         let r = self.line_inner();
-        if let Err(e) = &r {
+        if let Err(mut e) = r {
             self.here.clear();
             let at_end = self.peeked.as_ref().is_some_and(|t| *t == Tok::Newline);
             self.peeked = None;
             if !at_end && !self.lex.eof {
                 self.lex.skipline();
             }
-            return Err(e.clone());
+            if e.twice {
+                e.twice_line = Some(self.lex.line);
+            }
+            return Err(e);
         }
-        for h in core::mem::take(&mut self.here) {
-            self.read_here(&h, subst);
-        }
-        self.lex.here_done();
+        self.drain_here();
         r
     }
 
@@ -119,14 +127,18 @@ impl Parser {
         self.lex.clear_eof();
     }
 
-    /// Reads the text of `h`: whole lines up to its tag, or to the end
+    /// Reads all pending here documents, raw, up to each tag.
+    fn drain_here(&mut self) {
+        for h in core::mem::take(&mut self.here) {
+            self.read_here(&h);
+        }
+    }
+
+    /// Reads the raw text of `h`: whole lines up to its tag, or to the end
     /// of the input, where a last line with no newline is dropped.
-    fn read_here(&mut self, h: &Here, subst: &dyn Fn(&[u8]) -> Vec<u8>) {
+    fn read_here(&mut self, h: &Here) {
         let mut text = Vec::new();
         let mut line = Vec::new();
-        // Plan 9's readhere counts a line for each, and for each newline
-        // but the tag's.
-        self.lex.here_line();
         while let Some(c) = self.lex.raw() {
             if c != b'\n' {
                 line.push(c);
@@ -135,12 +147,7 @@ impl Parser {
             if line == h.tag {
                 break;
             }
-            if h.quoted {
-                text.extend_from_slice(&line);
-            } else {
-                text.extend(subst(&line));
-            }
-            self.lex.here_line();
+            text.extend_from_slice(&line);
             text.push(b'\n');
             line.clear();
         }
@@ -158,8 +165,9 @@ impl Parser {
         r.map_err(|msg| SyntaxError {
             msg,
             token: Vec::new(),
-            line: self.lex.lineno,
+            line: self.lex.line,
             twice: false,
+            twice_line: None,
         })?;
         Ok(Some(c))
     }
@@ -168,16 +176,39 @@ impl Parser {
     /// the end of the input for a line, `}` or `)` for a body), which is
     /// read too.
     fn list(&mut self, end: &Tok) -> Result<Cmd> {
-        let mut cmds = Vec::new();
+        let mut items: Vec<(u32, u32, Cmd)> = Vec::new();
         loop {
+            let _ = self.peek()?;
+            let start = self.lex.tok_line;
             let c = self.cmd(0)?;
+            let end_line = self.lex.tok_line;
             let t = self.next()?;
+            let wrap = |c: Cmd| {
+                if c.is_empty() {
+                    Cmd::Empty
+                } else {
+                    Cmd::Line(start, Box::new(c))
+                }
+            };
             match t {
-                Tok::Semi => cmds.push(c),
-                Tok::Amp => cmds.push(Cmd::Async(Box::new(c))),
-                Tok::Newline if *end != Tok::Newline => cmds.push(c),
+                Tok::Semi => items.push((start, end_line, wrap(c))),
+                Tok::Amp => {
+                    let c = if c.is_empty() {
+                        Cmd::Empty
+                    } else {
+                        Cmd::Line(start, Box::new(Cmd::Async(Box::new(c))))
+                    };
+                    items.push((start, end_line, c));
+                }
+                Tok::Newline if *end != Tok::Newline => {
+                    self.drain_here();
+                    items.push((start, end_line, wrap(c)));
+                }
                 _ if t == *end || *end == Tok::Newline && t == Tok::Eof => {
-                    cmds.push(c);
+                    if t == Tok::Newline {
+                        self.drain_here();
+                    }
+                    items.push((start, end_line, wrap(c)));
                     break;
                 }
                 _ => {
@@ -186,7 +217,17 @@ impl Parser {
                 }
             }
         }
-        Ok(cmds.into_iter().rev().fold(Cmd::Empty, |rest, c| Cmd::seq(c, rest)))
+        let non_empty: Vec<(u32, u32, Cmd)> = items.into_iter().filter(|(_, _, c)| !c.is_empty()).collect();
+        let mut iter = non_empty.into_iter().rev();
+        let Some((mut next_start, _, mut acc)) = iter.next() else {
+            return Ok(Cmd::Empty);
+        };
+        for (start, end_line, c) in iter {
+            let same_line = end_line == next_start;
+            acc = Cmd::seq(c, acc, same_line);
+            next_start = start;
+        }
+        Ok(acc)
     }
 
     /// A command and the operators that bind tighter than `min`.
@@ -452,10 +493,11 @@ fn starts_word(t: &Tok) -> bool {
 fn check_ifnot(c: &Cmd, iflast: &mut bool) -> core::result::Result<(), &'static str> {
     match c {
         Cmd::Empty => return Ok(()),
-        Cmd::Seq(a, b) => {
+        Cmd::Line(_, a) => return check_ifnot(a, iflast),
+        Cmd::Seq(a, b, _) => {
             check_ifnot(a, iflast)?;
             check_ifnot(b, iflast)?;
-            *iflast = matches!(**a, Cmd::If(..));
+            *iflast = matches!(a.strip_line(), Cmd::If(..));
             return Ok(());
         }
         Cmd::IfNot(body) => {
@@ -463,7 +505,7 @@ fn check_ifnot(c: &Cmd, iflast: &mut bool) -> core::result::Result<(), &'static 
                 return Err("`if not' does not follow `if(...)'");
             }
             check_ifnot(body, iflast)?;
-            *iflast = matches!(**body, Cmd::If(..));
+            *iflast = matches!(body.strip_line(), Cmd::If(..));
             return Ok(());
         }
         Cmd::Brace(a) | Cmd::Async(a) | Cmd::Not(a) | Cmd::Subshell(a) | Cmd::Redir(_, a) | Cmd::Assign(_, _, a) => {
@@ -476,7 +518,7 @@ fn check_ifnot(c: &Cmd, iflast: &mut bool) -> core::result::Result<(), &'static 
         Cmd::For(_, _, a) | Cmd::Switch(_, a) | Cmd::Fn(_, Some(a)) => check_ifnot(a, iflast)?,
         Cmd::Simple(_) | Cmd::Match(..) | Cmd::Fn(_, None) => {}
     }
-    *iflast = matches!(c, Cmd::If(..));
+    *iflast = matches!(c.strip_line(), Cmd::If(..));
     Ok(())
 }
 
@@ -514,7 +556,7 @@ mod tests {
         assert_eq!(one("echo (a b)^c d^(e f)"), "echo (a b)^c d^(e f)");
         assert_eq!(one("echo for if in"), "echo for if in");
         assert_eq!(one("echo if$x if.c"), "echo if^$x if.c");
-        assert_eq!(one("echo `{ls} <{a} >{b}"), "echo `{ls} <{a} >{b}");
+        assert_eq!(one("echo `{ls} <{a} >{b}"), "echo `{\n\tls\n}  <{\n\ta\n}  >{\n\tb\n}");
         assert_eq!(one("x=1"), "x=1");
         assert_eq!(one("x=(a b) y=() cmd"), "x=(a b) y=() cmd");
         assert_eq!(one("\n"), "");
@@ -524,10 +566,10 @@ mod tests {
 
     #[test]
     fn redirections() {
-        assert_eq!(one("cat <a >b >>c <>d"), "<a >b >>c <>d cat");
-        assert_eq!(one("cmd >[2]e >[2=1] >[3=]"), ">[2]e >[2=1]>[3=]cmd");
-        assert_eq!(one(">f echo"), ">f echo");
-        assert_eq!(one("{a;b} >f <g"), ">f <g {a;b}");
+        assert_eq!(one("cat <a >b >>c <>d"), " <a  >b  >>c  <>d cat");
+        assert_eq!(one("cmd >[2]e >[2=1] >[3=]"), " >[2]e >[2=1]>[3=]cmd");
+        assert_eq!(one(">f echo"), " >f echo");
+        assert_eq!(one("{a;b} >f <g"), " >f  <g {\n\ta; b\n}");
         assert_eq!(one(">[2=1] echo"), ">[2=1]echo");
     }
 
@@ -537,15 +579,15 @@ mod tests {
         assert_eq!(one("a|b|[2]c|[3=4]d"), "a|b|[2]c|[3=4]d");
         assert_eq!(one("! a | b && c"), "! a|b && c");
         assert!(matches!(
-            parse1("! a | b && c"),
-            Cmd::And(a, _) if matches!(*a, Cmd::Not(ref p) if matches!(**p, Cmd::Pipe(..)))
+            parse1("! a | b && c").strip_line(),
+            Cmd::And(a, _) if matches!(**a, Cmd::Not(ref p) if matches!(**p, Cmd::Pipe(..)))
         ));
-        assert!(matches!(parse1("a && b | c"), Cmd::And(_, b) if matches!(*b, Cmd::Pipe(..))));
-        assert!(matches!(parse1("x=1 a && b"), Cmd::And(a, _) if matches!(*a, Cmd::Assign(..))));
-        assert!(matches!(parse1("if(t) a && b"), Cmd::If(_, b) if matches!(*b, Cmd::And(..))));
-        assert_eq!(one("a & b; c &"), "a&;b;c&");
+        assert!(matches!(parse1("a && b | c").strip_line(), Cmd::And(_, b) if matches!(**b, Cmd::Pipe(..))));
+        assert!(matches!(parse1("x=1 a && b").strip_line(), Cmd::And(a, _) if matches!(**a, Cmd::Assign(..))));
+        assert!(matches!(parse1("if(t) a && b").strip_line(), Cmd::If(_, b) if matches!(**b, Cmd::And(..))));
+        assert_eq!(one("a & b; c &"), "a&; b; c&");
         assert_eq!(one("a &&\n\nb"), "a && b");
-        assert_eq!(one("@ {cd /}"), "@ {cd /}");
+        assert_eq!(one("@ {cd /}"), "@ {\n\tcd /\n}");
     }
 
     fn parse1(s: &str) -> Cmd {
@@ -563,27 +605,25 @@ mod tests {
         assert_eq!(one("for(i in a b) echo $i"), "for(i in a b)echo $i");
         assert_eq!(one("for(i in) echo"), "for(i in ())echo");
         assert_eq!(one("for(i)\necho $i"), "for(i)echo $i");
-        assert_eq!(one("while(test) {a\nb\n}"), "while (test){a;b}");
+        assert_eq!(one("while(test) {a\nb\n}"), "while (test){\n\ta\n\tb\n}");
         assert_eq!(
             one("switch($x){\ncase a\n\techo a\ncase *\n\techo other\n}"),
-            "switch ($x) {case a;echo a;case *;echo other}"
+            "switch ($x) {\n\tcase a\n\techo a\n\tcase *\n\techo other\n}"
         );
-        assert_eq!(one("fn f {echo $*}"), "fn f {echo $*}");
+        assert_eq!(one("fn f {echo $*}"), "fn f {\n\techo $*\n}");
         assert_eq!(one("fn f g"), "fn f g ");
         assert_eq!(one("~ $x *.c a?b [a-z]"), "~ $x *.c a?b [a-z]");
-        assert_eq!(one("{\n\ta\n\n\tb\n}"), "{a;b}");
+        assert_eq!(one("{\n\ta\n\n\tb\n}"), "{\n\ta\n\tb\n}");
     }
 
     #[test]
     fn here_documents() {
         let text = "cat <<EOF >f; cat <<'X'\none $x\nEOF\n$y\nX\necho after\ncat <<E\npartial";
         let mut p = Parser::new(Box::new(Text::new(text.as_bytes())));
-        let upper = |l: &[u8]| l.to_ascii_uppercase();
-        let c = p.line_with(&upper).unwrap().unwrap();
-        assert_eq!(format!("{c}"), "<<EOF >f cat;<<'X' cat");
+        let c = p.line().unwrap().unwrap();
         let mut docs = Vec::new();
         collect(&c, &mut docs);
-        assert_eq!(docs, ["ONE $X\n", "$y\n"]);
+        assert_eq!(docs, ["one $x\n", "$y\n"]);
         assert_eq!(format!("{}", p.line().unwrap().unwrap()), "echo after");
         // At the end of the input, a line with no newline is dropped.
         let c = p.line().unwrap().unwrap();
@@ -592,12 +632,19 @@ mod tests {
         assert_eq!(docs, [""]);
         assert!(p.line().unwrap().is_none());
         assert_eq!(lines("cat <<$x\n"), ["error: Bad here tag at \"\""]);
+        // A here document inside a function body is read at its newline (9front).
+        let mut p = Parser::new(Box::new(Text::new(b"fn f {\n\tcat <<EOF\nin f\nEOF\n}\n")));
+        let c = p.line().unwrap().unwrap();
+        let mut docs = Vec::new();
+        collect(&c, &mut docs);
+        assert_eq!(docs, ["in f\n"]);
     }
 
     /// The text of each here document in `c`.
     fn collect(c: &Cmd, out: &mut Vec<String>) {
         match c {
-            Cmd::Seq(a, b) => {
+            Cmd::Line(_, a) | Cmd::Brace(a) | Cmd::Fn(_, Some(a)) => collect(a, out),
+            Cmd::Seq(a, b, _) => {
                 collect(a, out);
                 collect(b, out);
             }
@@ -614,11 +661,14 @@ mod tests {
 
     #[test]
     fn backquotes() {
-        assert_eq!(one("x=`{ls}; y=`{a} z=`{b}"), "x=`{ls};y=`{a} z=`{b}");
+        assert_eq!(
+            one("x=`{ls}; y=`{a} z=`{b}"),
+            "x=`{\n\tls\n}; y=`{\n\ta\n} z=`{\n\tb\n}"
+        );
         // Plan 9's grammar has no `split{...}.
         assert_eq!(lines("x=`:{a}\necho ok"), ["error: syntax error at \":\"", "echo ok"]);
         // Any arrow before a brace is a pipe file, printed as written.
-        assert_eq!(one("cmp >>{a} <>[3]{b}"), "cmp >>{a} <>[3]{b}");
+        assert_eq!(one("cmp >>{a} <>[3]{b}"), "cmp  >>{\n\ta\n}  <>[3]{\n\tb\n}");
     }
 
     #[test]

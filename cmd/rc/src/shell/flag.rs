@@ -2,20 +2,17 @@
 //! tests and sets: `-c command`, `-m rcmain`, and the letters of
 //! [`LETTERS`]. Global, as the input echo (`-v`, `-V`) reads them too.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::vec::Vec;
 
-/// The flags without an argument, as the usage message lists them.
-const LETTERS: &[u8] = b"SsrdiIlxepvV";
+/// The flags without an argument, as the usage message lists them (9front).
+const LETTERS: &[u8] = b"srdiIlxebpvV";
 
 static FLAGS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 
-/// The `.` commands run so far; rcmain is the first.
-pub(crate) static NDOT: AtomicU32 = AtomicU32::new(0);
-
-/// Whether `-e` acts yet: not until rcmain runs a script, through `eval`
-/// or a second `.`.
+/// Whether `-e` acts yet: not while running a quiet (`-q`) input such as
+/// rcmain or finit.
 pub(crate) static EFLAG_OK: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn get(c: u8) -> bool {

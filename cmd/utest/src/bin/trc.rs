@@ -103,14 +103,14 @@ const CASES: &[Case] = &[
         "null-concatenation",
         "x=(); echo a^$x; echo not reached",
         "",
-        "rc: null list in concatenation\n",
+        "/rc/lib/rcmain:24 *eval*:1: null list in concatenation\n",
         "error",
     ),
     failing(
         "mismatched-concatenation",
         "echo (a b)^(c d e)",
         "",
-        "rc: mismatched list lengths in concatenation\n",
+        "/rc/lib/rcmain:24 *eval*:1: mismatched list lengths in concatenation\n",
         "error",
     ),
     case(
@@ -146,9 +146,9 @@ const CASES: &[Case] = &[
     failing(
         "functions",
         "fn f { echo args $#* $* }; f a b; whatis f; fn f; f",
-        "args 2 a b\nfn f {echo args $#* $*}\n",
-        "f: '/bin/f' file does not exist\n",
-        "'/bin/f' file does not exist",
+        "args 2 a b\nfn f {\n\techo args $#* $*\n}\n",
+        "/rc/lib/rcmain:24 *eval*:1: f: './f' file does not exist\n",
+        "'./f' file does not exist",
     ),
     case(
         "locals",
@@ -212,26 +212,25 @@ const CASES: &[Case] = &[
         "syntax-error",
         "echo a=b",
         "",
-        // Plan 9's count runs one ahead of the line.
-        "rc: line 2: token '=': syntax error\n",
+        "/rc/lib/rcmain:24 *eval*:1: token '=': syntax error\n",
         "syntax error",
     ),
     failing(
         "if-not-alone",
         "echo first\nif not echo x",
-        "first\n",
-        "rc: line 3: `if not' does not follow `if(...)'\n",
+        "",
+        "/rc/lib/rcmain:24 *eval*:4: `if not' does not follow `if(...)'\n",
         "`if not' does not follow `if(...)'",
     ),
     failing(
         "whatis",
         "x=(a 'b c'); whatis x echo cd; whatis nonesuch",
         "x=(a 'b c')\n/bin/echo\nbuiltin cd\n",
-        "nonesuch: not found\n",
+        "",
         "not found",
     ),
     Case {
-        err: "nonesuch: '/bin/nonesuch' file does not exist\n",
+        err: "/rc/lib/rcmain:24 *eval*:1: nonesuch: './nonesuch' file does not exist\n",
         ..case(
             "not-found",
             "nonesuch; ~ $status *'file does not exist' && echo status ok",
@@ -255,13 +254,13 @@ const CASES: &[Case] = &[
         "redirection-error",
         "echo x </nonesuch; echo not reached",
         "",
-        "/nonesuch: rc: can't open: '/nonesuch' file does not exist\n",
-        "error",
+        "/rc/lib/rcmain:24 *eval*:1: < can't open: /nonesuch: '/nonesuch' file does not exist\n",
+        "'/nonesuch' file does not exist",
     ),
     case(
         "printing",
         "fn h {if(~ $1 a) echo is a; if not echo not a}; h a; h b; whatis h",
-        "is a\nnot a\nfn h {if(~ $1 a)echo is a;if not echo not a}\n",
+        "is a\nnot a\nfn h {\n\tif(~ $1 a)echo is a; if not echo not a\n}\n",
     ),
     failing(
         "rfork",
@@ -270,7 +269,13 @@ const CASES: &[Case] = &[
         "Usage: rfork [fnesFNEm]\n",
         "rfork usage",
     ),
-    failing("empty", "x=(); $x", "", "rc: empty argument list\n", "error"),
+    failing(
+        "empty",
+        "x=(); $x",
+        "",
+        "/rc/lib/rcmain:24 *eval*:1: empty argument list\n",
+        "error",
+    ),
     with_args(case("arguments", "echo $#* $*", "2 a b\n"), &["a", "b"]),
     case(
         "builtin",
@@ -283,7 +288,7 @@ const CASES: &[Case] = &[
         "/tmp/trc/sc a b\n",
     ),
     Case {
-        err: "rc: /tmp/trc/bad:3: syntax error\n",
+        err: "/tmp/trc/bad:3: syntax error\n",
         ..case(
             "script-syntax-error",
             "echo 'echo one' >/tmp/trc/bad; echo 'echo (' >>/tmp/trc/bad; echo 'echo three' >>/tmp/trc/bad\n/bin/rc /tmp/trc/bad; ~ $status *'syntax error' && echo stopped",
@@ -294,7 +299,7 @@ const CASES: &[Case] = &[
         case(
             "here-documents",
             "x=old\nx=new; cat <<EOF\n$x $$ $x^y $1 '$x' $nonesuch.\nEOF\ncat <<'EOF'\n$x\nEOF\nfor(i in 1 2) cat <<EOF\n<$i>\nEOF\necho after",
-            "old $ oldy p 'old' .\n$x\n<>\n<>\nafter\n",
+            "new $ newy p 'new' .\n$x\n<1>\n<2>\nafter\n",
         ),
         &["p"],
     ),
@@ -350,7 +355,7 @@ const CASES: &[Case] = &[
     ),
     with_flags(
         Case {
-            err: ". /rc/lib/rcmain\nflag p\nfinit\nflag l\neval 'x=1; echo $x ''a b'''\necho 1 'a b'\nexit ''\n",
+            err: ". -bq /rc/lib/rcmain\nflag p\nfinit\n. -bq '/env/fn#*'\nflag l\neval 'x=1; echo $x ''a b'''\necho 1 'a b'\n",
             ..case("xflag", "x=1; echo $x 'a b'", "1 a b\n")
         },
         &["-x"],
@@ -368,7 +373,7 @@ const CASES: &[Case] = &[
             "bad-flag",
             "echo x",
             "",
-            "Illegal flag -q\nUsage: rc [-SsrdiIlxepvV] [-c arg] [-m command] [file [arg ...]]\n",
+            "Illegal flag -q\nUsage: rc [-srdiIlxebpvV] [-c arg] [-m command] [file [arg ...]]\n",
             "bad flags",
         ),
         &["-q"],
@@ -508,7 +513,7 @@ struct Ran {
 fn rc(c: &Case) -> Result<Ran, &'static str> {
     let [ow, or] = r::pipe().map_err(|_| "pipe failed")?;
     let [ew, er] = r::pipe().map_err(|_| "pipe failed")?;
-    let pid = match r::rfork(F::PROC | F::FDG | F::ENVG) {
+    let pid = match r::rfork(F::PROC | F::FDG | F::CENVG) {
         Err(_) => return Err("rfork failed"),
         Ok(0) => {
             let _ = r::dup(ow, Some(1));

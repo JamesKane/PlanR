@@ -5,9 +5,15 @@
 #include <u.h>
 #include <libc.h>
 
-/* plan9port's libc.h has its own searchpath. */
+/* plan9port's libc.h has its own searchpath and lacks these Plan 9 macros. */
 #define searchpath rcsearchpath
 #define RFNOMNT 0
+#ifndef RFREND
+#define RFREND 0
+#endif
+#ifndef IOUNIT
+#define IOUNIT 32768
+#endif
 
 /* Plan 9's names for the environment, rcmain and descriptors (shim.c). */
 char *rc9path(char*);

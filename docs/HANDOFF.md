@@ -4,8 +4,9 @@ Where work stands, for picking it up in a new session. Last updated
 2026-12-17: P3 slices 1 to 10 (console input, libr base, libr system
 layer, the 9P server framework and `ramfs`, `rc` parts 1 and 2, the
 oracle harness, the file commands, the name-space commands and the real
-boot and init, regular expressions and the text commands) are done, and
-parts 1 and 2 of the kernel audit (`chan.c` and `sysfile.c`).
+boot and init, regular expressions and the text commands) are done,
+parts 1 and 2 of the kernel audit (`chan.c` and `sysfile.c`) are done,
+and `rc` and the oracle are aligned to 9front (`../9front`).
 
 ## State
 
@@ -1023,26 +1024,38 @@ parts 1 and 2 of the kernel audit (`chan.c` and `sysfile.c`).
        `open`, `wstat` name validation, `DELTAFD` in `dup`, 0-byte
        `fd2path`, negative `seek`, and null `aname` on `mount`.
 
+  9front `rc` and oracle alignment (2026-12-17):
+     - **Oracle harness** (`scripts/build-plan9-rc.sh`, `scripts/plan9rc/pre.h`):
+       defaults to `../9front`, builds 9front's `rc` with `-DPlan9`,
+       `Fdprefix[]`, `IOUNIT`, and `RFREND`.
+     - **`cmd/rc` and `root/rc/lib/rcmain`** ported to 9front's fixes
+       and behaviour: here documents read at newlines inside `{ ... }`
+       blocks with execution-time `$var` substitution; pipeline
+       `$status` omits leading `|` when the left side succeeded;
+       `pfln` (`file:line:` and `*eval*:line:`) on syntax, runtime and
+       exec errors; indented multi-line `pcmd`/`whatis` output; quiet
+       `whatis` on missing names; `-b` block mode, `. -biq`, `finit`
+       via `for(i in '/env/fn#'*){. -bq $i}`, and 9front's `rcmain`;
+       `Shell::fork` exports `/env` before `rfork` (fixing a race
+       between sibling `<{...}` children on `/env/path`).
+     - **Tests:** `trc`, `cons`, `oracle/expect/errors.err`, and all 88
+       oracle scripts pass on both amd64 and arm64 against 9front.
+
 - **P1** is done apart from BTI, which waits on the toolchain. Its slices
   and the board results are in `docs/ROADMAP.md` and in git history
   (`5905e4d`..`96d70d8`).
-- **Tree:** fmt, pedantic clippy (`-D warnings`), `deps`, host tests,
-  and all QEMU boot tests on every profile are green.
+- **Tree:** `cargo xtask ci` is green (fmt, pedantic clippy with
+  `-D warnings`, `deps`, host tests, every QEMU boot test on every
+  profile, and all 88 oracle scripts on amd64 and arm64 against
+  9front).
 
 ## Next steps
 
-**Resume here.** Reference tree is now 9front (`../9front`,
+**Resume here.** Reference tree is 9front (`../9front`,
 `/home/jkane/Projects/OS/9front`, with `../9front-vm` for live VM
 checks). Open work in order:
 
-1. **Align `cmd/rc` and the oracle to 9front:**
-   update `scripts/build-plan9-rc.sh` and `scripts/plan9rc/pre.h` to
-   build 9front's `rc`, and port 9front's `rc` fixes/improvements
-   (heredocs in functions, pipeline `$status`, `file:line:` error
-   locations, indented `pcmd`/`whatis` output, quiet `whatis` on missing
-   names, `-b` flag and `rcmain`) so `cargo xtask ci` (including
-   `oracle`) is green against 9front.
-2. **Kernel audit, part 3: the devices**, each `dev*.rs` against
+1. **Kernel audit, part 3: the devices**, each `dev*.rs` against
    9front's `dev*.c` (`devroot devcons devenv devproc devpipe devdup
    devsrv devmnt`): permissions and errors on open (`#e` refuses a
    directory opened to write with `permission denied`; Plan R says
@@ -1051,9 +1064,11 @@ checks). Open work in order:
    when a server answers a walk with no qids (keeping the last error
    text). Then **part 4**: `sysproc.c` and `proc.c` (rfork, exec,
    exits, await, notes, errstr, segments).
-3. **P3 slice 11**: `awk` and `diff`, ported from `../9front/sys/src/cmd`
+2. **P3 slice 11**: `awk` and `diff`, ported from `../9front/sys/src/cmd`
    (`awk`: its `awkgram.y` grammar, `run.c` interpreter and `re.c`;
    `diff`).
+3. **P3 slice 12** (`mk`) and **P3 slice 13** (P3 exit test on QEMU and
+   both reference boards).
 
 Each piece is its own commit after `cargo xtask ci` is green (about 20
 minutes; run it in the background), with this file and, for a slice,

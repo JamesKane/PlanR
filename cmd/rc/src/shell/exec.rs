@@ -49,6 +49,9 @@ pub(crate) struct Shell {
     reaped: BTreeMap<u64, Vec<u8>>,
     /// How the shell was named, for its error messages.
     pub(crate) argv0: Vec<u8>,
+    /// Current source file name and line number, for `pfln` (9front).
+    srcfile: Option<Vec<u8>>,
+    line: u32,
     /// This is a child the shell forked, not the shell itself: a note
     /// ends it, and it runs no `sigexit`.
     pub(crate) forked: bool,
@@ -79,23 +82,40 @@ impl Shell {
         self.status().iter().all(|&c| c == b'0' || c == b'|')
     }
 
-    /// Prints `rc: msg` (naming the shell if it is not plain `rc`) and
-    /// unwinds, as Plan 9's `Xerror1`.
+    pub(crate) fn srcfile(&self) -> Option<&[u8]> {
+        self.srcfile.as_deref()
+    }
+
+    /// 9front's `pfln`: `file:line`, else `file`, else `argv0`.
+    pub(crate) fn pfln(&self) -> Vec<u8> {
+        pfln_of(self.srcfile.as_deref(), &self.argv0, self.line)
+    }
+
+    /// Prints `file:line: msg` and unwinds, as 9front's `Xerror1`.
     pub(crate) fn error<T>(&mut self, msg: &str) -> Run<T> {
         self.echo.borrow_mut().flush();
-        let who = r::print::Text(&self.argv0);
-        if self.argv0 == b"rc" || self.argv0 == b"/bin/rc" {
-            eprintln!("rc: {msg}");
-        } else {
-            eprintln!("rc ({who}): {msg}");
-        }
+        let loc = self.pfln();
+        eprintln!("{}: {msg}", r::print::Text(&loc));
         self.set_status(b"error");
         Err(Unwind::Error)
     }
 
-    /// [`Shell::error`] with the system's error text, as `Xerror`.
+    /// [`Shell::error`] with the system's error text, as 9front's `Xerror2`.
     pub(crate) fn error_r<T>(&mut self, msg: &str, e: &r::Error) -> Run<T> {
-        self.error(&format!("{msg}: {e}"))
+        self.echo.borrow_mut().flush();
+        let loc = self.pfln();
+        eprintln!("{}: {msg}: {e}", r::print::Text(&loc));
+        self.set_status(e.as_bytes());
+        Err(Unwind::Error)
+    }
+
+    /// 9front's `Xerror3`: `file:line: msg: arg: errstr`.
+    pub(crate) fn error_3<T>(&mut self, msg: &str, arg: &[u8], e: &r::Error) -> Run<T> {
+        self.echo.borrow_mut().flush();
+        let loc = self.pfln();
+        eprintln!("{}: {msg}: {}: {e}", r::print::Text(&loc), r::print::Text(arg));
+        self.set_status(e.as_bytes());
+        Err(Unwind::Error)
     }
 
     /// Ends the shell with `$status`, or normally if that is true.
@@ -120,12 +140,26 @@ impl Shell {
         self.exit()
     }
 
-    /// Reads commands from `input` a line at a time and runs each. A
-    /// syntax error ends the input, unless the shell is interactive; an
-    /// error ends it too, and unwinds further. An interactive input
-    /// prompts, and goes on after an interrupt.
-    pub(crate) fn run_input(&mut self, input: Box<dyn Input>, name: Option<&[u8]>, interactive: bool) -> Run {
-        let mut p = Parser::new(Box::new(Source::new(input, self.echo.clone(), interactive)));
+    /// Reads commands from `input` a line at a time (or as a single block
+    /// when `block` is set) and runs each. A syntax error ends the input,
+    /// unless the shell is interactive; an error ends it too, and unwinds
+    /// further. An interactive input prompts, and goes on after an interrupt.
+    pub(crate) fn run_input(
+        &mut self,
+        input: Box<dyn Input>,
+        name: Option<&[u8]>,
+        interactive: bool,
+        block: bool,
+        quiet: bool,
+    ) -> Run {
+        let prev_file = core::mem::replace(&mut self.srcfile, name.map(<[u8]>::to_vec));
+        let prev_line = core::mem::replace(&mut self.line, 0);
+        let src = Box::new(Source::new(input, self.echo.clone(), interactive, quiet));
+        let mut p = if block {
+            Parser::new_block(src)
+        } else {
+            Parser::new(src)
+        };
         let mark = self.pipefds.len();
         let res = loop {
             self.close_pipefds(mark);
@@ -139,15 +173,11 @@ impl Shell {
                 self.set_prompt();
                 trap::clear_interrupted();
             }
-            let line = {
-                let vars = &self.vars;
-                p.line_with(&|l| here_subst(vars, l))
-            };
-            let r = match line {
+            let r = match p.line() {
                 Ok(Some(c)) => self.run(&c, false).and_then(|()| self.dotrap()),
                 Ok(None) => Ok(()),
                 Err(e) => {
-                    self.syntax_error(&e, name, interactive);
+                    self.syntax_error(&e, name);
                     if !interactive {
                         break Ok(());
                     }
@@ -173,6 +203,8 @@ impl Shell {
             }
         };
         self.close_pipefds(mark);
+        self.srcfile = prev_file;
+        self.line = prev_line;
         res
     }
 
@@ -194,19 +226,18 @@ impl Shell {
         }
     }
 
-    /// Reports `e` as Plan 9's `yyerror` does: once, or for an error the
+    /// Reports `e` as 9front's `yyerror` does: once, or for an error the
     /// lexer gave up at, again as the parser's `syntax error`.
-    fn syntax_error(&mut self, e: &SyntaxError, name: Option<&[u8]>, interactive: bool) {
+    fn syntax_error(&mut self, e: &SyntaxError, name: Option<&[u8]>) {
         self.echo.borrow_mut().flush();
-        let msgs: &[&str] = if e.twice { &[e.msg, "syntax error"] } else { &[e.msg] };
-        for what in msgs {
-            let mut msg = Vec::from(&b"rc: "[..]);
-            match name {
-                Some(n) if !interactive => msg.extend(format!("{}:{}: ", r::print::Text(n), e.line).bytes()),
-                Some(n) => msg.extend(format!("{}: ", r::print::Text(n)).bytes()),
-                None if !interactive => msg.extend(format!("line {}: ", e.line).bytes()),
-                None => {}
-            }
+        let entries: &[(&str, u32)] = if e.twice {
+            &[(e.msg, e.line), ("syntax error", e.twice_line.unwrap_or(e.line))]
+        } else {
+            &[(e.msg, e.line)]
+        };
+        for &(what, line) in entries {
+            let mut msg = pfln_of(name, &self.argv0, line);
+            msg.extend_from_slice(b": ");
             if !e.token.is_empty() {
                 msg.extend(format!("token {}: ", r::RcQuoted(&e.token)).bytes());
             }
@@ -219,16 +250,21 @@ impl Shell {
 
     /// Runs `c`. `tail` says nothing follows it in this process, which is
     /// a child that will exit after: a program it runs replaces it.
+    #[allow(clippy::too_many_lines)] // one arm per Cmd variant
     pub(crate) fn run(&mut self, c: &Cmd, tail: bool) -> Run {
         self.dotrap()?;
         match c {
             Cmd::Empty => Ok(()),
+            Cmd::Line(l, inner) => {
+                self.line = *l;
+                self.run(inner, tail)
+            }
             Cmd::Simple(args) => {
                 self.simple(args, tail)?;
                 self.eflag()
             }
             Cmd::Brace(c) => self.run(c, tail),
-            Cmd::Seq(a, b) => {
+            Cmd::Seq(a, b, _) => {
                 self.run(a, false)?;
                 self.run(b, tail)
             }
@@ -269,9 +305,14 @@ impl Shell {
                 res
             }
             Cmd::Assign(name, value, c) => {
-                let name = self.name(name)?;
+                let err = if c.is_empty() {
+                    "= variable name not singleton!"
+                } else {
+                    "local variable name must be singleton"
+                };
+                let name = self.name_for(name, err)?;
                 let value = self.glob_words(core::slice::from_ref(value))?;
-                if **c == Cmd::Empty {
+                if c.is_empty() {
                     self.vars.set(&name, value);
                     return Ok(());
                 }
@@ -298,7 +339,7 @@ impl Shell {
             Cmd::For(name, words, c) => self.for_loop(name, words.as_deref(), c),
             Cmd::While(cond, c) => loop {
                 self.condition(cond)?;
-                if **cond == Cmd::Empty {
+                if cond.is_empty() {
                     self.set_status(b"");
                 }
                 if !self.true_status() {
@@ -357,7 +398,7 @@ impl Shell {
             Some(ws) => self.glob_words(ws)?,
             None => self.vars.get(b"*").clone(),
         };
-        let name = self.name(name)?;
+        let name = self.name_for(name, "local variable name must be singleton")?;
         self.vars.push_local(&name, List::new());
         let mut res = Ok(());
         for v in list {
@@ -376,7 +417,7 @@ impl Shell {
     fn switch(&mut self, w: &Word, body: &Cmd) -> Run {
         let mut cmds = Vec::new();
         let mut c = body;
-        while let Cmd::Seq(a, b) = c {
+        while let Cmd::Seq(a, b, _) = c.strip_line() {
             cmds.push(&**a);
             c = b;
         }
@@ -387,7 +428,10 @@ impl Shell {
         let subject = self.plain(core::slice::from_ref(w))?.join(&b' ');
         let mut matched = false;
         for c in cmds {
-            if let (true, Cmd::Simple(args)) = (c.is_case(), c) {
+            if let (true, Cmd::Simple(args)) = (c.is_case(), c.strip_line()) {
+                if let Cmd::Line(l, _) = c {
+                    self.line = *l;
+                }
                 if matched {
                     break;
                 }
@@ -454,9 +498,7 @@ impl Shell {
         }
         if argv[0] == b"builtin" {
             if argv.len() == 1 {
-                eprintln!("builtin: empty argument list");
-                self.set_status(b"empty arg list");
-                return Ok(());
+                return self.error("builtin: empty argument list");
             }
             argv.remove(0);
         }
@@ -497,8 +539,9 @@ impl Shell {
             }
             Err(e) => e,
         };
-        // After the redirections, as Plan 9's Execute is: to descriptor 2.
-        r::eprintln!("{}: {e}", r::print::Text(&argv[0]));
+        // After the redirections, as 9front's execexec is: to descriptor 2.
+        let loc = self.pfln();
+        r::eprintln!("{}: {}: {e}", r::print::Text(&loc), r::print::Text(&argv[0]));
         r::exits(Some(e.as_bytes()))
     }
 
@@ -507,6 +550,7 @@ impl Shell {
     /// `RFPROC|RFFDG|RFNOTEG`), so what one exports before running a
     /// program is in `/env` for the others too.
     pub(crate) fn fork(&mut self, flags: F) -> Run<u64> {
+        self.vars.export();
         match r::rfork(flags) {
             Ok(0) => {
                 self.forked = true;
@@ -613,7 +657,9 @@ impl Shell {
         res?;
         waited?;
         let mut st = self.status();
-        st.push(b'|');
+        if !st.is_empty() {
+            st.push(b'|');
+        }
         st.extend_from_slice(&right);
         self.set_status(&st);
         Ok(())
@@ -625,8 +671,6 @@ impl Shell {
             Redir::File(kind, fd, w) => {
                 let name = self.glob_words(core::slice::from_ref(w))?;
                 let [name] = &name[..] else {
-                    // Plan 9's texts, with their stray newlines (but for
-                    // `>>`'s).
                     let what = match kind {
                         RedirKind::Read | RedirKind::Here => "<",
                         RedirKind::ReadWrite => "<>",
@@ -634,8 +678,7 @@ impl Shell {
                         RedirKind::Append => ">>",
                     };
                     let need = if name.is_empty() { "file" } else { "singleton" };
-                    let nl = if *kind == RedirKind::Append { "" } else { "\n" };
-                    return self.error(&format!("{what} requires {need}{nl}"));
+                    return self.error(&format!("{what} requires {need}"));
                 };
                 let fd = *fd as usize;
                 let s = self.fds.save(fd);
@@ -646,9 +689,13 @@ impl Shell {
                     }
                     Err(e) => {
                         self.fds.restore(s);
-                        self.echo.borrow_mut().flush();
-                        eprint!("{}: ", r::print::Text(name));
-                        self.error_r("can't open", &e)
+                        let what = match kind {
+                            RedirKind::Read | RedirKind::Here => "< can't open",
+                            RedirKind::ReadWrite => "<> can't open",
+                            RedirKind::Write => "> can't create",
+                            RedirKind::Append => ">> can't open",
+                        };
+                        self.error_3(what, name, &e)
                     }
                 }
             }
@@ -665,7 +712,8 @@ impl Shell {
             Redir::Here(fd, h) => {
                 let fd = *fd as usize;
                 let s = self.fds.save(fd);
-                let text = h.text.borrow().clone();
+                let raw = h.text.borrow().clone();
+                let text = if h.quoted { raw } else { here_subst(&self.vars, &raw) };
                 match self.here_pipe(&text) {
                     Ok(rd) => {
                         move_fd(rd, fd);
@@ -774,11 +822,14 @@ impl Shell {
         self.pipefds.push(fd);
         Ok(fd)
     }
+}
 
-    /// Runs the text `cmds` as commands, as `eval` does.
-    pub(crate) fn eval_text(&mut self, cmds: &[u8]) -> Run {
-        let input = Box::new(rc::lex::Text::new(cmds));
-        self.run_input(input, None, false)
+/// 9front's `pfln`: `file:line`, else `file`, else `argv0`.
+fn pfln_of(file: Option<&[u8]>, argv0: &[u8], line: u32) -> Vec<u8> {
+    match file {
+        Some(f) if line > 0 => format!("{}:{line}", r::print::Text(f)).into_bytes(),
+        Some(f) => f.to_vec(),
+        None => argv0.to_vec(),
     }
 }
 

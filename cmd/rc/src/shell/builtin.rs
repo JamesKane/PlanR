@@ -47,14 +47,22 @@ pub(crate) fn search_path(sh: &Shell, name: &[u8]) -> List {
     }
 }
 
-/// `dir/name`, or `name` for an empty `dir`.
+/// `dir/name`, or `name` for an empty `dir` (9front's `makepath`).
 fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
     if dir.is_empty() {
         return name.to_vec();
     }
-    let mut f = dir.to_vec();
+    let mut d = dir;
+    while let Some(rest) = d.strip_suffix(b"/") {
+        d = rest;
+    }
+    let mut n = name;
+    while let Some(rest) = n.strip_prefix(b"/") {
+        n = rest;
+    }
+    let mut f = d.to_vec();
     f.push(b'/');
-    f.extend_from_slice(name);
+    f.extend_from_slice(n);
     f
 }
 
@@ -102,41 +110,56 @@ fn cd(sh: &mut Shell, a: &[Vec<u8>]) -> Run {
     Ok(())
 }
 
-/// `. [-i] file [args]`: runs the commands in `file`, found in `$path`,
-/// with `$0` set to `file` and `$*` to `args`.
+/// `. [-biq] file [args]`: runs the commands in `file`, found in `$path`,
+/// with `$0` set to `file` and `$*` to `args` (9front's `execdot`).
 fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Run {
     let mut a = &a[1..];
-    let mut interactive = false;
-    if a.first().is_some_and(|w| w == b"-i") {
-        interactive = true;
+    let (mut bflag, mut iflag, mut qflag) = (false, false, false);
+    while let Some(w) = a.first().filter(|w| w.first() == Some(&b'-')) {
+        let rest = &w[1..];
+        if rest.first() == Some(&b'-') {
+            a = &a[1..];
+            break;
+        }
+        for &c in rest {
+            match c {
+                b'b' => bflag = true,
+                b'i' => iflag = true,
+                b'q' => qflag = true,
+                _ => return sh.error("Usage: . [-biq] file [arg ...]"),
+            }
+        }
         a = &a[1..];
     }
     let Some((file, args)) = a.split_first() else {
-        return sh.error("Usage: . [-i] file [arg ...]");
+        return sh.error("Usage: . [-biq] file [arg ...]");
     };
-    let mut fd = Err(r::Error::from_text(b"file does not exist"));
+    let mut found = None;
+    let mut last_err = r::Error::from_text(b"file does not exist");
     for dir in search_path(sh, file) {
-        fd = r::cstr(&join(&dir, file)).and_then(|f| r::open(&f, mode(r::Access::Read, r::OpenFlags::empty())));
-        if fd.is_ok() {
-            break;
+        let full = join(&dir, file);
+        match r::cstr(&full).and_then(|f| r::open(&f, mode(r::Access::Read, r::OpenFlags::empty()))) {
+            Ok(fd) => {
+                found = Some((fd, full));
+                break;
+            }
+            Err(e) => last_err = e,
         }
     }
-    let fd = match fd {
-        Ok(fd) => fd,
-        Err(e) => {
-            eprint!("{}: ", r::print::Text(file));
-            sh.set_status(b"can't open");
-            return sh.error_r(".: can't open", &e);
+    let Some((fd, full)) = found else {
+        if qflag {
+            return Ok(());
         }
+        return sh.error_3(". can't open", file, &last_err);
     };
-    // Past rcmain, which is the first, `-e` acts.
-    if flag::NDOT.fetch_add(1, Ordering::Relaxed) > 0 {
+    if !qflag {
         flag::EFLAG_OK.store(true, Ordering::Relaxed);
     }
+    let block = !iflag && (bflag || flag::get(b'b'));
     let fd = sh.fds.adopt(fd);
     sh.vars.push_local(b"0", alloc::vec![file.clone()]);
     sh.vars.push_local(b"*", args.to_vec());
-    let res = sh.run_input(Box::new(FdInput::new(fd.clone())), Some(file), interactive);
+    let res = sh.run_input(Box::new(FdInput::new(fd.clone())), Some(&full), iflag, block, qflag);
     sh.vars.pop_local();
     sh.vars.pop_local();
     sh.fds.release(&fd);
@@ -151,13 +174,15 @@ fn eval(sh: &mut Shell, a: &[Vec<u8>]) -> Run {
     flag::EFLAG_OK.store(true, Ordering::Relaxed);
     let mut text = a[1..].join(&b' ');
     text.push(b'\n');
-    sh.eval_text(&text)
+    let mut name = sh.pfln();
+    name.extend_from_slice(b" *eval*");
+    sh.run_input(Box::new(rc::lex::Text::new(&text)), Some(&name), false, true, false)
 }
 
 /// `exec cmd args`: replaces the shell with `cmd`.
 fn exec(sh: &mut Shell, a: &[Vec<u8>]) -> Run {
     if a.len() < 2 {
-        return sh.error("empty argument list");
+        return sh.error("exec: empty argument list");
     }
     sh.vars.export();
     sh.exec(&a[1..])
@@ -174,14 +199,17 @@ fn exit(sh: &mut Shell, a: &[Vec<u8>]) -> Run {
     Err(Unwind::Exit)
 }
 
-/// `finit`: runs each file `/env/fn#name` that is not empty, as commands
-/// (Plan 9's `Xrdfn` and `execcmds`), which define the functions; the
-/// shell's flags (`-s`, `-v`, `-x`) see them as any other commands.
+/// `finit`: imports functions from `/env/fn#*`, as 9front's `execfinit`
+/// does: `for(i in '/env/fn#'*){. -bq $i}\n`.
 fn finit(sh: &mut Shell, _: &[Vec<u8>]) -> Run {
-    for text in crate::var::fn_files() {
-        sh.run_input(Box::new(rc::lex::Text::new(&text)), None, false)?;
-    }
-    Ok(())
+    let name = sh.srcfile().map(<[u8]>::to_vec);
+    sh.run_input(
+        Box::new(rc::lex::Text::new(b"for(i in '/env/fn#'*){. -bq $i}\n")),
+        name.as_deref(),
+        false,
+        true,
+        true,
+    )
 }
 
 /// `flag c` sets `$status` to whether flag `c` is set; `flag c +` sets
@@ -195,6 +223,7 @@ fn flag(sh: &mut Shell, a: &[Vec<u8>]) -> Run {
         }
         [c, how] if c.len() == 1 && (how == b"+" || how == b"-") => {
             flag::set(c[0], how == b"+");
+            sh.set_status(b"");
             Ok(())
         }
         _ => sh.error("Usage: flag [letter] [+-]"),
@@ -319,7 +348,6 @@ fn whatis(sh: &mut Shell, a: &[Vec<u8>]) -> Run {
             out.extend_from_slice(&file);
             out.push(b'\n');
         } else if !found {
-            eprintln!("{}: not found", r::print::Text(name));
             sh.set_status(b"not found");
         }
     }

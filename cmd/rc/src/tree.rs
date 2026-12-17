@@ -1,4 +1,4 @@
-//! rc's syntax tree, and its text as Plan 9's `pcmd.c` prints it: what
+//! rc's syntax tree, and its text as 9front's `pcmd.c` prints it: what
 //! `whatis` shows of a function and what goes in `/env/fn#name`.
 
 use alloc::boxed::Box;
@@ -29,8 +29,7 @@ pub enum Word {
     List(Vec<Word>),
     /// `` `{cmd} ``.
     Backquote(Box<Cmd>),
-    /// `<{cmd}` or `>{cmd}`: a pipe to the command, named as a file.
-    /// `<{cmd}`, `>{cmd}`: or any arrow, as Plan 9's grammar has it
+    /// `<{cmd}`, `>{cmd}`: or any arrow, as 9front's grammar has it
     /// (`REDIR brace`); all but `<` give the end the command reads.
     PipeFd(RedirKind, u32, Box<Cmd>),
 }
@@ -68,11 +67,13 @@ pub enum Arg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cmd {
     Empty,
+    /// A source line marker (`Xsrcline`), for runtime error locations.
+    Line(u32, Box<Cmd>),
     Simple(Vec<Arg>),
     /// `{body}`
     Brace(Box<Cmd>),
-    /// `a;b` or a newline between them.
-    Seq(Box<Cmd>, Box<Cmd>),
+    /// `a; b` (`same_line = true`) or `a\nb` (`same_line = false`).
+    Seq(Box<Cmd>, Box<Cmd>, bool),
     /// `a&`
     Async(Box<Cmd>),
     And(Box<Cmd>, Box<Cmd>),
@@ -104,20 +105,36 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    /// `a;b`, either of which may be empty (Plan 9's `tree2(';', …)`).
+    /// `a; b` or `a\nb`, either of which may be empty.
     #[must_use]
-    pub fn seq(a: Cmd, b: Cmd) -> Cmd {
+    pub fn seq(a: Cmd, b: Cmd, same_line: bool) -> Cmd {
         match (a, b) {
             (Cmd::Empty, b) => b,
             (a, Cmd::Empty) => a,
-            (a, b) => Cmd::Seq(Box::new(a), Box::new(b)),
+            (a, b) => Cmd::Seq(Box::new(a), Box::new(b), same_line),
         }
+    }
+
+    /// Unwraps any leading [`Cmd::Line`] markers.
+    #[must_use]
+    pub fn strip_line(&self) -> &Cmd {
+        let mut c = self;
+        while let Cmd::Line(_, inner) = c {
+            c = inner;
+        }
+        c
+    }
+
+    /// Whether this command is empty (after stripping line markers).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        matches!(self.strip_line(), Cmd::Empty)
     }
 
     /// Whether this is a simple command whose first word is `case`.
     #[must_use]
     pub fn is_case(&self) -> bool {
-        matches!(self, Cmd::Simple(args) if matches!(args.first(),
+        matches!(self.strip_line(), Cmd::Simple(args) if matches!(args.first(),
             Some(Arg::Word(Word::Lit(w, false))) if w == b"case"))
     }
 }
@@ -140,41 +157,81 @@ fn bytes(f: &mut Formatter<'_>, b: &[u8]) -> fmt::Result {
     f.write_str(&String::from_utf8_lossy(b))
 }
 
-fn words(f: &mut Formatter<'_>, ws: &[Word]) -> fmt::Result {
-    for (i, w) in ws.iter().enumerate() {
-        if i > 0 {
-            f.write_char(' ')?;
-        }
-        write!(f, "{w}")?;
+fn write_tabs(f: &mut Formatter<'_>, ntab: usize) -> fmt::Result {
+    for _ in 0..(ntab % 8) {
+        f.write_char('\t')?;
     }
     Ok(())
 }
 
+fn fmt_words(f: &mut Formatter<'_>, ws: &[Word], ntab: usize) -> fmt::Result {
+    for (i, w) in ws.iter().enumerate() {
+        if i > 0 {
+            f.write_char(' ')?;
+        }
+        fmt_word(f, w, ntab)?;
+    }
+    Ok(())
+}
+
+fn fmt_brace(f: &mut Formatter<'_>, body: &Cmd, ntab: usize) -> fmt::Result {
+    let inner = ntab + 1;
+    f.write_str("{\n")?;
+    write_tabs(f, inner)?;
+    fmt_cmd(f, body, inner)?;
+    f.write_char('\n')?;
+    write_tabs(f, ntab)?;
+    f.write_char('}')
+}
+
+fn fmt_word(f: &mut Formatter<'_>, w: &Word, ntab: usize) -> fmt::Result {
+    match w {
+        Word::Lit(w, true) => quoted(f, w),
+        Word::Lit(w, false) => bytes(f, w),
+        Word::Var(w) => {
+            f.write_char('$')?;
+            fmt_word(f, w, ntab)
+        }
+        Word::Sub(w, s) => {
+            f.write_char('$')?;
+            fmt_word(f, w, ntab)?;
+            f.write_char('(')?;
+            fmt_words(f, s, ntab)?;
+            f.write_char(')')
+        }
+        Word::Count(w) => {
+            f.write_str("$#")?;
+            fmt_word(f, w, ntab)
+        }
+        Word::Join(w) => {
+            f.write_str("$\"")?;
+            fmt_word(f, w, ntab)
+        }
+        Word::Concat(a, b) => {
+            fmt_word(f, a, ntab)?;
+            f.write_char('^')?;
+            fmt_word(f, b, ntab)
+        }
+        Word::List(ws) => {
+            f.write_char('(')?;
+            fmt_words(f, ws, ntab)?;
+            f.write_char(')')
+        }
+        Word::Backquote(c) => {
+            f.write_char('`')?;
+            fmt_brace(f, c, ntab)
+        }
+        Word::PipeFd(k, fd, c) => {
+            f.write_char(' ')?;
+            arrow(f, *k, *fd)?;
+            fmt_brace(f, c, ntab)
+        }
+    }
+}
+
 impl Display for Word {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Word::Lit(w, true) => quoted(f, w),
-            Word::Lit(w, false) => bytes(f, w),
-            Word::Var(w) => write!(f, "${w}"),
-            Word::Sub(w, s) => {
-                write!(f, "${w}(")?;
-                words(f, s)?;
-                f.write_char(')')
-            }
-            Word::Count(w) => write!(f, "$#{w}"),
-            Word::Join(w) => write!(f, "$\"{w}"),
-            Word::Concat(a, b) => write!(f, "{a}^{b}"),
-            Word::List(ws) => {
-                f.write_char('(')?;
-                words(f, ws)?;
-                f.write_char(')')
-            }
-            Word::Backquote(c) => write!(f, "`{{{c}}}"),
-            Word::PipeFd(k, fd, c) => {
-                arrow(f, *k, *fd)?;
-                write!(f, "{{{c}}}")
-            }
-        }
+        fmt_word(f, self, 0)
     }
 }
 
@@ -194,128 +251,201 @@ fn arrow(f: &mut Formatter<'_>, k: RedirKind, fd: u32) -> fmt::Result {
     Ok(())
 }
 
-impl Display for Redir {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Redir::File(k, fd, w) => {
-                arrow(f, *k, *fd)?;
-                write!(f, "{w}")
+fn fmt_redir_wrap<F>(f: &mut Formatter<'_>, r: &Redir, has_inner: bool, inner: F, ntab: usize) -> fmt::Result
+where
+    F: FnOnce(&mut Formatter<'_>, usize) -> fmt::Result,
+{
+    match r {
+        Redir::Dup(fd, from) => {
+            write!(f, ">[{fd}={from}]")?;
+            if has_inner {
+                inner(f, ntab)?;
             }
-            Redir::Dup(fd, from) => write!(f, ">[{fd}={from}]"),
-            Redir::Close(fd) => write!(f, ">[{fd}=]"),
-            Redir::Here(fd, h) => {
-                f.write_str("<<")?;
-                if *fd != 0 {
-                    write!(f, "[{fd}]")?;
-                }
-                if h.quoted { quoted(f, &h.tag) } else { bytes(f, &h.tag) }
+            Ok(())
+        }
+        Redir::Close(fd) => {
+            write!(f, ">[{fd}=]")?;
+            if has_inner {
+                inner(f, ntab)?;
             }
+            Ok(())
+        }
+        Redir::File(k, fd, w) => {
+            f.write_char(' ')?;
+            arrow(f, *k, *fd)?;
+            fmt_word(f, w, ntab)?;
+            if has_inner {
+                f.write_char(' ')?;
+                inner(f, ntab)?;
+            }
+            Ok(())
+        }
+        Redir::Here(fd, h) => {
+            f.write_char(' ')?;
+            if has_inner {
+                inner(f, ntab)?;
+                f.write_char(' ')?;
+            }
+            arrow(f, RedirKind::Here, *fd)?;
+            if h.quoted {
+                quoted(f, &h.tag)?;
+            } else {
+                bytes(f, &h.tag)?;
+            }
+            f.write_char('\n')?;
+            bytes(f, &h.text.borrow())?;
+            bytes(f, &h.tag)?;
+            f.write_char('\n')
         }
     }
 }
 
-impl Display for Arg {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Arg::Word(w) => write!(f, "{w}"),
-            Arg::Redir(r) => write!(f, "{r}"),
+fn fmt_simple(f: &mut Formatter<'_>, redirs: &[&Redir], ws: &[&Word], ntab: usize) -> fmt::Result {
+    if let Some((first, rest)) = redirs.split_first() {
+        let has_inner = !rest.is_empty() || !ws.is_empty();
+        fmt_redir_wrap(f, first, has_inner, |f, ntab| fmt_simple(f, rest, ws, ntab), ntab)
+    } else {
+        for (i, w) in ws.iter().enumerate() {
+            if i > 0 {
+                f.write_char(' ')?;
+            }
+            fmt_word(f, w, ntab)?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_lines)] // one arm per Cmd variant, as 9front's pcmd
+fn fmt_cmd(f: &mut Formatter<'_>, c: &Cmd, ntab: usize) -> fmt::Result {
+    match c {
+        Cmd::Empty => Ok(()),
+        Cmd::Line(_, inner) => fmt_cmd(f, inner, ntab),
+        Cmd::Simple(args) => {
+            let redirs: Vec<&Redir> = args
+                .iter()
+                .filter_map(|a| match a {
+                    Arg::Redir(r) => Some(r),
+                    Arg::Word(_) => None,
+                })
+                .collect();
+            let ws: Vec<&Word> = args
+                .iter()
+                .filter_map(|a| match a {
+                    Arg::Word(w) => Some(w),
+                    Arg::Redir(_) => None,
+                })
+                .collect();
+            fmt_simple(f, &redirs, &ws, ntab)
+        }
+        Cmd::Brace(c) => fmt_brace(f, c, ntab),
+        Cmd::Seq(a, b, same_line) => {
+            fmt_cmd(f, a, ntab)?;
+            if *same_line {
+                f.write_str("; ")?;
+            } else {
+                f.write_char('\n')?;
+                write_tabs(f, ntab)?;
+            }
+            fmt_cmd(f, b, ntab)
+        }
+        Cmd::Async(c) => {
+            fmt_cmd(f, c, ntab)?;
+            f.write_char('&')
+        }
+        Cmd::And(a, b) => {
+            fmt_cmd(f, a, ntab)?;
+            f.write_str(" && ")?;
+            fmt_cmd(f, b, ntab)
+        }
+        Cmd::Or(a, b) => {
+            fmt_cmd(f, a, ntab)?;
+            f.write_str(" || ")?;
+            fmt_cmd(f, b, ntab)
+        }
+        Cmd::Pipe(left, lfd, rfd, right) => {
+            fmt_cmd(f, left, ntab)?;
+            f.write_char('|')?;
+            if *rfd != 0 {
+                write!(f, "[{lfd}={rfd}]")?;
+            } else if *lfd != 1 {
+                write!(f, "[{lfd}]")?;
+            }
+            fmt_cmd(f, right, ntab)
+        }
+        Cmd::Not(c) => {
+            f.write_str("! ")?;
+            fmt_cmd(f, c, ntab)
+        }
+        Cmd::Subshell(c) => {
+            f.write_str("@ ")?;
+            fmt_cmd(f, c, ntab)
+        }
+        Cmd::Redir(r, c) => fmt_redir_wrap(f, r, !c.is_empty(), |f, ntab| fmt_cmd(f, c, ntab), ntab),
+        Cmd::Assign(n, v, c) => {
+            fmt_word(f, n, ntab)?;
+            f.write_char('=')?;
+            fmt_word(f, v, ntab)?;
+            if !c.is_empty() {
+                f.write_char(' ')?;
+                fmt_cmd(f, c, ntab)?;
+            }
+            Ok(())
+        }
+        Cmd::If(cond, c) => {
+            f.write_str("if(")?;
+            fmt_cmd(f, cond, ntab)?;
+            f.write_char(')')?;
+            fmt_cmd(f, c, ntab)
+        }
+        Cmd::IfNot(c) => {
+            f.write_str("if not ")?;
+            fmt_cmd(f, c, ntab)
+        }
+        Cmd::For(n, ws, c) => {
+            f.write_str("for(")?;
+            fmt_word(f, n, ntab)?;
+            if let Some(ws) = ws {
+                f.write_str(" in ")?;
+                if ws.is_empty() {
+                    f.write_str("()")?;
+                }
+                fmt_words(f, ws, ntab)?;
+            }
+            f.write_char(')')?;
+            fmt_cmd(f, c, ntab)
+        }
+        Cmd::While(cond, c) => {
+            f.write_str("while (")?;
+            fmt_cmd(f, cond, ntab)?;
+            f.write_char(')')?;
+            fmt_cmd(f, c, ntab)
+        }
+        Cmd::Switch(w, body) => {
+            f.write_str("switch ")?;
+            fmt_word(f, w, ntab)?;
+            f.write_char(' ')?;
+            fmt_brace(f, body, ntab)
+        }
+        Cmd::Match(w, ps) => {
+            f.write_str("~ ")?;
+            fmt_word(f, w, ntab)?;
+            f.write_char(' ')?;
+            fmt_words(f, ps, ntab)
+        }
+        Cmd::Fn(names, body) => {
+            f.write_str("fn ")?;
+            fmt_words(f, names, ntab)?;
+            f.write_char(' ')?;
+            match body {
+                Some(b) => fmt_brace(f, b, ntab),
+                None => Ok(()),
+            }
         }
     }
 }
 
 impl Display for Cmd {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Cmd::Empty => Ok(()),
-            // Plan 9's parser takes the redirections out and wraps them
-            // round the command, so they come first, in order, as with
-            // `Cmd::Redir`.
-            Cmd::Simple(args) => {
-                let redirs = args.iter().filter_map(|a| match a {
-                    Arg::Redir(r) => Some(r),
-                    Arg::Word(_) => None,
-                });
-                let mut left = args.len();
-                for r in redirs {
-                    left -= 1;
-                    write!(f, "{r}")?;
-                    if left > 0 && matches!(r, Redir::File(..) | Redir::Here(..)) {
-                        f.write_char(' ')?;
-                    }
-                }
-                let ws = args.iter().filter_map(|a| match a {
-                    Arg::Word(w) => Some(w),
-                    Arg::Redir(_) => None,
-                });
-                for (i, w) in ws.enumerate() {
-                    if i > 0 {
-                        f.write_char(' ')?;
-                    }
-                    write!(f, "{w}")?;
-                }
-                Ok(())
-            }
-            Cmd::Brace(c) => write!(f, "{{{c}}}"),
-            Cmd::Seq(a, b) => write!(f, "{a};{b}"),
-            Cmd::Async(c) => write!(f, "{c}&"),
-            Cmd::And(a, b) => write!(f, "{a} && {b}"),
-            Cmd::Or(a, b) => write!(f, "{a} || {b}"),
-            Cmd::Pipe(left, lfd, rfd, right) => {
-                write!(f, "{left}|")?;
-                if *rfd != 0 {
-                    write!(f, "[{lfd}={rfd}]")?;
-                } else if *lfd != 1 {
-                    write!(f, "[{lfd}]")?;
-                }
-                write!(f, "{right}")
-            }
-            Cmd::Not(c) => write!(f, "! {c}"),
-            Cmd::Subshell(c) => write!(f, "@ {c}"),
-            // A dup's command follows it with no blank, as Plan 9 has it.
-            Cmd::Redir(r @ (Redir::Dup(..) | Redir::Close(_)), c) => write!(f, "{r}{c}"),
-            Cmd::Redir(r, c) => {
-                write!(f, "{r}")?;
-                if **c != Cmd::Empty {
-                    write!(f, " {c}")?;
-                }
-                Ok(())
-            }
-            Cmd::Assign(n, v, c) => {
-                write!(f, "{n}={v}")?;
-                if **c != Cmd::Empty {
-                    write!(f, " {c}")?;
-                }
-                Ok(())
-            }
-            Cmd::If(cond, c) => write!(f, "if({cond}){c}"),
-            Cmd::IfNot(c) => write!(f, "if not {c}"),
-            Cmd::For(n, ws, c) => {
-                write!(f, "for({n}")?;
-                if let Some(ws) = ws {
-                    f.write_str(" in ")?;
-                    if ws.is_empty() {
-                        f.write_str("()")?;
-                    }
-                    words(f, ws)?;
-                }
-                write!(f, "){c}")
-            }
-            Cmd::While(cond, c) => write!(f, "while ({cond}){c}"),
-            Cmd::Switch(w, body) => write!(f, "switch {w} {{{body}}}"),
-            Cmd::Match(w, ps) => {
-                write!(f, "~ {w} ")?;
-                words(f, ps)
-            }
-            Cmd::Fn(names, body) => {
-                // Plan 9's "fn %t %t", the second empty for a deletion.
-                f.write_str("fn ")?;
-                words(f, names)?;
-                f.write_char(' ')?;
-                match body {
-                    Some(b) => write!(f, "{{{b}}}"),
-                    None => Ok(()),
-                }
-            }
-        }
+        fmt_cmd(f, self, 0)
     }
 }

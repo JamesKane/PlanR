@@ -146,25 +146,10 @@ fn put(name: &[u8], val: &List) {
     let _ = r::env::putenv_list(name, &words);
 }
 
-/// `fn name {body}`, as `whatis` prints it and `/env` keeps it.
+/// `fn name {\n\t...\n}\n`, as 9front's `whatis` prints it and `/env` keeps it.
 pub(crate) fn definition(name: &[u8], body: &Cmd) -> Vec<u8> {
-    format!("fn {} {{{body}}}\n", r::RcQuoted(name)).into_bytes()
-}
-
-/// The names in `/env`.
-/// The text of each file `/env/fn#name` that is not empty, in the order
-/// the directory gives them.
-pub(crate) fn fn_files() -> Vec<Vec<u8>> {
-    let Ok(fd) = r::open(c"/env", mode(r::Access::Read, r::OpenFlags::empty())) else {
-        return Vec::new();
-    };
-    let entries = r::dirreadall(fd).unwrap_or_default();
-    let _ = r::close(fd);
-    entries
-        .into_iter()
-        .filter(|e| e.length > 0 && e.name.starts_with("fn#"))
-        .filter_map(|e| r::env::getenv_raw(e.name.as_bytes()))
-        .collect()
+    let braced = Cmd::Brace(alloc::boxed::Box::new(body.clone()));
+    format!("fn {} {braced}\n", r::RcQuoted(name)).into_bytes()
 }
 
 fn env_names() -> Vec<Vec<u8>> {

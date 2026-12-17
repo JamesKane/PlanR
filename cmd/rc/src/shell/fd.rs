@@ -242,22 +242,24 @@ impl Echo {
 }
 
 /// An input as the lexer reads it: prompting before each line if it is
-/// interactive, and echoing what it reads with `-V`, or with `-v` past
-/// rcmain.
+/// interactive, and echoing what it reads with `-V`, or with `-v` when not
+/// quiet (`-q`).
 pub(crate) struct Source {
     input: Box<dyn Input>,
     echo: Rc<RefCell<Echo>>,
     interactive: bool,
+    quiet: bool,
     /// A line starts with the next byte.
     at_line: bool,
 }
 
 impl Source {
-    pub(crate) fn new(input: Box<dyn Input>, echo: Rc<RefCell<Echo>>, interactive: bool) -> Source {
+    pub(crate) fn new(input: Box<dyn Input>, echo: Rc<RefCell<Echo>>, interactive: bool, quiet: bool) -> Source {
         Source {
             input,
             echo,
             interactive,
+            quiet,
             at_line: true,
         }
     }
@@ -275,7 +277,7 @@ impl Input for Source {
         let c = self.input.next();
         self.at_line = matches!(c, None | Some(b'\n'));
         if let Some(c) = c
-            && (flag::get(b'V') || flag::get(b'v') && flag::NDOT.load(Ordering::Relaxed) >= 2)
+            && (flag::get(b'V') || flag::get(b'v') && !self.quiet)
         {
             e.echoed.push(c);
         }

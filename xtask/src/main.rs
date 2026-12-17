@@ -419,7 +419,7 @@ const CONS_INPUT: &[qemu::Typed] = &[
         send: b"echo (\r",
     },
     qemu::Typed {
-        after: "rc: #d/0: syntax error",
+        after: "/fd/0:4: syntax error",
         send: b"echo (a b)^(c d e)\r",
     },
     // A command over two lines, the second prompted for as such.

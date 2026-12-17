@@ -20,4 +20,4 @@ ls: full/f/x: 'full/f' not a directory
 ls: /dev/cons/../null: '/dev/cons' not a directory
 touch: x/: cannot create: 'x/' create without DMDIR
 ls: #Z: unknown device in # filename
-/tmp: '/tmp' cannot exec directory
+./errors.rc:28: /tmp: '/tmp' cannot exec directory

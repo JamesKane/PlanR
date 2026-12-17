@@ -79,7 +79,11 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     sh.vars.set(b"cflag", a.command.into_iter().collect());
     sh.vars.set(b"rcname", alloc::vec![argv0]);
     sh.vars.set(b"*", a.rest.clone());
-    let mut dot = alloc::vec![b".".to_vec(), a.rcmain.unwrap_or_else(|| RCMAIN.to_vec())];
+    let mut dot = alloc::vec![
+        b".".to_vec(),
+        b"-bq".to_vec(),
+        a.rcmain.unwrap_or_else(|| RCMAIN.to_vec()),
+    ];
     dot.extend(a.rest);
     match sh.command(dot, false) {
         Err(Unwind::Error) => sh.exit(),

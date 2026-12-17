@@ -17,11 +17,11 @@ impl Shell {
         Ok(match w {
             Word::Lit(t, q) => alloc::vec![Pattern::written(t, *q)],
             Word::Var(n) => {
-                let name = self.name(n)?;
+                let name = self.name_for(n, "$ variable name not singleton!")?;
                 plain(self.lookup(&name))
             }
             Word::Sub(n, subs) => {
-                let name = self.name(n)?;
+                let name = self.name_for(n, "$() variable name not singleton!")?;
                 let subs = self.plain(subs)?;
                 let val = self.vars.get(&name);
                 let mut out = Vec::new();
@@ -31,12 +31,12 @@ impl Shell {
                 plain(out)
             }
             Word::Count(n) => {
-                let name = self.name(n)?;
+                let name = self.name_for(n, "$# variable name not singleton!")?;
                 let n = self.vars.get(&name).len();
                 alloc::vec![Pattern::plain(format!("{n}").into_bytes())]
             }
             Word::Join(n) => {
-                let name = self.name(n)?;
+                let name = self.name_for(n, "$ variable name not singleton!")?;
                 alloc::vec![Pattern::plain(self.vars.get(&name).join(&b' '))]
             }
             Word::Concat(a, b) => {
@@ -88,10 +88,10 @@ impl Shell {
     }
 
     /// The name a variable word gives, which must be one word.
-    pub(crate) fn name(&mut self, w: &Word) -> Run<Vec<u8>> {
+    pub(crate) fn name_for(&mut self, w: &Word, err: &str) -> Run<Vec<u8>> {
         let mut v = self.eval(w)?;
         if v.len() != 1 {
-            return self.error("variable name not singleton!");
+            return self.error(err);
         }
         Ok(v.remove(0).text)
     }

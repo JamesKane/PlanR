@@ -156,14 +156,20 @@ pub struct SyntaxError {
     pub token: Vec<u8>,
     pub line: u32,
     /// The lexer found it, and the parser then reports `syntax error`
-    /// at the same token too, as Plan 9's does when the lexer gives up
+    /// at the same token too, as 9front's does when the lexer gives up
     /// on a redirection.
     pub twice: bool,
+    /// Line number for the follow-up `syntax error` after skipping to newline.
+    pub twice_line: Option<u32>,
 }
 
 #[allow(clippy::struct_excessive_bools)] // Plan 9's lexer state, flag by flag
 pub struct Lexer {
     input: Box<dyn Input>,
+    /// Optional leading byte injected before input (`{` in block mode).
+    prolog: Option<u8>,
+    /// Trailing bytes injected at EOF (`}\n` in block mode).
+    epilog: &'static [u8],
     /// A byte read ahead (`None` for the end) and the newlines read to
     /// get it.
     peekc: Option<(Option<u8>, u32)>,
@@ -178,16 +184,10 @@ pub struct Lexer {
     lastdol: bool,
     /// The text of the last token, for errors.
     pub token: Vec<u8>,
-    /// The line being read, from 1.
+    /// The line being read, from 1 (9front's `lex->line`).
     pub line: u32,
     /// The line the last token started on.
     pub tok_line: u32,
-    /// Plan 9's `lineno`, which errors report: 1 at the start, and one
-    /// more each time a byte is read after a newline, a `\`-newline or
-    /// the end (`doprompt`), the first byte included, so it runs one
-    /// ahead of the line.
-    pub lineno: u32,
-    doprompt: bool,
     /// Whether the end of the input has been read.
     pub eof: bool,
 }
@@ -205,6 +205,8 @@ impl Lexer {
     pub fn new(input: Box<dyn Input>) -> Lexer {
         Lexer {
             input,
+            prolog: None,
+            epilog: b"",
             peekc: None,
             back: None,
             in_quote: false,
@@ -214,31 +216,39 @@ impl Lexer {
             token: Vec::new(),
             line: 1,
             tok_line: 1,
-            lineno: 1,
-            doprompt: true,
             eof: false,
+        }
+    }
+
+    /// A lexer that wraps the whole input in `{ ... }\n`, as 9front's
+    /// `newlexer` does for `-b`, `eval` and `finit`.
+    #[must_use]
+    pub fn new_block(input: Box<dyn Input>) -> Lexer {
+        Lexer {
+            prolog: Some(b'{'),
+            epilog: b"}\n",
+            ..Lexer::new(input)
         }
     }
 
     /// The next byte, and the newlines read to get it: `\`-newline reads
     /// as a blank, outside quotes and comments.
     fn getnext(&mut self) -> (Option<u8>, u32) {
+        if let Some(c) = self.prolog.take() {
+            return (Some(c), 0);
+        }
         if let Some(c) = self.back.take() {
             return (Some(c), 0);
         }
         if self.eof {
-            return (None, 0);
+            return self.next_epilog();
         }
-        self.prompted();
         let c = self.input.next();
         let r = if self.in_quote || c != Some(b'\\') {
             (c, 0)
         } else {
             match self.input.next() {
-                Some(b'\n') if !self.in_comment => {
-                    self.doprompt = true;
-                    (Some(b' '), 1)
-                }
+                Some(b'\n') if !self.in_comment => (Some(b' '), 1),
                 Some(d) => {
                     self.back = Some(d);
                     (c, 0)
@@ -251,29 +261,18 @@ impl Lexer {
         };
         if r.0.is_none() {
             self.eof = true;
+            return self.next_epilog();
         }
-        self.doprompt |= matches!(r.0, None | Some(b'\n'));
         r
     }
 
-    /// Counts a line if one is starting (Plan 9's `pprompt`).
-    fn prompted(&mut self) {
-        if self.doprompt {
-            self.lineno += 1;
-            self.doprompt = false;
+    fn next_epilog(&mut self) -> (Option<u8>, u32) {
+        if let Some((&c, rest)) = self.epilog.split_first() {
+            self.epilog = rest;
+            (Some(c), 0)
+        } else {
+            (None, 0)
         }
-    }
-
-    /// A line of a here document has been read (Plan 9's `pprompt` in
-    /// `readhere`).
-    pub fn here_line(&mut self) {
-        self.doprompt = true;
-        self.prompted();
-    }
-
-    /// The here documents are read: the next byte starts a line.
-    pub fn here_done(&mut self) {
-        self.doprompt = true;
     }
 
     fn nextc(&mut self) -> Option<u8> {
@@ -380,8 +379,9 @@ impl Lexer {
         SyntaxError {
             msg,
             token: self.token.clone(),
-            line: self.lineno,
+            line: self.line,
             twice: false,
+            twice_line: None,
         }
     }
 

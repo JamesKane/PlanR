@@ -17,7 +17,14 @@ set -euo pipefail
 die() { echo "build-plan9-rc: $*" >&2; exit 1; }
 
 here=$(cd "$(dirname "$0")/.." && pwd)
-src=${PLAN9SRC:-$here/../plan9}/sys/src/cmd/rc
+if [ -n "${PLAN9SRC:-}" ]; then
+	tree=$PLAN9SRC
+elif [ -d "$here/../9front/sys/src/cmd/rc" ]; then
+	tree=$here/../9front
+else
+	tree=$here/../plan9
+fi
+src=$tree/sys/src/cmd/rc
 export PLAN9=${PLAN9:-$HOME/plan9port}
 out=${1:-$here/build/plan9rc}
 [ -f "$src/plan9.c" ] || die "no Plan 9 rc sources in $src (set PLAN9SRC)"
@@ -32,16 +39,16 @@ mkdir -p "$work"
 cp "$src"/*.[chy] "$here/scripts/plan9rc/pre.h" "$here/scripts/plan9rc/shim.c" "$work"
 cd "$work"
 sed -i 's|^\tnotify(notifyf);$|&\n\tnotifyoff("sys: child");|' plan9.c
-sed -i 's|^char \*Fdprefix = "/fd/";|char *Fdprefix = "/dev/fd/";|' plan9.c
+sed -i -E 's#^char (\*Fdprefix = |Fdprefix\[\]=)"/fd/";#char \1"/dev/fd/";#' plan9.c
 sed -i 's|#include <String.h>|#include <libString.h>|' havefork.c
 grep -q 'notifyoff("sys: child")' plan9.c || die "plan9.c's Trapinit is not as expected"
-grep -q 'Fdprefix = "/dev/fd/"' plan9.c || die "plan9.c's Fdprefix is not as expected"
+grep -qE 'Fdprefix(\[\]=| = )"/dev/fd/"' plan9.c || die "plan9.c's Fdprefix is not as expected"
 bison -y -d syn.y 2>/dev/null
 cp y.tab.h x.tab.h
 for f in code exec getflags glob here io lex pcmd pfnc simple subr trap tree var havefork plan9 y.tab; do
-	9c -w -fcommon -include pre.h $f.c
+	9c -DPlan9 -w -fcommon -include pre.h $f.c
 done
 9c shim.c
 9l -o "$out/rc" ./*.o -lString -lbio -l9
-cp "${PLAN9SRC:-$here/../plan9}/rc/lib/rcmain" "$out/rcmain"
+cp "$tree/rc/lib/rcmain" "$out/rcmain"
 echo "build-plan9-rc: $out/rc"
