@@ -1,0 +1,235 @@
+//! Virtio 1.x block device driver (`#![forbid(unsafe_code)]`), registered on
+//! `#S` with 9front's controller letter `sdF` (`sdF0`, `sdG0`, …).
+
+#![forbid(unsafe_code)]
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+
+use devtree::{DriverSpec, MatchEntry, Naming, PciMatch, Rank};
+use regs::MmioSpace as _;
+
+use crate::drivers::virtio_pci::{VRING_DESC_F_WRITE, VirtioPci, Virtqueue};
+use crate::port::devmgr::{self, AttachCx, DriverBinding, StopCx};
+use crate::port::devsd::{self, SdDevice};
+use crate::port::dma::DmaBuf;
+use crate::port::error::Result;
+use crate::port::lock::SpinLock;
+use crate::port::pci;
+
+const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
+const VIRTIO_BLK_T_FLUSH: u32 = 4;
+
+const VIRTIO_BLK_S_OK: u8 = 0;
+
+struct Inner {
+    pci: VirtioPci,
+    vq: Virtqueue,
+    /// Reusable DMA scratch page:
+    /// - `0..16`: request header (`type: u32, reserved: u32, sector: u64`)
+    /// - `16`: 1-byte status
+    /// - `512..65536`: bounce data buffer (up to 64 KiB - 512 B per transfer)
+    io_buf: DmaBuf,
+}
+
+struct VirtioBlkDev {
+    sectors: u64,
+    inner: SpinLock<Option<Inner>>,
+}
+
+const DATA_OFF: usize = 512;
+const MAX_XFER: usize = 32 * 1024; // 64 sectors per request
+
+impl VirtioBlkDev {
+    fn do_io(&self, req_type: u32, lba: u64, data: &mut [u8], is_write: bool) -> Result<()> {
+        let mut guard = self.inner.lock();
+        let Inner { pci, vq, io_buf } = guard.as_mut().ok_or("virtio-blk detached")?;
+
+        // Build 16-byte virtio_blk_req header.
+        let buf = io_buf.as_mut_slice();
+        buf[0..4].copy_from_slice(&req_type.to_le_bytes());
+        buf[4..8].copy_from_slice(&0u32.to_le_bytes());
+        buf[8..16].copy_from_slice(&lba.to_le_bytes());
+        buf[16] = 0xff; // sentinel status
+        if is_write && !data.is_empty() {
+            buf[DATA_OFF..DATA_OFF + data.len()].copy_from_slice(data);
+        }
+        io_buf.sync_for_device();
+
+        let hdr_phys = io_buf.phys();
+        let status_phys = io_buf.phys() + 16;
+        if data.is_empty() {
+            vq.exec_chain(
+                pci.notify_mmio(),
+                &[(hdr_phys, 16, 0), (status_phys, 1, VRING_DESC_F_WRITE)],
+            )?;
+        } else {
+            let data_phys = io_buf.phys() + DATA_OFF as u64;
+            let data_flags = if is_write { 0 } else { VRING_DESC_F_WRITE };
+            #[allow(clippy::cast_possible_truncation)]
+            let data_len = data.len() as u32;
+            vq.exec_chain(
+                pci.notify_mmio(),
+                &[
+                    (hdr_phys, 16, 0),
+                    (data_phys, data_len, data_flags),
+                    (status_phys, 1, VRING_DESC_F_WRITE),
+                ],
+            )?;
+        }
+
+        pci.ack_isr();
+        io_buf.sync_for_cpu();
+        let status = io_buf.as_slice()[16];
+        if status != VIRTIO_BLK_S_OK {
+            return Err("virtio-blk i/o error".into());
+        }
+        if !is_write && !data.is_empty() {
+            data.copy_from_slice(&io_buf.as_slice()[DATA_OFF..DATA_OFF + data.len()]);
+        }
+        Ok(())
+    }
+}
+
+impl SdDevice for VirtioBlkDev {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    fn model(&self) -> &'static str {
+        "virtio-blk"
+    }
+
+    fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        if !buf.len().is_multiple_of(512) {
+            return Err("unaligned virtio-blk read".into());
+        }
+        let mut off = 0usize;
+        while off < buf.len() {
+            let take = (buf.len() - off).min(MAX_XFER);
+            let cur_lba = lba + (off / 512) as u64;
+            self.do_io(VIRTIO_BLK_T_IN, cur_lba, &mut buf[off..off + take], false)?;
+            off += take;
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&self, lba: u64, buf: &[u8]) -> Result<()> {
+        if !buf.len().is_multiple_of(512) {
+            return Err("unaligned virtio-blk write".into());
+        }
+        let mut off = 0usize;
+        let mut tmp = alloc::vec![0u8; buf.len().min(MAX_XFER)];
+        while off < buf.len() {
+            let take = (buf.len() - off).min(MAX_XFER);
+            tmp[..take].copy_from_slice(&buf[off..off + take]);
+            let cur_lba = lba + (off / 512) as u64;
+            self.do_io(VIRTIO_BLK_T_OUT, cur_lba, &mut tmp[..take], true)?;
+            off += take;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        self.do_io(VIRTIO_BLK_T_FLUSH, 0, &mut [], false)
+    }
+}
+
+struct VirtioBlkBinding {
+    sd_name: String,
+    dev: Arc<VirtioBlkDev>,
+}
+
+impl DriverBinding for VirtioBlkBinding {
+    fn stop(&mut self, _cx: &mut StopCx) {
+        devsd::unregister_unit(&self.sd_name);
+        if let Some(inner) = self.dev.inner.lock().take() {
+            inner.pci.reset();
+        }
+    }
+}
+
+fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
+    let pdev = pci::device(cx.id)?;
+    let vpci = VirtioPci::init(cx.id, &pdev, 0)?;
+    let vq = vpci.setup_queue(cx.id, 0)?;
+    let cap_lo = vpci.device_cfg().read32(0).map_err(|_| "virtio-blk cap")?;
+    let cap_hi = vpci.device_cfg().read32(4).map_err(|_| "virtio-blk cap")?;
+    let sectors = (u64::from(cap_hi) << 32) | u64::from(cap_lo);
+    vpci.set_driver_ok()?;
+
+    let io_buf = DmaBuf::alloc(Some(cx.id), DATA_OFF + MAX_XFER)?;
+    let dev = Arc::new(VirtioBlkDev {
+        sectors,
+        inner: SpinLock::new(Some(Inner { pci: vpci, vq, io_buf })),
+    });
+    let sd_name = format!("{}0", cx.unit_name);
+    let _gate = devsd::register_unit(&sd_name, dev.clone());
+    Ok(Box::new(VirtioBlkBinding { sd_name, dev }))
+}
+
+const SPEC: DriverSpec = DriverSpec {
+    name: "virtio-blk",
+    naming: Naming::SdLetter(b'F'),
+    matches: &[
+        MatchEntry::Pci(PciMatch::device(0x1af4, 0x1042).with_rank(Rank::Exact)),
+        MatchEntry::Pci(PciMatch::device(0x1af4, 0x1001).with_rank(Rank::Default)),
+    ],
+    user_tier: false,
+};
+
+/// Registers the `virtio-blk` driver with [`devmgr`].
+pub(crate) fn register() {
+    devmgr::register_driver(SPEC, attach);
+}
+
+pub(crate) mod ktests {
+    use crate::port::{devmgr, devsd, ktest::TestResult, pci};
+
+    pub(crate) fn virtio_blk_reads_gpt_and_resets() -> TestResult {
+        let gate = devsd::get_unit("sdF0").ok_or("sdF0 not registered")?;
+        let mut sec = [0u8; 512];
+        {
+            let unit = gate.enter().map_err(|_| "sdF0 gate closed")?;
+            unit.read_range(0, unit.sectors, 0, &mut sec)
+                .map_err(|_| "sdF0 LBA 0 read failed")?;
+            if sec[510] != 0x55 || sec[511] != 0xaa {
+                return Err("sdF0 LBA 0 missing MBR 0x55aa signature".into());
+            }
+            unit.read_range(0, unit.sectors, 512, &mut sec)
+                .map_err(|_| "sdF0 LBA 1 read failed")?;
+            if &sec[0..8] != b"EFI PART" {
+                return Err("sdF0 LBA 1 missing EFI PART GPT signature".into());
+            }
+        }
+
+        // Detach/reattach stress (DRIVER-MODEL.md §5.3): reset virtio-blk and re-read GPT!
+        let vblk_id = pci::all_devices()
+            .into_iter()
+            .find(|d| d.vendor == 0x1af4 && (d.device == 0x1001 || d.device == 0x1042))
+            .map(|d| d.id)
+            .ok_or("virtio-blk PCI node not found")?;
+        for _ in 0..2 {
+            devmgr::reset(vblk_id).map_err(|_| "virtio-blk reset failed")?;
+        }
+        // Old gate must now be revoked (EHUNGUP).
+        if gate.enter().is_ok() {
+            return Err("old sdF0 gate still open after reset".into());
+        }
+        drop(gate);
+
+        let gate2 = devsd::get_unit("sdF0").ok_or("sdF0 missing after reset")?;
+        let unit2 = gate2.enter().map_err(|_| "sdF0 gate closed after reset")?;
+        sec.fill(0);
+        unit2
+            .read_range(0, unit2.sectors, 512, &mut sec)
+            .map_err(|_| "sdF0 post-reset read failed")?;
+        if &sec[0..8] != b"EFI PART" {
+            return Err("sdF0 post-reset GPT mismatch".into());
+        }
+        Ok(())
+    }
+}

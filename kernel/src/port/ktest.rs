@@ -5,6 +5,7 @@
 //! `cargo xtask test` reads the console.
 
 use crate::arch;
+use crate::drivers::virtio_blk;
 use crate::port::{
     acpi, chan, clock, console, cpu, devmgr, dma, exec, heap, intr, mm, mmu, pci, proc, qlock, syscall, trap, uaccess,
 };
@@ -91,6 +92,10 @@ const TESTS: &[(&str, TestFn)] = &[
     (
         "pci: ECAM discovers QEMU devices",
         pci::ktests::pci_ecam_discovers_devices,
+    ),
+    (
+        "sd: virtio-blk reads GPT and survives reset",
+        virtio_blk::ktests::virtio_blk_reads_gpt_and_resets,
     ),
     ("exec: programs' memory is freed", exec::ktests::memory_freed),
     ("heap: collections allocate", heap::ktests::collections_work),

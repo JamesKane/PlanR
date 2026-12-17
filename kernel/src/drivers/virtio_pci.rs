@@ -1,0 +1,321 @@
+//! Modern Virtio 1.x `PCIe` transport and split virtqueue (`#![forbid(unsafe_code)]`).
+
+#![forbid(unsafe_code)]
+
+use core::sync::atomic::{Ordering, fence};
+
+use devtree::DeviceId;
+use regs::MmioSpace as _;
+
+use crate::port::dma::{DmaBuf, KernelMmio};
+use crate::port::error::Result;
+use crate::port::pci::{self, PciDevice};
+
+// Virtio PCI capability types (Virtio 1.2 §4.1.4).
+const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
+const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
+const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
+const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+
+// Common configuration register offsets.
+const COMMON_DFSELECT: usize = 0x00;
+const COMMON_DF: usize = 0x04;
+const COMMON_GFSELECT: usize = 0x08;
+const COMMON_GF: usize = 0x0c;
+const COMMON_STATUS: usize = 0x14;
+const COMMON_Q_SELECT: usize = 0x16;
+const COMMON_Q_SIZE: usize = 0x18;
+const COMMON_Q_ENABLE: usize = 0x1c;
+const COMMON_Q_NOTIFY_OFF: usize = 0x1e;
+const COMMON_Q_DESC_LO: usize = 0x20;
+const COMMON_Q_DESC_HI: usize = 0x24;
+const COMMON_Q_AVAIL_LO: usize = 0x28;
+const COMMON_Q_AVAIL_HI: usize = 0x2c;
+const COMMON_Q_USED_LO: usize = 0x30;
+const COMMON_Q_USED_HI: usize = 0x34;
+
+const STATUS_ACKNOWLEDGE: u8 = 1;
+const STATUS_DRIVER: u8 = 2;
+const STATUS_DRIVER_OK: u8 = 4;
+const STATUS_FEATURES_OK: u8 = 8;
+
+const VIRTIO_F_VERSION_1_HI: u32 = 1 << 0; // bit 32
+
+pub(crate) const VRING_DESC_F_NEXT: u16 = 1;
+pub(crate) const VRING_DESC_F_WRITE: u16 = 2;
+
+/// One split virtqueue backed by a single contiguous 8 KiB [`DmaBuf`].
+///
+/// Layout inside `mem`:
+/// - `0x0000`: descriptor table (`size * 16` bytes, max `size = 64` -> 1024 B)
+/// - `0x0800`: available ring (`6 + 2 * size` bytes)
+/// - `0x1000`: used ring (`6 + 8 * size` bytes, 4 KiB aligned)
+pub(crate) struct Virtqueue {
+    mem: DmaBuf,
+    size: u16,
+    avail_idx: u16,
+    last_used: u16,
+    notify_off: usize,
+}
+
+const AVAIL_OFF: usize = 0x0800;
+const USED_OFF: usize = 0x1000;
+const VRING_AVAIL_F_NO_INTERRUPT: u16 = 1;
+
+impl Virtqueue {
+    fn alloc(owner: DeviceId, size: u16, notify_off: usize) -> Result<Self> {
+        let mut mem = DmaBuf::alloc(Some(owner), 8192)?;
+        // Suppress legacy INTx while polling so shared PCI INTx lines stay idle.
+        mem.as_mut_slice()[AVAIL_OFF..AVAIL_OFF + 2].copy_from_slice(&VRING_AVAIL_F_NO_INTERRUPT.to_le_bytes());
+        mem.sync_for_device();
+        Ok(Self {
+            mem,
+            size,
+            avail_idx: 0,
+            last_used: 0,
+            notify_off,
+        })
+    }
+
+    fn desc_phys(&self) -> u64 {
+        self.mem.phys()
+    }
+
+    fn avail_phys(&self) -> u64 {
+        self.mem.phys() + AVAIL_OFF as u64
+    }
+
+    fn used_phys(&self) -> u64 {
+        self.mem.phys() + USED_OFF as u64
+    }
+
+    fn write_desc(&mut self, idx: u16, addr: u64, len: u32, flags: u16, next: u16) {
+        let base = usize::from(idx) * 16;
+        let s = self.mem.as_mut_slice();
+        s[base..base + 8].copy_from_slice(&addr.to_le_bytes());
+        s[base + 8..base + 12].copy_from_slice(&len.to_le_bytes());
+        s[base + 12..base + 14].copy_from_slice(&flags.to_le_bytes());
+        s[base + 14..base + 16].copy_from_slice(&next.to_le_bytes());
+    }
+
+    fn used_idx(&self) -> u16 {
+        self.mem.sync_for_cpu();
+        let s = self.mem.as_slice();
+        u16::from_le_bytes([s[USED_OFF + 2], s[USED_OFF + 3]])
+    }
+
+    /// Submits a 3-descriptor chain (header, payload, status) and waits for
+    /// completion.
+    pub(crate) fn exec_chain(&mut self, notify: &KernelMmio, descs: &[(u64, u32, u16)]) -> Result<()> {
+        if descs.is_empty() || descs.len() > usize::from(self.size) {
+            return Err("virtio descriptor chain out of bounds".into());
+        }
+        let n = descs.len();
+        for (i, &(addr, len, mut flags)) in descs.iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            let idx = i as u16;
+            let next = if i + 1 < n {
+                flags |= VRING_DESC_F_NEXT;
+                idx + 1
+            } else {
+                0
+            };
+            self.write_desc(idx, addr, len, flags, next);
+        }
+
+        // Publish head descriptor 0 in available ring.
+        let slot = usize::from(self.avail_idx % self.size);
+        let ring_off = AVAIL_OFF + 4 + slot * 2;
+        self.mem.as_mut_slice()[ring_off..ring_off + 2].copy_from_slice(&0u16.to_le_bytes());
+        self.mem.sync_for_device();
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.mem.as_mut_slice()[AVAIL_OFF + 2..AVAIL_OFF + 4].copy_from_slice(&self.avail_idx.to_le_bytes());
+        self.mem.sync_for_device();
+
+        fence(Ordering::SeqCst);
+        notify
+            .write16(self.notify_off, 0)
+            .map_err(|_| "virtio notify write failed")?;
+
+        let want = self.last_used.wrapping_add(1);
+        for _ in 0..50_000_000u32 {
+            if self.used_idx() == want {
+                self.last_used = want;
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err("virtio request timed out".into())
+    }
+}
+
+/// Mapped modern Virtio 1.x PCI device.
+pub(crate) struct VirtioPci {
+    common: KernelMmio,
+    notify: KernelMmio,
+    notify_mult: u32,
+    isr: Option<KernelMmio>,
+    device_cfg: KernelMmio,
+}
+
+impl VirtioPci {
+    /// Discovers modern Virtio 1.x PCI capabilities, resets the device, and
+    /// negotiates `VIRTIO_F_VERSION_1` plus `driver_features_lo`.
+    pub(crate) fn init(owner: DeviceId, dev: &PciDevice, driver_features_lo: u32) -> Result<Self> {
+        pci::enable_bus_master(dev.addr, false);
+
+        let mut common_loc = None;
+        let mut notify_loc = None;
+        let mut notify_mult = 0u32;
+        let mut isr_loc = None;
+        let mut dev_loc = None;
+
+        for (cap_id, off) in pci::capabilities(dev.addr) {
+            if cap_id != 0x09 {
+                continue;
+            }
+            let base = u16::from(off);
+            let cfg_type = pci::read8(dev.addr, base + 3);
+            let bar = pci::read8(dev.addr, base + 4);
+            let offset = pci::read32(dev.addr, base + 8);
+            let length = pci::read32(dev.addr, base + 12);
+            match cfg_type {
+                VIRTIO_PCI_CAP_COMMON_CFG => common_loc = Some((bar, offset, length)),
+                VIRTIO_PCI_CAP_NOTIFY_CFG => {
+                    notify_loc = Some((bar, offset, length));
+                    notify_mult = pci::read32(dev.addr, base + 16);
+                }
+                VIRTIO_PCI_CAP_ISR_CFG => isr_loc = Some((bar, offset, length)),
+                VIRTIO_PCI_CAP_DEVICE_CFG => dev_loc = Some((bar, offset, length)),
+                _ => {}
+            }
+        }
+
+        let map_cap = |loc: (u8, u32, u32)| -> Result<KernelMmio> {
+            let bar = dev
+                .bars
+                .iter()
+                .find(|b| b.index == loc.0 && !b.is_io)
+                .ok_or("virtio capability BAR missing")?;
+            let phys = bar.base + u64::from(loc.1);
+            let len = (loc.2 as usize).max(64);
+            KernelMmio::map(Some(owner), phys, len)
+        };
+
+        let common = map_cap(common_loc.ok_or("virtio missing COMMON_CFG")?)?;
+        let notify = map_cap(notify_loc.ok_or("virtio missing NOTIFY_CFG")?)?;
+        let isr = isr_loc.and_then(|l| map_cap(l).ok());
+        let device_cfg = map_cap(dev_loc.ok_or("virtio missing DEVICE_CFG")?)?;
+
+        // Reset device and acknowledge.
+        common.write8(COMMON_STATUS, 0).map_err(|_| "virtio reset")?;
+        common
+            .write8(COMMON_STATUS, STATUS_ACKNOWLEDGE)
+            .map_err(|_| "virtio ack")?;
+        common
+            .write8(COMMON_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER)
+            .map_err(|_| "virtio drv")?;
+
+        // Feature negotiation (low 32 bits + VIRTIO_F_VERSION_1 in high 32 bits).
+        common.write32(COMMON_DFSELECT, 0).map_err(|_| "virtio df0")?;
+        let dev_lo = common.read32(COMMON_DF).map_err(|_| "virtio df0")?;
+        common.write32(COMMON_DFSELECT, 1).map_err(|_| "virtio df1")?;
+        let dev_hi = common.read32(COMMON_DF).map_err(|_| "virtio df1")?;
+        if dev_hi & VIRTIO_F_VERSION_1_HI == 0 {
+            return Err("virtio device does not support VIRTIO_F_VERSION_1".into());
+        }
+
+        common.write32(COMMON_GFSELECT, 0).map_err(|_| "virtio gf0")?;
+        common
+            .write32(COMMON_GF, dev_lo & driver_features_lo)
+            .map_err(|_| "virtio gf0")?;
+        common.write32(COMMON_GFSELECT, 1).map_err(|_| "virtio gf1")?;
+        common
+            .write32(COMMON_GF, VIRTIO_F_VERSION_1_HI)
+            .map_err(|_| "virtio gf1")?;
+
+        common
+            .write8(COMMON_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK)
+            .map_err(|_| "virtio features_ok")?;
+        let st = common.read8(COMMON_STATUS).map_err(|_| "virtio status")?;
+        if st & STATUS_FEATURES_OK == 0 {
+            return Err("virtio device rejected features".into());
+        }
+
+        Ok(Self {
+            common,
+            notify,
+            notify_mult,
+            isr,
+            device_cfg,
+        })
+    }
+
+    pub(crate) fn device_cfg(&self) -> &KernelMmio {
+        &self.device_cfg
+    }
+
+    pub(crate) fn notify_mmio(&self) -> &KernelMmio {
+        &self.notify
+    }
+
+    /// Configures and enables virtqueue `qidx` (capped at 64 entries).
+    pub(crate) fn setup_queue(&self, owner: DeviceId, qidx: u16) -> Result<Virtqueue> {
+        self.common
+            .write16(COMMON_Q_SELECT, qidx)
+            .map_err(|_| "virtio qselect")?;
+        let max_size = self.common.read16(COMMON_Q_SIZE).map_err(|_| "virtio qsize")?;
+        if max_size == 0 {
+            return Err("virtio queue unavailable".into());
+        }
+        let size = max_size.min(64);
+        let q_notify_off = self.common.read16(COMMON_Q_NOTIFY_OFF).map_err(|_| "virtio qnoff")?;
+        let notify_byte_off = (u32::from(q_notify_off) * self.notify_mult) as usize;
+
+        let vq = Virtqueue::alloc(owner, size, notify_byte_off)?;
+        self.common.write16(COMMON_Q_SIZE, size).map_err(|_| "virtio qsize")?;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.common
+                .write32(COMMON_Q_DESC_LO, vq.desc_phys() as u32)
+                .map_err(|_| "virtio qdesc")?;
+            self.common
+                .write32(COMMON_Q_DESC_HI, (vq.desc_phys() >> 32) as u32)
+                .map_err(|_| "virtio qdesc")?;
+            self.common
+                .write32(COMMON_Q_AVAIL_LO, vq.avail_phys() as u32)
+                .map_err(|_| "virtio qavail")?;
+            self.common
+                .write32(COMMON_Q_AVAIL_HI, (vq.avail_phys() >> 32) as u32)
+                .map_err(|_| "virtio qavail")?;
+            self.common
+                .write32(COMMON_Q_USED_LO, vq.used_phys() as u32)
+                .map_err(|_| "virtio qused")?;
+            self.common
+                .write32(COMMON_Q_USED_HI, (vq.used_phys() >> 32) as u32)
+                .map_err(|_| "virtio qused")?;
+        }
+        self.common.write16(COMMON_Q_ENABLE, 1).map_err(|_| "virtio qenable")?;
+        Ok(vq)
+    }
+
+    pub(crate) fn set_driver_ok(&self) -> Result<()> {
+        self.common
+            .write8(
+                COMMON_STATUS,
+                STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            )
+            .map_err(|_| "virtio driver_ok")?;
+        Ok(())
+    }
+
+    pub(crate) fn ack_isr(&self) {
+        if let Some(isr) = &self.isr {
+            let _ = isr.read8(0);
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        let _ = self.common.write8(COMMON_STATUS, 0);
+    }
+}

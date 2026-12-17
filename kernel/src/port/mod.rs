@@ -18,6 +18,7 @@ pub(crate) mod devpnp;
 pub(crate) mod devproc;
 pub(crate) mod devroot;
 pub(crate) mod devrtc;
+pub(crate) mod devsd;
 pub(crate) mod devsrv;
 pub(crate) mod dma;
 pub(crate) mod early;

@@ -134,7 +134,7 @@ I/O, and `qemu-xhci` USB HID keyboard input.
    direct + bounce, cache maintenance).
 6. ✅ ACPI platform bus and PCIe ECAM bus (`MCFG`, multi-window segments,
    BARs, MSI/MSI-X/FLR/PM caps); QEMU `#$` discovery test.
-7. `#S` storage class (`SdQueues`, partition slicing, foreign-disk
+7. ✅ `#S` storage class (`SdQueues`, partition slicing, foreign-disk
    read-only safety rule), `virtio-pci` 1.x transport, and `virtio-blk`
    (`sdF`), with `#$` detach/rebind stress under I/O.
 8. NVMe driver (`sdN`, `#![forbid(unsafe_code)]`, Admin/I/O queues,
