@@ -182,6 +182,29 @@ fn shared_memory() -> Check {
         )
     })?;
     reap()?;
+    // Forked child starts with empty `#p/pid/args` (9front `sysrfork`),
+    // and `sleep(-1)` yields immediately (9front `syssleep`).
+    ensure(r::sleep(u64::MAX).is_ok(), "sleep(-1) should yield")?;
+    child(F::empty(), || {
+        let mut pbuf = [0u8; 32];
+        let fd = r::open(c"#c/pid", READ).map_err(|_| "open #c/pid failed")?;
+        let n = r::read(fd, &mut pbuf).map_err(|_| "read #c/pid failed")?;
+        close(fd)?;
+        let pid: u64 = core::str::from_utf8(&pbuf[..n])
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or("bad pid")?;
+        let mut path = r::Buf::new();
+        let _ = write!(path, "#p/{pid}/args");
+        let mut pbytes = [0u8; 64];
+        pbytes[..path.as_bytes().len()].copy_from_slice(path.as_bytes());
+        let pstr = CStr::from_bytes_until_nul(&pbytes).unwrap_or(c"");
+        let afd = r::open(pstr, READ).map_err(|_| "open child args failed")?;
+        let got = r::read(afd, &mut pbuf).map_err(|_| "read child args failed")?;
+        close(afd)?;
+        ensure(got == 0, "forked child args not empty")
+    })?;
+    reap()?;
     ensure(get(&DATA) == 2 && get(&BSS[0]) == 3, "RFMEM did not share data and bss")?;
     ensure(get(&local) == 1, "RFMEM shared the stack")
 }
@@ -448,17 +471,42 @@ fn no_mount() -> Check {
     close(fd)
 }
 
-/// A child made with `RFNOWAIT` is not awaited.
+/// A child made with `RFNOWAIT` is not awaited, but still keeps its parent's
+/// `ppid` in `#c/ppid` (9front `sysrfork`).
 fn no_wait() -> Check {
     let [a, b] = r::pipe().map_err(|_| "pipe failed")?;
-    child(F::NOWAIT | F::FDG, || write_all(b, b"done"))?;
+    let my_pid = {
+        let mut buf = [0u8; 32];
+        let fd = r::open(c"#c/pid", READ).map_err(|_| "open #c/pid failed")?;
+        let n = r::read(fd, &mut buf).map_err(|_| "read #c/pid failed")?;
+        close(fd)?;
+        core::str::from_utf8(&buf[..n])
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or("bad #c/pid")?
+    };
+    child(F::NOWAIT | F::FDG, || {
+        let mut buf = [0u8; 32];
+        let fd = r::open(c"#c/ppid", READ).map_err(|_| "open #c/ppid failed")?;
+        let n = r::read(fd, &mut buf).map_err(|_| "read #c/ppid failed")?;
+        close(fd)?;
+        let got = core::str::from_utf8(&buf[..n])
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or("bad #c/ppid")?;
+        if got == my_pid {
+            write_all(b, b"done")
+        } else {
+            write_all(b, b"bad!")
+        }
+    })?;
     let mut buf = [0u8; 64];
     fails(
         r::await_child(&mut buf),
         b"no living children",
         "an RFNOWAIT child was awaited",
     )?;
-    read_exact(a, b"done", "the RFNOWAIT child")?;
+    read_exact(a, b"done", "the RFNOWAIT child ppid")?;
     close(a)?;
     close(b)
 }

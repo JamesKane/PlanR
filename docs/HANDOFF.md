@@ -5,8 +5,9 @@ Where work stands, for picking it up in a new session. Last updated
 layer, the 9P server framework and `ramfs`, `rc` parts 1 and 2, the
 oracle harness, the file commands, the name-space commands and the real
 boot and init, regular expressions and the text commands) are done,
-parts 1 and 2 of the kernel audit (`chan.c` and `sysfile.c`) are done,
-and `rc` and the oracle are aligned to 9front (`../9front`).
+all four parts of the kernel audit (`chan.c`, `sysfile.c`, `dev*.c`,
+and `sysproc.c`/`proc.c`) are done, and `rc` and the oracle are aligned
+to 9front (`../9front`).
 
 ## State
 
@@ -1084,6 +1085,32 @@ and `rc` and the oracle are aligned to 9front (`../9front`).
        device fix; full CI (fmt, clippy, deps, host tests, all QEMU boot
        profiles, and all 88 oracle scripts on amd64 and arm64) is green.
 
+  The kernel audit, part 4 (2026-12-17): `sysproc.c` and `proc.c`,
+  against 9front's `sys/src/9/port/sysproc.c`, `proc.c`, and `segment.c`:
+     - **`exec` and `#!` scripts** (`port/exec.rs`, `syscall.rs`,
+       `proc.rs`, `note.rs`, `devenv.rs`): `exec` rejects null `argv`
+       (`bad address in system call`) and empty `argv` (`bad arg in
+       system call`), clears `errstr` and the pending note queue
+       (`note::exec_clear`, 9front `freenotes`), records the rewritten
+       `argv` in `#p/n/args`, raises the `#!` header buffer to 256 bytes,
+       supports up to 8 levels of `#!` indirection with Plan 9
+       `tokenize`-style quoting (up to 32 words), and populates `*`-prefixed
+       `plan9.ini` keys into `#ec` via `devenv::set_conf`.
+     - **Process lifecycle, wait, sleep, errstr, segments, semaphores**
+       (`port/proc.rs`, `syscall.rs`, `segment.rs`, `sema.rs`, `error.rs`):
+       `rfork` starts forked children with empty `args` and preserves
+       the parent's real `ppid` even under `RFNOWAIT`; concurrent `await`
+       / `#p/n/wait` returns `device or object already in use` (`EINUSE`);
+       `tell_parent` and `errstr` truncate at UTF-8 character boundaries;
+       `exits` with a bad string pointer exits with `invalid exit string`;
+       `sleep` yields immediately for `(ms as i64) <= 0`; `brk` refuses to
+       shrink a shared `Bss` segment with `EINUSE`; `semacquire`/`semrelease`
+       reject negative semaphore values with `bad arg in system call`.
+     - **Tests:** `texec`, `tproc`, and `tnote` exercise empty `argv`,
+       `sleep(-1)`, forked child `args`, `RFNOWAIT` `ppid`, negative
+       semaphores, and invalid `exits` strings; full CI (all QEMU profiles
+       and 88 oracle scripts on amd64 and arm64) is green.
+
 - **P1** is done apart from BTI, which waits on the toolchain. Its slices
   and the board results are in `docs/ROADMAP.md` and in git history
   (`5905e4d`..`96d70d8`).
@@ -1098,12 +1125,10 @@ and `rc` and the oracle are aligned to 9front (`../9front`).
 `/home/jkane/Projects/OS/9front`, with `../9front-vm` for live VM
 checks). Open work in order:
 
-1. **Kernel audit, part 4**: `sysproc.c` and `proc.c` against 9front
-   (`rfork`, `exec`, `exits`, `await`, notes, `errstr`, segments).
-2. **P3 slice 11**: `awk` and `diff`, ported from `../9front/sys/src/cmd`
+1. **P3 slice 11**: `awk` and `diff`, ported from `../9front/sys/src/cmd`
    (`awk`: its `awkgram.y` grammar, `run.c` interpreter and `re.c`;
    `diff`).
-3. **P3 slice 12** (`mk`) and **P3 slice 13** (P3 exit test on QEMU and
+2. **P3 slice 12** (`mk`) and **P3 slice 13** (P3 exit test on QEMU and
    both reference boards).
 
 Each piece is its own commit after `cargo xtask ci` is green (about 20

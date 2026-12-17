@@ -58,13 +58,24 @@ fn put(seg: usize, va: u64) {
     }
 }
 
-/// Takes one from a positive count; false if it is not positive.
-fn take(w: &AtomicU64) -> bool {
-    w.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+/// Takes one from a positive count: `Ok(true)` if taken, `Ok(false)` if 0,
+/// `Err(EBADARG)` if negative (9front `syssemacquire`).
+fn take(w: &AtomicU64) -> Result<bool> {
+    let mut cur = w.load(Ordering::Acquire);
+    loop {
         #[allow(clippy::cast_possible_wrap)] // a signed count
-        ((v as i64) > 0).then(|| v - 1)
-    })
-    .is_ok()
+        let signed = cur as i64;
+        if signed < 0 {
+            return Err(EBADARG.into());
+        }
+        if signed == 0 {
+            return Ok(false);
+        }
+        match w.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(true),
+            Err(v) => cur = v,
+        }
+    }
 }
 
 fn memory() -> Result<Arc<Memory>> {
@@ -79,20 +90,20 @@ pub(crate) fn acquire(va: u64, block: bool, deadline: Option<u64>) -> Result<boo
     let s = proc::sleepable().expect("a system call may sleep");
     loop {
         let (got, seg) = mem.with_word(va, take)?;
-        if got {
+        if got? {
             return Ok(true);
         }
         if !block {
             return Ok(false);
         }
         let r = get(seg, va);
-        // 1: taken; 2: the page changed under us, so try again outside.
+        // 1: taken; 2: the page changed or count went negative, so retry outside.
         let state = Cell::new(0u8);
         let cond = || {
             match mem.peek_word(va, take) {
-                Some(true) => state.set(1),
-                Some(false) => return false,
-                None => state.set(2),
+                Some(Ok(true)) => state.set(1),
+                Some(Ok(false)) => return false,
+                Some(Err(_)) | None => state.set(2),
             }
             true
         };
@@ -121,7 +132,21 @@ pub(crate) fn release(va: u64, count: u64) -> Result<u64> {
         return Err(EBADARG.into());
     }
     let mem = memory()?;
-    let (v, seg) = mem.with_word(va, |w| w.fetch_add(count, Ordering::AcqRel).wrapping_add(count))?;
+    let (v, seg) = mem.with_word(va, |w| {
+        let mut cur = w.load(Ordering::Acquire);
+        loop {
+            #[allow(clippy::cast_possible_wrap)] // a signed count
+            if (cur as i64) < 0 {
+                return Err(Error::from(EBADARG));
+            }
+            let next = cur.wrapping_add(count);
+            match w.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(next),
+                Err(v) => cur = v,
+            }
+        }
+    })?;
+    let v = v?;
     let r = SEMAS
         .lock()
         .iter()

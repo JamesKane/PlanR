@@ -399,6 +399,7 @@ fn kill() -> Check {
 }
 
 static SEM: AtomicI64 = AtomicI64::new(0);
+static NEG_SEM: AtomicI64 = AtomicI64::new(-1);
 
 /// Semaphores count, wait, time out and are interrupted.
 fn semaphores() -> Check {
@@ -424,7 +425,30 @@ fn semaphores() -> Check {
         r::semacquire(&SEM, true),
         b"interrupted",
         "a note did not cut semacquire short",
-    )
+    )?;
+    // Negative semaphore values fail with `bad arg in system call` (9front).
+    fails(
+        r::semacquire(&NEG_SEM, false),
+        b"bad arg in system call",
+        "semacquire on negative semaphore",
+    )?;
+    fails(
+        r::tsemacquire(&NEG_SEM, 10),
+        b"bad arg in system call",
+        "tsemacquire on negative semaphore",
+    )?;
+    fails(
+        r::semrelease(&NEG_SEM, 1),
+        b"bad arg in system call",
+        "semrelease on negative semaphore",
+    )?;
+    // Bad address to `exits` produces "invalid exit string" (9front).
+    child(F::empty(), || {
+        // SAFETY: testing kernel handling of an invalid exits string pointer.
+        let _ = unsafe { r::syscall(abi::Sys::Exits, [16, 0, 0, 0, 0, 0]) };
+        Err("exits returned")
+    })?;
+    reap_with(b"invalid exit string")
 }
 
 /// Shared segments are shared with children, memory segments copied; a

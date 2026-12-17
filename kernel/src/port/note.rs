@@ -102,8 +102,12 @@ impl Notes {
         }
     }
 
-    /// What `exec` leaves: no handler, none running; the queue stays.
+    /// What `exec` leaves (9front `sysproc.c:666-671`): no handler, none
+    /// running, and pending notes cleared (`freenotes`).
     pub(crate) fn exec(&mut self) {
+        self.queue = [None; NNOTE];
+        self.n = 0;
+        self.last = None;
         self.handler = 0;
         self.notified = false;
         self.ureg = 0;
@@ -160,6 +164,13 @@ pub(crate) fn post_group(noteid: u64, text: &[u8]) {
             post(&p, text, From::User);
         }
     }
+}
+
+/// Clears `p`'s note queue, handler, and pending-note flags on `exec`.
+pub(crate) fn exec_clear(p: &Proc) {
+    p.notes().lock().exec();
+    p.clear_interrupted();
+    p.notes_checked();
 }
 
 /// Removes and returns the oldest queued note of `p` (Plan 9's read of

@@ -63,7 +63,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering}
 use crate::arch::{self, context::Context, context::UserRegs};
 use crate::port::clock;
 use crate::port::cpu::{self, MAXCPU};
-use crate::port::error::{EINTR, Error};
+use crate::port::error::{EINTR, EINUSE, Error};
 use crate::port::lock::SpinLock;
 use crate::port::mm::Stack;
 use crate::port::mmu;
@@ -155,6 +155,8 @@ pub(crate) struct Proc {
     /// The arguments it was started with, separated by spaces.
     args: SpinLock<Vec<u8>>,
     children: SpinLock<Children>,
+    /// Serializes `await` / `#p/n/wait` on this process (9front `p->qwaitr`).
+    wait_busy: AtomicBool,
     /// Woken when a child exits.
     child_exited: Rendez,
     /// When it was made, for [`Wait::times`].
@@ -536,6 +538,7 @@ pub(crate) fn spawn(how: Spawn<'_>, f: impl FnOnce() + Send + 'static) -> Option
         mem: None,
         files: None,
         parent: None,
+        ppid: 0,
         noteid: None,
         notes: Notes::new(),
         args: Vec::new(),
@@ -557,10 +560,13 @@ pub(crate) fn spawn_user(
     sp: u64,
     arg: u64,
 ) -> Option<Arc<Proc>> {
+    let parent = current();
+    let ppid = parent.as_ref().map_or(0, |p| p.pid);
     let b = Birth {
         mem: Some(mem),
         files: Some(files),
-        parent: current(),
+        parent,
+        ppid,
         noteid: None,
         notes: Notes::new(),
         args: Vec::new(),
@@ -588,6 +594,7 @@ pub(crate) fn fork(mem: Arc<Memory>, files: Files, wait: bool, noteg: bool) -> O
     arch::splx(pl);
     let name = me.name();
     let inherited = me.notes.lock().inherit();
+    let ppid = me.pid;
     let how = Spawn {
         name: &name,
         pri: me.pri(),
@@ -598,8 +605,10 @@ pub(crate) fn fork(mem: Arc<Memory>, files: Files, wait: bool, noteg: bool) -> O
         files: Some(files),
         noteid: (!noteg).then(|| me.noteid()),
         notes: inherited,
-        args: me.args(),
+        // 9front `sysrfork`: a forked child starts with empty `args`.
+        args: Vec::new(),
         parent: wait.then_some(me),
+        ppid,
         user,
         entry: Entry::Fork,
         reserved,
@@ -611,8 +620,10 @@ pub(crate) fn fork(mem: Arc<Memory>, files: Files, wait: bool, noteg: bool) -> O
 struct Birth {
     mem: Option<Arc<Memory>>,
     files: Option<Files>,
-    /// Who hears when it exits.
+    /// Who hears when it exits (`None` for `RFNOWAIT`).
     parent: Option<Arc<Proc>>,
+    /// The parent's pid (kept even with `RFNOWAIT`, as 9front does).
+    ppid: u64,
     /// Its note group, if not a new one.
     noteid: Option<u64>,
     notes: Notes,
@@ -653,7 +664,7 @@ fn make(how: Spawn<'_>, stack: Stack, b: Birth) -> Arc<Proc> {
         status: SpinLock::new(None),
         files: SpinLock::new(b.files),
         parent: b.parent.as_ref().map(Arc::downgrade),
-        ppid: b.parent.as_ref().map_or(0, |p| p.pid),
+        ppid: b.ppid,
         noteid: AtomicU64::new(b.noteid.unwrap_or(pid)),
         notes: SpinLock::new(b.notes),
         note_waiting: AtomicBool::new(false),
@@ -665,6 +676,7 @@ fn make(how: Spawn<'_>, stack: Stack, b: Birth) -> Arc<Proc> {
             live: 0,
             exited: VecDeque::new(),
         }),
+        wait_busy: AtomicBool::new(false),
         child_exited: Rendez::new(),
         started_ns: clock::now_ns(),
     });
@@ -864,6 +876,7 @@ pub(crate) fn exec(mem: Arc<Memory>, name: String, pc: u64, sp: u64) -> ! {
     let me = current().expect("exec comes from a thread");
     assert!(me.is_user, "exec in a kernel thread");
     *me.name.lock() = name;
+    me.errstr.lock().clear();
     let pl = arch::splhi();
     // SAFETY: only this CPU, running the thread, touches `user`, and
     // interrupts are off.
@@ -891,11 +904,18 @@ pub(crate) fn await_child(s: &Sleepable) -> Result<Option<Wait>, Error> {
 /// Waits for a child of `p` to exit, as [`await_child`] does for the
 /// caller (`#p/n/wait`).
 pub(crate) fn await_of(p: &Proc, s: &Sleepable) -> Result<Option<Wait>, Error> {
-    p.child_exited.sleep_intr(s, || {
-        let c = p.children.lock();
-        !c.exited.is_empty() || c.live == 0
-    })?;
-    Ok(p.children.lock().exited.pop_front())
+    if p.wait_busy.swap(true, Ordering::AcqRel) {
+        return Err(EINUSE.into());
+    }
+    let res = p
+        .child_exited
+        .sleep_intr(s, || {
+            let c = p.children.lock();
+            !c.exited.is_empty() || c.live == 0
+        })
+        .map(|()| p.children.lock().exited.pop_front());
+    p.wait_busy.store(false, Ordering::Release);
+    res
 }
 
 /// Tells the calling thread's parent, if it has one still, that it is
@@ -905,12 +925,13 @@ fn tell_parent(me: &Proc) {
         return;
     };
     let status = me.status.lock().clone().unwrap_or_default();
-    let mut msg = Vec::new();
-    if !status.is_empty() {
-        msg = alloc::format!("{} {}: ", me.name(), me.pid).into_bytes();
-        msg.extend_from_slice(&status);
-        msg.truncate(abi::ERRMAX - 1);
-    }
+    let msg = if status.is_empty() {
+        Vec::new()
+    } else {
+        let mut s = alloc::format!("{} {}: {}", me.name(), me.pid, String::from_utf8_lossy(&status));
+        crate::port::chan::truncate(&mut s, abi::ERRMAX - 1);
+        s.into_bytes()
+    };
     let real = (clock::now_ns() - me.started_ns) / 1_000_000;
     let w = Wait {
         pid: me.pid,

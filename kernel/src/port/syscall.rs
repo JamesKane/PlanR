@@ -14,7 +14,7 @@ use core::fmt;
 
 use abi::{ERRMAX, Failed, RforkFlags, SegAttr, Sys, Ureg};
 
-use crate::port::error::{EBADARG, EINTR, ENOMEM, Error};
+use crate::port::error::{EBADARG, EINTR, EINUSE, ENOCHILD, ENOMEM, Error};
 use crate::port::note::{self, From};
 use crate::port::pgrp::{self, NameSpace};
 use crate::port::proc::{self, Rendez, Woke};
@@ -24,7 +24,6 @@ use crate::port::{clock, devrtc, exec, sema, sysfile};
 
 const EBADSYS: &str = "bad system call";
 const ENOTYET: &str = "system call not yet implemented";
-const ENOCHILD: &str = "no living children";
 const ESOVERLAP: &str = "segments overlap";
 
 type SysResult = Result<u64, Error>;
@@ -96,17 +95,35 @@ fn me() -> alloc::sync::Arc<proc::Proc> {
     proc::current().expect("a system call comes from a thread")
 }
 
+/// Truncates `bytes` to at most `max` bytes at a UTF-8 boundary when valid.
+fn truncate_utf8(bytes: &mut Vec<u8>, max: usize) {
+    if bytes.len() <= max {
+        return;
+    }
+    if let Ok(s) = core::str::from_utf8(bytes) {
+        let mut at = max;
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        bytes.truncate(at);
+    } else {
+        bytes.truncate(max);
+    }
+}
+
 /// `errstr(buf, n)`: swaps the thread's error text with the string in
-/// `buf`, both cut to fit `n` bytes with the NUL.
+/// `buf`, both cut to fit `n` bytes with the NUL (at a UTF-8 boundary, as
+/// 9front's `utfecpy` does).
 fn errstr(buf: u64, n: u64) -> SysResult {
     let me = me();
     let n = usize::try_from(n).map_err(|_| EBADARG)?.min(ERRMAX);
     if n == 0 {
         return Err(Error::from(EBADARG));
     }
-    let new = uaccess::copy_in_str(buf, n - 1)?;
+    let mut new = uaccess::copy_in_str(buf, n - 1)?;
+    truncate_utf8(&mut new, n - 1);
     let mut old = core::mem::replace(&mut *me.errstr().lock(), new);
-    old.truncate(n - 1);
+    truncate_utf8(&mut old, n - 1);
     old.push(0);
     if let Err(e) = uaccess::copy_out(buf, &old) {
         // Leave the text as it was: the caller never saw it.
@@ -123,7 +140,7 @@ fn exits(msg: u64) -> SysResult {
     let status = if msg == 0 {
         Vec::new()
     } else {
-        uaccess::copy_in_str(msg, ERRMAX - 1).unwrap_or_else(|_| b"exits: bad address".to_vec())
+        uaccess::copy_in_str(msg, ERRMAX - 1).unwrap_or_else(|_| b"invalid exit string".to_vec())
     };
     proc::exits(status)
 }
@@ -172,26 +189,34 @@ fn rendezvous(tag: u64, value: u64) -> SysResult {
 fn exec(name: u64, argv: u64) -> SysResult {
     let name = sysfile::name_arg(name)?;
     let argv = read_argv(argv)?;
-    let l = exec::load(&NameSpace::current()?, &name, &argv)?;
+    let exec::Loaded {
+        mem,
+        name: prog_name,
+        argv: final_argv,
+        pc,
+        sp,
+    } = exec::load(&NameSpace::current()?, &name, &argv)?;
     if let Some(old) = me().memory() {
-        l.mem.inherit(&old).map_err(|_| ESOVERLAP)?;
+        mem.inherit(&old).map_err(|_| ESOVERLAP)?;
     }
-    me().set_args(&argv);
-    me().notes().lock().exec();
-    drop((name, argv));
+    let cur = me();
+    cur.set_args(&final_argv);
+    note::exec_clear(&cur);
+    drop((cur, name, argv, final_argv));
     drop(pgrp::fgrp()?.close_on_exec());
-    proc::exec(l.mem, l.name, l.pc, l.sp)
+    proc::exec(mem, prog_name, pc, sp)
 }
 
 /// The strings `argv` points at, up to its null pointer, within
-/// [`exec::ARGS_MAX`]. A null `argv` is no arguments.
+/// [`exec::ARGS_MAX`]. 9front `sysexec` requires a non-null `argv` with at
+/// least `argv[0] != nil`.
 fn read_argv(argv: u64) -> Result<Vec<Vec<u8>>, Error> {
+    if argv == 0 {
+        return Err(BadAddress.into());
+    }
     let mut strings = Vec::new();
     // Each takes its NUL and its pointer; the null pointer ends the list.
     let mut room = exec::ARGS_MAX - 8;
-    if argv == 0 {
-        return Ok(strings);
-    }
     for i in 0.. {
         let mut w = [0u8; 8];
         uaccess::copy_in(&mut w, argv.checked_add(i * 8).ok_or(BadAddress)?)?;
@@ -205,6 +230,9 @@ fn read_argv(argv: u64) -> Result<Vec<Vec<u8>>, Error> {
         }
         room -= a.len() + 9;
         strings.push(a);
+    }
+    if strings.is_empty() {
+        return Err(Error::from(EBADARG));
     }
     Ok(strings)
 }
@@ -225,11 +253,7 @@ fn await_(buf: u64, n: u64) -> SysResult {
 /// `brk(addr)`: moves the end of the bss segment.
 fn brk(addr: u64) -> SysResult {
     let mem = me().memory().ok_or(EBADARG)?;
-    match mem.brk(addr) {
-        Ok(()) => Ok(0),
-        Err(SegError::BadAddress) => Err(Error::from(EBADARG)),
-        Err(SegError::Overlap) => Err(Error::from(ESOVERLAP)),
-    }
+    mem.brk(addr).map(|()| 0).map_err(seg_error)
 }
 
 /// `settls(addr)`: sets the thread pointer.
@@ -245,9 +269,10 @@ fn after_ms(ms: u64) -> u64 {
 }
 
 /// `sleep(ms)`: gives up the processor for at least `ms` milliseconds;
-/// `sleep(0)` just yields.
+/// `ms <= 0` (signed, as 9front `syssleep`) yields immediately.
 fn sleep(ms: u64) -> SysResult {
-    if ms == 0 {
+    #[allow(clippy::cast_possible_wrap)] // 9front `long ms`
+    if (ms as i64) <= 0 {
         proc::yield_now();
         return Ok(0);
     }
@@ -276,6 +301,7 @@ fn seg_error(e: SegError) -> Error {
     match e {
         SegError::BadAddress => Error::from(EBADARG),
         SegError::Overlap => Error::from(ESOVERLAP),
+        SegError::InUse => Error::from(EINUSE),
     }
 }
 

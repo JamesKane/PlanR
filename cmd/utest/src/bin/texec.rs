@@ -25,6 +25,9 @@ fn run(_: r::Args) -> Result<(), &'static str> {
     if r::Error::last().as_bytes() != b"bad address in system call" {
         return Err("exec with a bad argv: wrong error");
     }
+    if exec(c"/bin/targs", &[]).as_bytes() != b"bad arg in system call" {
+        return Err("exec with empty argv: wrong error");
+    }
     let _ = exec(c"/bin/targs", &[c"targs", c"from", c"exec"]);
     Err("exec of targs failed")
 }

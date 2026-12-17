@@ -46,6 +46,11 @@ fn conf_egrp() -> Arc<Egrp> {
     CONF_EGRP.lock().get_or_insert_with(Egrp::new).clone()
 }
 
+/// Sets a variable in `#ec` (9front `ksetenv(..., 1)` into `confegrp`).
+pub(crate) fn set_conf(name: &str, value: &[u8]) {
+    conf_egrp().set(name, value);
+}
+
 fn is_conf(eg: &Arc<Egrp>) -> bool {
     CONF_EGRP.lock().as_ref().is_some_and(|c| Arc::ptr_eq(eg, c))
 }

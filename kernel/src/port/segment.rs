@@ -457,6 +457,8 @@ pub(crate) enum SegError {
     Overlap,
     /// There is no bss segment, or the address is below its start.
     BadAddress,
+    /// Shrinking a segment shared with another process (9front `ibrk`).
+    InUse,
 }
 
 /// An address space and its segments: what a user process runs in.
@@ -667,6 +669,9 @@ impl Memory {
                 return Err(SegError::Overlap);
             }
             let mut bss = segs[i].inner.lock();
+            if top < bss.top && Arc::strong_count(&segs[i]) > 1 {
+                return Err(SegError::InUse);
+            }
             let gone = bss.pages.split_off(&top);
             if let Some(&last) = gone.keys().next_back() {
                 for s in bss.live() {

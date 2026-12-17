@@ -16,6 +16,7 @@ use crate::arch;
 use crate::port::chan::{self, Chan, last_elem};
 use crate::port::clock;
 use crate::port::config::Config;
+use crate::port::devenv;
 use crate::port::error::{ENOMEM, Error, Result};
 use crate::port::lock::SpinLock;
 use crate::port::mm::PAGE;
@@ -50,6 +51,8 @@ pub(crate) struct Loaded {
     pub(crate) mem: Arc<Memory>,
     /// The last element of its name, for the process's name.
     pub(crate) name: String,
+    /// The final argument vector (after any `#!` rewrites), for `#p/n/args`.
+    pub(crate) argv: Vec<Vec<u8>>,
     pub(crate) pc: u64,
     pub(crate) sp: u64,
 }
@@ -83,38 +86,75 @@ fn image_of(c: &Chan) -> Result<Image> {
     }
 }
 
-/// How much of a file Plan 9's exec reads to tell a program from a
-/// script (`sizeof(Exec)`): a `#!` line must end within it.
-const HEADER: usize = 32;
+/// How much of a file 9front's `sysexec` reads for a `#!` header (`char buf[256]`).
+const HEADER: usize = 256;
+/// Maximum `#!` indirection depth (9front `sysproc.c:411`).
+const MAX_INDIR: usize = 8;
+/// Maximum tokens on a `#!` line (9front `char *progarg[32+1]`).
+const MAX_SHARGS: usize = 32;
 
-/// Plan 9's `shargs`: the words of a `#!` line, which must end within the
-/// header.
+/// 9front's `tokenize` on a `#!` line (whitespace and single quotes).
 fn shargs(header: &[u8]) -> Option<Vec<Vec<u8>>> {
     let line = &header[2..];
-    let end = line.iter().position(|&b| b == b'\n').filter(|&i| i < line.len() - 1)?;
-    let words: Vec<Vec<u8>> = line[..end]
-        .split(|&b| b == b' ' || b == b'\t')
-        .filter(|w| !w.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect();
+    let end = line.iter().position(|&b| b == b'\n')?;
+    let s = &line[..end];
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\r') {
+            i += 1;
+        }
+        if i >= s.len() {
+            break;
+        }
+        let mut word = Vec::new();
+        if s[i] == b'\'' {
+            i += 1;
+            while i < s.len() {
+                if s[i] == b'\'' {
+                    if s.get(i + 1) == Some(&b'\'') {
+                        word.push(b'\'');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    word.push(s[i]);
+                    i += 1;
+                }
+            }
+        } else {
+            while i < s.len() && !matches!(s[i], b' ' | b'\t' | b'\r') {
+                word.push(s[i]);
+                i += 1;
+            }
+        }
+        words.push(word);
+        if words.len() > MAX_SHARGS {
+            return None;
+        }
+    }
     (!words.is_empty()).then_some(words)
 }
 
 /// Loads the program `name`, resolved in `ns`, with arguments `argv`. A
-/// file starting `#!` names its interpreter, as Plan 9's: that is run
-/// instead, with the line's words, then `name`, then `argv` after its
-/// first; its first argument, and the process's name, are the last
-/// element of the script's name.
+/// file starting `#!` names its interpreter, as 9front's `sysexec` does:
+/// up to 8 levels of indirection, with the line's tokenized words prepended
+/// to the script path and remaining arguments, and the process name (and
+/// `argv[0]`) taken from the original script's last path element.
 pub(crate) fn load(ns: &NameSpace, name: &str, argv: &[Vec<u8>]) -> Result<Loaded> {
     let exec = OpenMode {
         access: Access::Exec,
         flags: OpenFlags::empty(),
     };
-    let mut name = String::from(name);
-    let mut argv = argv.to_vec();
-    let mut script: Option<String> = None;
+    let orig_file = String::from(name);
+    let mut cur_name = String::from(name);
+    let mut prefix: Vec<Vec<u8>> = Vec::new();
+    let mut script_elem: Option<String> = None;
+    let mut indir = 0usize;
     loop {
-        let c = chan::open(&ns.names(), &name, exec)?;
+        let c = chan::open(&ns.names(), &cur_name, exec)?;
         if c.qid.is_dir() {
             return Err(EBADEXEC.into());
         }
@@ -123,23 +163,42 @@ pub(crate) fn load(ns: &NameSpace, name: &str, argv: &[Vec<u8>]) -> Result<Loade
         drop(c);
         let b = image.bytes();
         if !b.starts_with(b"#!") {
-            return load_elf(&image, &argv, script.unwrap_or(elem));
+            let final_argv = if let Some(ref script) = script_elem {
+                // Replace first interpreter word with script's elem, then rest
+                // of interpreter words, then orig_file, then user argv[1..].
+                let mut out = prefix;
+                if let Some(first) = out.first_mut() {
+                    *first = script.as_bytes().to_vec();
+                }
+                out.push(orig_file.into_bytes());
+                out.extend(argv.iter().skip(1).cloned());
+                out
+            } else {
+                argv.to_vec()
+            };
+            let prog_name = script_elem.unwrap_or(elem);
+            return load_elf(&image, final_argv, prog_name);
         }
-        if script.is_some() {
+        if indir >= MAX_INDIR {
             return Err(EBADEXEC.into());
         }
-        let mut words = shargs(&b[..b.len().min(HEADER)]).ok_or(EBADEXEC)?;
-        let interpreter =
-            String::from_utf8(core::mem::replace(&mut words[0], elem.clone().into_bytes())).map_err(|_| EBADEXEC)?;
-        words.push(core::mem::replace(&mut name, interpreter).into_bytes());
-        words.extend(argv.drain(..).skip(1));
-        argv = words;
-        script = Some(elem);
+        let words = shargs(&b[..b.len().min(HEADER)]).ok_or(EBADEXEC)?;
+        let interpreter = String::from_utf8(words[0].clone()).map_err(|_| EBADEXEC)?;
+        if script_elem.is_none() {
+            script_elem = Some(elem);
+        }
+        // Prepend this interpreter's words before earlier levels (9front
+        // pushes each level's words onto the stack in reverse order).
+        let mut next_prefix = words;
+        next_prefix.extend(prefix);
+        prefix = next_prefix;
+        cur_name = interpreter;
+        indir += 1;
     }
 }
 
 /// Lays out the ELF program in `image` to run with arguments `argv`.
-fn load_elf(image: &Image, argv: &[Vec<u8>], prog_name: String) -> Result<Loaded> {
+fn load_elf(image: &Image, argv: Vec<Vec<u8>>, prog_name: String) -> Result<Loaded> {
     let elf = Elf::parse(image.bytes(), MACHINE).map_err(|_| EBADEXEC)?;
     let mem = Memory::new().ok_or(ENOMEM)?;
     let mut writable = 0;
@@ -180,10 +239,11 @@ fn load_elf(image: &Image, argv: &[Vec<u8>], prog_name: String) -> Result<Loaded
     }
     mem.add(Segment::new(Kind::Stack, STACK_BASE, USER_TOP, Image::NONE, 0))
         .map_err(|_| EBADEXEC)?;
-    let sp = push_args(&mem, argv)?;
+    let sp = push_args(&mem, &argv)?;
     Ok(Loaded {
         mem: Arc::new(mem),
         name: prog_name,
+        argv,
         pc: elf.entry(),
         sp,
     })
@@ -230,7 +290,7 @@ pub(crate) fn spawn(name: &str, argv: &[&str], env: &[(String, String)], pri: us
         wired: None,
     };
     let p = proc::spawn_user(how, l.mem, files, l.pc, l.sp, l.sp).ok_or(ENOMEM)?;
-    p.set_args(&argv);
+    p.set_args(&l.argv);
     Ok(p)
 }
 
@@ -248,8 +308,12 @@ pub(crate) fn boot_env(config: &Config<'_>, init: Option<&str>) -> Vec<(String, 
         (String::from("cputype"), String::from(arch::NAME)),
         (String::from("service"), String::from("terminal")),
     ];
-    for (k, v) in config.entries().filter(|(k, _)| !k.starts_with('*')) {
-        env.push((String::from(k), String::from(v)));
+    for (k, v) in config.entries() {
+        if k.starts_with('*') {
+            devenv::set_conf(k, v.as_bytes());
+        } else {
+            env.push((String::from(k), String::from(v)));
+        }
     }
     if let Some(cmd) = init {
         env.push((String::from("init"), String::from(cmd)));
