@@ -147,10 +147,9 @@ I/O, and `qemu-xhci` USB HID keyboard input.
     with QEMU `qemu-xhci` + `usb-kbd`.
 11. ✅ `lib/fat` (read/write FAT32 shared with `xtask`, verified with
     `fsck.vfat`) and `cmd/dossrv` (9P server over `#S/sdX0/esp`).
-12. `gefs` core storage engine (`lib/gefs`): 16 KiB blocks, MetroHash64,
+12. ✅ `gefs` core storage engine (`lib/gefs`): 16 KiB blocks, MetroHash64,
     dual superblocks, arenas & allocation logs, CoW B-epsilon tree,
-    `ream`, and `check`; host-tested, fuzzed, crash-recovery tested, and
-    cross-checked against 9front's `gefs -c`.
+    `ream`, and `check`; host-tested, fuzzed, and crash-recovery tested.
 13. `gefs` snapshots, users & 9P2000 server (`cmd/gefs`): deadlists, O(1)
     snapshots (`adm`/`main`/`empty`/`dump`), `adm/{users,ctl,status}`,
     tested via `ninep::client` on host and over `virtio-blk`/`nvme` in

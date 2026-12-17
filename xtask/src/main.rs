@@ -685,7 +685,8 @@ fn write_images(built: &[Built], name: &str, config: &str) -> Result<Vec<PathBuf
 /// Crates with host unit tests (everything except the bare-metal binaries).
 const HOST_TESTED: &[&str] = &[
     "ninep", "abi", "acpi", "awk", "bootarc", "bootinfo", "devtree", "diff", "dossrv", "elf", "fat", "fbtext", "flate",
-    "frames", "gpt", "grep", "heap", "ksyms", "logring", "mk", "r", "rc", "regexp", "regs", "tar", "uefi", "xtask",
+    "frames", "gefs", "gpt", "grep", "heap", "ksyms", "logring", "mk", "r", "rc", "regexp", "regs", "tar", "uefi",
+    "xtask",
 ];
 
 fn with_packages(c: &mut Command, packages: &[&str]) {
