@@ -15,10 +15,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use abi::{Access, Dir, OpenFlags, OpenMode, Qid};
+use abi::{Access, DMMOUNT, Dir, OpenFlags, OpenMode, QTMOUNT, Qid};
 
 use crate::port::chan::{Chan, Walkqid};
-use crate::port::error::{EISDIR, ENONEXIST, ENOTDIR, EPERM, ESHORTSTAT, Result};
+use crate::port::error::{ENONEXIST, ENOTDIR, EPERM, ESHORT, Result};
 use crate::port::{devarch, devcons, devdup, devenv, devmnt, devpipe, devproc, devroot, devrtc, devsrv};
 
 /// The host owner, who owns everything until there are other users.
@@ -110,13 +110,30 @@ impl Entry {
 
     /// The entry, encoded as `stat` gives it, for a file of `dev`.
     pub(crate) fn encode(&self, dev: &dyn Dev, devno: u32) -> Vec<u8> {
+        self.encode_with(dev, devno, false)
+    }
+
+    /// The entry, encoded as `stat` gives it for chan `c`: sets `QTMOUNT`
+    /// and `DMMOUNT` when `c` carries a 9P session (`CMSG`), as Plan 9's
+    /// `devdir`/`devstat` do.
+    pub(crate) fn encode_chan(&self, c: &Chan) -> Vec<u8> {
+        self.encode_with(c.dev, c.devno, c.is_transport())
+    }
+
+    fn encode_with(&self, dev: &dyn Dev, devno: u32, transport: bool) -> Vec<u8> {
         #[allow(clippy::cast_possible_truncation)] // the 32-bit stat field
         let now = devrtc::seconds() as u32;
+        let mut qid = self.qid;
+        let mut mode = self.perm;
+        if transport {
+            qid.ty |= QTMOUNT;
+            mode |= DMMOUNT;
+        }
         let d = Dir {
             ty: u16::try_from(u32::from(dev.dc())).unwrap_or(0),
             dev: devno,
-            qid: self.qid,
-            mode: self.perm,
+            qid,
+            mode,
             atime: now,
             mtime: now,
             length: self.length,
@@ -199,7 +216,7 @@ pub(crate) fn dirread_gen(c: &Chan, buf: &mut [u8], offset: u64, list: Gen<'_>) 
         }
         if n + d.len() > buf.len() {
             if n == 0 {
-                return Err(ESHORTSTAT.into());
+                return Err(ESHORT.into());
             }
             break;
         }
@@ -224,10 +241,11 @@ fn needs(mode: OpenMode) -> u32 {
 }
 
 /// Checks that the host owner may open a file with permissions `perm` in
-/// `mode`, and that a directory is only read.
+/// `mode`, and that a directory is only opened plain `OREAD` (Plan 9's
+/// `devopen` refuses any other mode with `Eperm`).
 pub(crate) fn check_open(c: &Chan, mode: OpenMode, perm: u32) -> Result<()> {
-    if c.qid.is_dir() && (mode.access != Access::Read || mode.flags.contains(OpenFlags::TRUNC)) {
-        return Err(EISDIR.into());
+    if c.qid.is_dir() && (mode.access != Access::Read || !mode.flags.is_empty()) {
+        return Err(EPERM.into());
     }
     let need = needs(mode);
     if (perm >> 6) & need != need {

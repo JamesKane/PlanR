@@ -329,6 +329,12 @@ macro_rules! flags {
                 $name(0)
             }
 
+            /// True if no flags are set.
+            #[must_use]
+            pub const fn is_empty(self) -> bool {
+                self.0 == 0
+            }
+
             /// The flags in `bits`, if every set bit is defined.
             #[must_use]
             pub const fn from_bits(bits: u64) -> Option<$name> {

@@ -15,7 +15,7 @@ use core::fmt::Write as _;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use r::{Access, NoteHow, OpenFlags, OpenMode, RforkFlags as F, SegAttr};
+use r::{Access, Dir, NoteHow, OpenFlags, OpenMode, RforkFlags as F, SegAttr};
 
 r::main!(run);
 
@@ -547,7 +547,81 @@ fn proc_files() -> Check {
     r::close(fd).map_err(|_| "close failed")?;
     ensure(buf[..n].ends_with(b"waited'"), "wait gave the wrong message")?;
 
+    proc_controls(pid)
+}
+
+/// `#p` permissions, control writes, `noteid`, `trace`, and `stat`.
+fn proc_controls(pid: u64) -> Check {
+    let mut buf = [0u8; 256];
     let mut stat = [0u8; 256];
+    let sn = r::stat(proc_file(pid, "status").get(), &mut stat).map_err(|_| "stat status failed")?;
+    let (sd, _) = Dir::decode(&stat[..sn]).ok_or("bad status stat")?;
+    ensure(sd.length == 176, "status stat length")?;
+    // `ctl` and `ppid` read 12-byte right-aligned numbers.
+    let ctl = read_file(proc_file(pid, "ctl").get(), &mut buf)?;
+    ensure(ctl.len() == 12 && number(ctl) == Some(pid), "ctl read pid")?;
+    let parent = read_file(proc_file(pid, "ppid").get(), &mut buf)?;
+    ensure(parent.len() == 12 && number(parent).is_some(), "ppid read")?;
+    // `args` is writable at offset 0 (< ERRMAX).
+    write_file(proc_file(pid, "args").get(), b"tnote edited").map_err(|_| "write args failed")?;
+    ensure(
+        read_file(proc_file(pid, "args").get(), &mut buf)? == b"tnote edited",
+        "args after write",
+    )?;
+    let afd = r::open(proc_file(pid, "args").get(), WRITE).map_err(|_| "open args write failed")?;
+    fails(
+        r::pwrite(afd, b"x", 1),
+        b"read or write too large",
+        "args write at non-zero offset",
+    )?;
+    r::close(afd).map_err(|_| "close failed")?;
+    // `noteid`: own pid is always allowed; unknown positive id -> EPERM;
+    // <= 0 -> EBADARG.
+    let mut nbuf = r::Buf::new();
+    let _ = write!(nbuf, "{pid}");
+    write_file(proc_file(pid, "noteid").get(), nbuf.as_bytes()).map_err(|_| "write own pid to noteid")?;
+    fails(
+        write_file(proc_file(pid, "noteid").get(), b"999999"),
+        b"permission denied",
+        "noteid unknown",
+    )?;
+    fails(
+        write_file(proc_file(pid, "noteid").get(), b"0"),
+        b"bad arg in system call",
+        "noteid 0",
+    )?;
+    // `notepg` is write-only, and note/notepg reject >= ERRMAX bytes.
+    let notepg = proc_file(pid, "notepg");
+    let mut want = r::Buf::new();
+    let _ = write!(want, "'{}' permission denied", notepg.get().to_str().unwrap_or(""));
+    fails(r::open(notepg.get(), READ), want.as_bytes(), "notepg open read")?;
+    let big_note = [b'x'; r::ERRMAX];
+    fails(
+        write_file(proc_file(pid, "note").get(), &big_note),
+        b"read or write too large",
+        "oversized note write",
+    )?;
+    fails(
+        write_file(proc_file(pid, "notepg").get(), &big_note),
+        b"read or write too large",
+        "oversized notepg write",
+    )?;
+    // `#p/trace`: read-only, single-open.
+    let tfd = r::open(c"#p/trace", READ).map_err(|_| "open #p/trace failed")?;
+    ensure(r::read(tfd, &mut buf) == Ok(0), "read #p/trace")?;
+    fails(
+        r::open(c"#p/trace", READ),
+        b"'#p/trace' already open",
+        "second open #p/trace",
+    )?;
+    fails(
+        r::open(c"#p/trace", WRITE),
+        b"'#p/trace' permission denied",
+        "open #p/trace write",
+    )?;
+    r::close(tfd).map_err(|_| "close #p/trace failed")?;
+    let tfd2 = r::open(c"#p/trace", READ).map_err(|_| "reopen #p/trace failed")?;
+    r::close(tfd2).map_err(|_| "close #p/trace failed")?;
     ensure(
         r::stat(Path::new(format_args!("#p/{pid}")).get(), &mut stat).is_ok(),
         "no #p/pid",

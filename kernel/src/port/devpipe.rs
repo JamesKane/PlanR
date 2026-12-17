@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::{Access, DMDIR, OpenMode, QTDIR, QTFILE, Qid};
+use abi::{Access, DMDIR, Dir, OpenMode, QTDIR, QTFILE, Qid};
 
 use crate::port::chan::{Chan, Walkqid};
 use crate::port::dev::{self, Dev, Entry};
@@ -27,7 +27,8 @@ const QDIR: u64 = 0;
 const QDATA0: u64 = 1;
 const QDATA1: u64 = 2;
 
-const PERM: u32 = 0o600;
+const DIRPERM: u32 = DMDIR | 0o500;
+const PERM: u32 = 0o666;
 
 /// A pipe: `q[0]` is read from `data` and written through `data1`, `q[1]`
 /// the other way.
@@ -102,22 +103,21 @@ impl Dev for PipeDev {
 
     fn stat(&self, c: &Chan) -> Result<Vec<u8>> {
         let e = match kind(c) {
-            QDIR => Entry::new(".", c.qid, 0, DMDIR | 0o555),
+            QDIR => Entry::new(".", c.qid, 0, DIRPERM),
             _ => dirgen(c, side(c)).ok_or(ENONEXIST)?,
         };
-        Ok(e.encode(self, c.devno))
+        Ok(e.encode_chan(c))
     }
 
     fn open(&self, c: Chan, mode: OpenMode) -> Result<Arc<Chan>> {
         if kind(&c) == QDIR {
-            if mode.access != Access::Read {
+            if mode.access != Access::Read || !mode.flags.is_empty() {
                 return Err(EBADARG.into());
             }
-            return dev::open_checked(c, mode, DMDIR | 0o555);
+            return Ok(c.opened(mode));
         }
-        let c = dev::open_checked(c, mode, PERM)?;
         pipe(&c)?.open.lock()[side(&c)] += 1;
-        Ok(c)
+        Ok(c.opened(mode))
     }
 
     fn close(&self, c: &Chan) {
@@ -165,5 +165,20 @@ impl Dev for PipeDev {
             note::post(&me, b"sys: write on closed pipe", note::From::User);
         }
         r
+    }
+
+    fn wstat(&self, c: &Chan, dir: &Dir<'_>) -> Result<()> {
+        if kind(c) == QDIR {
+            return Err(EPERM.into());
+        }
+        if dir.length > PIPE_BYTES as u64 {
+            return Err(EBADARG.into());
+        }
+        #[allow(clippy::cast_possible_truncation)] // at most PIPE_BYTES
+        let limit = dir.length as usize;
+        let p = pipe(c)?;
+        p.q[0].set_limit(limit);
+        p.q[1].set_limit(limit);
+        Ok(())
     }
 }

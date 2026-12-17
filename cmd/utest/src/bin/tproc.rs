@@ -11,7 +11,7 @@ use core::ffi::CStr;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use r::{Access, BindFlags, OpenFlags, OpenMode, RforkFlags as F};
+use r::{Access, BindFlags, Dir, OpenFlags, OpenMode, RforkFlags as F};
 
 r::main!(run);
 
@@ -204,6 +204,38 @@ fn pipes() -> Check {
     let mut path = [0u8; 64];
     let n = r::fd2path(a, &mut path).map_err(|_| "fd2path failed")?;
     ensure(&path[..n] == b"#|/data", "a pipe's name")?;
+    // `#|` dir open non-OREAD -> `bad arg in system call`; pipe data perms
+    // 0666 and `fwstat` queue limit.
+    fails(
+        r::open(c"#|", WRITE),
+        b"bad arg in system call",
+        "#| opened for writing",
+    )?;
+    let rclose = OpenMode {
+        access: Access::Read,
+        flags: OpenFlags::RCLOSE,
+    };
+    fails(r::open(c"#|", rclose), b"bad arg in system call", "#| opened ORCLOSE")?;
+    let mut sb = [0u8; 128];
+    let sn = r::fstat(a, &mut sb).map_err(|_| "fstat pipe failed")?;
+    let (pd, _) = Dir::decode(&sb[..sn]).ok_or("bad pipe stat")?;
+    ensure(pd.mode & 0o777 == 0o666, "pipe data permissions")?;
+    let lim = Dir {
+        length: 64 * 1024,
+        ..Dir::DONT_TOUCH
+    };
+    let ln = lim.encode(&mut sb).ok_or("encode failed")?;
+    r::fwstat(a, &sb[..ln]).map_err(|_| "pipe fwstat limit failed")?;
+    let too_big = Dir {
+        length: 1024 * 1024,
+        ..Dir::DONT_TOUCH
+    };
+    let ln = too_big.encode(&mut sb).ok_or("encode failed")?;
+    fails(
+        r::fwstat(a, &sb[..ln]),
+        b"bad arg in system call",
+        "pipe fwstat limit too big",
+    )?;
 
     child(F::FDG, || write_all(b, b"from a child"))?;
     read_exact(a, b"from a child", "a child's write")?;
@@ -274,17 +306,39 @@ fn srv() -> Check {
     let mut path = [0u8; 64];
     let len = r::fd2path(opened, &mut path).map_err(|_| "fd2path failed")?;
     ensure(&path[..len] == b"#|/data", "a srv open gives the posted chan")?;
-    // As in Plan 9, creating a file that exists opens it truncated, which
-    // a posted srv refuses.
+    // As in 9front, creating a file that exists opens it truncated, which
+    // `#s` refuses with `file already exists`.
     fails(
         r::create(c"#s/tproc", WRITE, 0o600),
-        b"'#s/tproc' srv file already exists",
+        b"'#s/tproc' file already exists",
         "a second #s/tproc",
     )?;
-    r::remove(c"#s/tproc").map_err(|_| "cannot remove #s/tproc")?;
+    fails(r::open(c"#s", WRITE), b"file is a directory", "#s opened for writing")?;
+    let rclose = OpenMode {
+        access: Access::Read,
+        flags: OpenFlags::RCLOSE,
+    };
     fails(
-        r::open(c"#s/tproc", RDWR),
-        b"'#s/tproc' file does not exist",
+        r::open(c"#s/tproc", rclose),
+        b"'#s/tproc' permission denied",
+        "#s/tproc opened ORCLOSE",
+    )?;
+    // `wstat` on `#s`: rename and chmod.
+    let mut sb = [0u8; 128];
+    let ren = Dir {
+        name: "tproc2",
+        mode: 0o644,
+        ..Dir::DONT_TOUCH
+    };
+    let rn = ren.encode(&mut sb).ok_or("encode failed")?;
+    r::wstat(c"#s/tproc", &sb[..rn]).map_err(|_| "wstat #s/tproc failed")?;
+    let sn = r::stat(c"#s/tproc2", &mut sb).map_err(|_| "stat #s/tproc2 failed")?;
+    let (sd, _) = Dir::decode(&sb[..sn]).ok_or("bad #s stat")?;
+    ensure(sd.name == "tproc2" && sd.mode & 0o777 == 0o644, "wstat #s rename/chmod")?;
+    r::remove(c"#s/tproc2").map_err(|_| "cannot remove #s/tproc2")?;
+    fails(
+        r::open(c"#s/tproc2", RDWR),
+        b"'#s/tproc2' file does not exist",
         "a removed srv",
     )?;
     close(opened)?;

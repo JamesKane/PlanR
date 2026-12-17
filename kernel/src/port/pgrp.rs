@@ -288,17 +288,6 @@ impl Fgrp {
             .ok_or_else(|| EBADFD.into())
     }
 
-    /// The chan open on `fd`, and whether it is closed on exec.
-    pub(crate) fn get_fd(&self, fd: u64) -> Result<(Arc<Chan>, bool)> {
-        let fds = self.fds.lock();
-        usize::try_from(fd)
-            .ok()
-            .and_then(|i| fds.get(i))
-            .and_then(Option::as_ref)
-            .map(|f| (f.chan.clone(), f.cexec))
-            .ok_or_else(|| EBADFD.into())
-    }
-
     /// A copy of the table, its descriptors holding the same chans, for
     /// `rfork(RFFDG)`.
     fn copy(&self) -> Arc<Fgrp> {

@@ -41,6 +41,7 @@ use crate::port::error::{
 };
 use crate::port::lock::SpinLock;
 use crate::port::pgrp::{Mount, Pgrp};
+use crate::port::proc;
 
 /// The most names one walk of a device takes (Plan 9's `MAXWELEM`).
 pub(crate) const MAXWELEM: usize = 16;
@@ -206,6 +207,11 @@ impl Chan {
     pub(crate) fn aux<T: Any>(&self) -> Option<&T> {
         let aux: &dyn Any = self.aux.as_deref()?;
         aux.downcast_ref()
+    }
+
+    /// A clone of the device state `Arc`, if it is a `T`.
+    pub(crate) fn aux_arc<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.aux.clone()?.downcast().ok()
     }
 
     /// The 9P session the chan carries, if it is a `T`.
@@ -701,6 +707,40 @@ pub(crate) struct Walkqid {
     pub(crate) qids: Vec<Qid>,
 }
 
+/// One device walk of `tried` from `c`, falling through to the rest of any
+/// union `mh`. A walk returning no qids for a non-empty request (as 9front's
+/// `mntwalk` does when a 9P server returns `Rwalk` with `nwqid == 0`) fails
+/// without overwriting the last error text.
+fn walk_step(
+    c: &Chan,
+    mh: Option<&Arc<[Mount]>>,
+    tried: &[&str],
+    nomount: bool,
+) -> core::result::Result<(Walkqid, (&'static dyn Dev, u32)), Error> {
+    let step = |ch: &Chan| -> core::result::Result<Walkqid, Option<Error>> {
+        match ch.dev.walk(ch, tried) {
+            Ok(wq) if wq.qids.is_empty() && !tried.is_empty() => Err(None),
+            Ok(wq) => Ok(wq),
+            Err(e) => Err(Some(e)),
+        }
+    };
+    match step(c) {
+        Ok(wq) => Ok((wq, (c.dev, c.devno))),
+        Err(mut last_err) => {
+            if let Some(m) = mh.filter(|_| !nomount) {
+                for f in m.iter().skip(1) {
+                    match step(&f.to) {
+                        Ok(wq) => return Ok((wq, (f.to.dev, f.to.devno))),
+                        Err(Some(e2)) => last_err = Some(e2),
+                        Err(None) => {}
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(proc::last_errstr))
+        }
+    }
+}
+
 /// Plan 9's `walk`: walks `names` from `start`, following the mount table
 /// unless `nomount`, all the way or not at all. A failure says how many
 /// elements of the name its message should show (Plan 9's `*nerror`).
@@ -735,27 +775,7 @@ pub(crate) fn walk(
             domount(pgrp, &mut c, &mut mh, Some(&mut path));
         }
         let tried = &names[nhave..nhave + ntry];
-        let mut on = (c.dev, c.devno);
-        let wq = match c.dev.walk(&c, tried) {
-            Ok(wq) => wq,
-            Err(mut e) => {
-                // The rest of a union, if any: its first is `c`.
-                let mut got = None;
-                if let Some(m) = mh.as_ref().filter(|_| !nomount) {
-                    for f in m.iter().skip(1) {
-                        match f.to.dev.walk(&f.to, tried) {
-                            Ok(wq) => {
-                                on = (f.to.dev, f.to.devno);
-                                got = Some(wq);
-                                break;
-                            }
-                            Err(e2) => e = e2,
-                        }
-                    }
-                }
-                got.ok_or((e, nhave + 1))?
-            }
-        };
+        let (wq, on) = walk_step(&c, mh.as_ref(), tried, nomount).map_err(|e| (e, nhave + 1))?;
         didmount = false;
         let (nc, nmh, n);
         if dotdot {

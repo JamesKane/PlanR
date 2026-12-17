@@ -18,8 +18,8 @@ use crate::port::dev::Dev;
 use crate::port::devmnt;
 use crate::port::devpipe::PIPE;
 use crate::port::error::{
-    EBADARG, EBADCHAR, EBADSTAT, EBADUSEFD, EGREG, EISDIR, EISMTPT, EISSTREAM, ENEGOFF, ENOATTACH, ESHORTSTAT, Error,
-    Result,
+    EBADARG, EBADCHAR, EBADSTAT, EBADUSEFD, EGREG, EISDIR, EISMTPT, EISSTREAM, ENEGOFF, ENOATTACH, ESHORT, ESHORTSTAT,
+    Error, Result,
 };
 use crate::port::pgrp::{self, NameSpace};
 use crate::port::uaccess;
@@ -154,12 +154,12 @@ pub(crate) fn write(fd: u64, buf: u64, n: u64, offset: Option<u64>) -> Result<u6
     let mut k = alloc::vec![0u8; n.min(IO_MAX)];
     let mut done = 0;
     let res: Result<()> = (|| {
-        while done < n {
+        loop {
             let len = (n - done).min(IO_MAX);
             uaccess::copy_in(&mut k[..len], buf + done as u64)?;
             let w = c.dev.write(&c, &k[..len], at + done as u64)?.min(len);
             done += w;
-            if w < len {
+            if w < len || done == n {
                 break;
             }
         }
@@ -477,7 +477,7 @@ pub(crate) fn fversion(fd: u64, msize: u64, buf: u64, n: u64) -> Result<u64> {
     let got = devmnt::fversion(&fdtochan(fd, Some(Access::ReadWrite), false)?, msize, &v)?;
     if n > 0 {
         if got.len() > n {
-            return Err("i/o count too small".into());
+            return Err(ESHORT.into());
         }
         uaccess::copy_out(buf, got.as_bytes())?;
     }

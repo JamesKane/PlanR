@@ -158,6 +158,24 @@ fn devices() -> Check {
 
     let n = slurp(c"/dev/pid", &mut buf)?;
     ensure(n == 12 && number(&buf[..n]).is_some_and(|p| p > 0), "/dev/pid")?;
+    let mut sb = [0u8; 128];
+    let d = stat_dir(c"/dev/pid", &mut sb)?;
+    ensure(d.length == 12, "stat /dev/pid length")?;
+    let d = stat_dir(c"/dev/ppid", &mut sb)?;
+    ensure(d.length == 12, "stat /dev/ppid length")?;
+    let d = stat_dir(c"/dev/reboot", &mut sb)?;
+    ensure(d.mode & 0o777 == 0o220, "stat /dev/reboot mode")?;
+    let sfd = r::open(c"/dev/sysname", WRITE).map_err(|_| "open /dev/sysname failed")?;
+    fails(
+        r::pwrite(sfd, b"test", 1),
+        b"bad arg in system call",
+        "sysname write at non-zero offset",
+    )?;
+    fails(r::pwrite(sfd, b"", 0), b"bad arg in system call", "empty sysname write")?;
+    ensure(r::pwrite(sfd, b"planr\n", 0) == Ok(6), "sysname write")?;
+    r::close(sfd).map_err(|_| "close failed")?;
+    let n = slurp(c"/dev/sysname", &mut buf)?;
+    ensure(&buf[..n] == b"planr", "/dev/sysname")?;
     let n = slurp(c"/dev/user", &mut buf)?;
     ensure(&buf[..n] == b"eve", "/dev/user")?;
     let mut big = [0u8; 512];
@@ -222,7 +240,47 @@ fn environment() -> Check {
     )?;
     r::unmount(None, c"/mnt").map_err(|_| "unmount failed")?;
     ensure(!lists(c"/mnt", "greeting")?, "unmount left the bind")?;
-    fails(r::unmount(None, c"/mnt"), b"not mounted", "unmount of nothing")
+    fails(r::unmount(None, c"/mnt"), b"not mounted", "unmount of nothing")?;
+
+    // Open `#e` fd stays pinned to its `Egrp` across `rfork(RFCENVG)`.
+    let pin = r::open(c"/env/greeting", READ).map_err(|_| "open /env/greeting for pin failed")?;
+    match r::rfork(r::RforkFlags::PROC | r::RforkFlags::CENVG) {
+        Err(_) => return Err("rfork(RFCENVG) failed"),
+        Ok(0) => {
+            let mut b = [0u8; 32];
+            let ok = r::read(pin, &mut b) == Ok(5) && &b[..5] == b"hello" && r::open(c"#e/greeting", READ).is_err();
+            r::exits(if ok { None } else { Some(b"env pin failed") });
+        }
+        Ok(_) => {
+            let mut w = [0u8; 128];
+            let n = r::await_child(&mut w).map_err(|_| "await env pin child failed")?;
+            ensure(
+                w[..n].ends_with(b" ''"),
+                "open #e fd did not stay pinned across RFCENVG",
+            )?;
+        }
+    }
+    r::close(pin).map_err(|_| "close failed")?;
+
+    // `#ec` kernel config environment (mode 0664) and bad `#e` spec.
+    let cfd = r::create(c"#ec/cfgvar", RDWR, 0o600).map_err(|_| "create #ec/cfgvar failed")?;
+    ensure(r::write(cfd, b"val") == Ok(3), "write #ec/cfgvar")?;
+    r::close(cfd).map_err(|_| "close failed")?;
+    let d = stat_dir(c"#ec/cfgvar", &mut sb)?;
+    ensure(d.mode & 0o777 == 0o664, "#ec file mode")?;
+    r::remove(c"#ec/cfgvar").map_err(|_| "remove #ec/cfgvar failed")?;
+    fails(r::open(c"#ex", READ), b"bad arg in system call", "bad #e spec")?;
+
+    // Name > 127 bytes in `#e` gives `name too long`.
+    let mut long = [b'a'; 132];
+    long[0..3].copy_from_slice(b"#e/");
+    long[131] = 0;
+    let long_cstr = CStr::from_bytes_until_nul(&long).unwrap_or(c"");
+    fails(
+        r::create(long_cstr, WRITE, 0o666),
+        b"'...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' name too long",
+        "#e name too long",
+    )
 }
 
 fn mode_excl() -> OpenMode {
@@ -297,6 +355,29 @@ fn descriptors() -> Check {
     want.extend_from_slice(name.to_bytes());
     want.extend_from_slice(b"' inappropriate use of fd");
     fails(r::open(name, WRITE), &want, "/fd/n opened for writing")?;
+    // `#d` dir opened non-OREAD fails with `file is a directory`; `ORCLOSE`
+    // fails with `permission denied`.
+    fails(
+        r::open(c"/fd", WRITE),
+        b"'/fd' file is a directory",
+        "/fd opened for writing",
+    )?;
+    let rclose = OpenMode {
+        access: Access::Read,
+        flags: OpenFlags::RCLOSE,
+    };
+    fails(
+        r::open(c"/fd", rclose),
+        b"'/fd' permission denied",
+        "/fd opened ORCLOSE",
+    )?;
+    let mut want_rc = alloc::vec::Vec::from(&b"'"[..]);
+    want_rc.extend_from_slice(name.to_bytes());
+    want_rc.extend_from_slice(b"' permission denied");
+    fails(r::open(name, rclose), &want_rc, "/fd/n opened ORCLOSE")?;
+    // `OEXEC` normalizes to `OREAD` on `#d/n`.
+    let fd_exec = r::open(name, EXEC).map_err(|_| "open /fd/n with OEXEC failed")?;
+    r::close(fd_exec).map_err(|_| "close failed")?;
     let mut nb = [0u8; 64];
     let ctl = name_of(&mut nb, b"/fd/", fd, b"ctl");
     let n = slurp(ctl, &mut buf)?;
@@ -426,9 +507,26 @@ fn errors() -> Check {
     )?;
     fails(
         r::open(c"/env", WRITE),
-        b"'/env' file is a directory",
+        b"'/env' permission denied",
         "a directory opened to write",
     )?;
+    let dir_rclose = OpenMode {
+        access: Access::Read,
+        flags: OpenFlags::RCLOSE,
+    };
+    fails(
+        r::open(c"/env", dir_rclose),
+        b"'/env' permission denied",
+        "a directory opened ORCLOSE",
+    )?;
+    let dfd = r::open(c"/env", READ).map_err(|_| "open /env failed")?;
+    let mut tiny = [0u8; 4];
+    fails(
+        r::read(dfd, &mut tiny),
+        b"i/o count too small",
+        "directory read into too-small buffer",
+    )?;
+    r::close(dfd).map_err(|_| "close failed")?;
     fails(
         r::open(c"/env/greeting", mode_excl()),
         b"bad arg in system call",

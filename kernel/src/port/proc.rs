@@ -330,6 +330,16 @@ impl Proc {
         *self.args.lock() = text;
     }
 
+    /// Replaces `#p/n/args` with raw bytes (Plan 9's write to `args`).
+    pub(crate) fn set_raw_args(&self, raw: &[u8]) {
+        *self.args.lock() = raw.to_vec();
+    }
+
+    /// Pending child exit wait messages (`p->nwait`).
+    pub(crate) fn nwait(&self) -> usize {
+        self.children.lock().exited.len()
+    }
+
     /// Marks a note posted: an interruptible sleep ends, and the way out to
     /// user mode looks at the notes.
     pub(crate) fn interrupt(self: &Arc<Proc>) {
@@ -397,6 +407,15 @@ impl Proc {
     pub(crate) fn status(&self) -> Option<Vec<u8>> {
         self.status.lock().clone()
     }
+}
+
+/// The calling process's current `errstr`, as an [`Error`] (empty if none).
+pub(crate) fn last_errstr() -> Error {
+    let Some(me) = current() else {
+        return Error::from("");
+    };
+    let bytes = me.errstr().lock().clone();
+    String::from_utf8(bytes).unwrap_or_default().into()
 }
 
 /// How to make a thread.

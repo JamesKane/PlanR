@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use abi::{DMDIR, OpenMode, QTDIR, QTFILE, Qid};
 
 use crate::arch;
-use crate::port::chan::{Chan, Walkqid};
+use crate::port::chan::{self, Chan, Walkqid};
 use crate::port::dev::{self, Dev, Entry};
 use crate::port::error::{EBADSPEC, Result};
 use crate::port::{clock, cpu};
@@ -57,11 +57,11 @@ impl Dev for Arch {
 
     fn stat(&self, c: &Chan) -> Result<Vec<u8>> {
         let e = if c.qid.is_dir() {
-            Entry::new("#P", DIR, 0, DMDIR | 0o555)
+            Entry::new(chan::last_elem(c.name()), DIR, 0, DMDIR | 0o555)
         } else {
             Entry::new("cputype", CPUTYPE, 0, 0o444)
         };
-        Ok(e.encode(self, c.devno))
+        Ok(e.encode_chan(c))
     }
 
     fn open(&self, c: Chan, mode: OpenMode) -> Result<Arc<Chan>> {

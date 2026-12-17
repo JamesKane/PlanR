@@ -1041,6 +1041,49 @@ and `rc` and the oracle are aligned to 9front (`../9front`).
      - **Tests:** `trc`, `cons`, `oracle/expect/errors.err`, and all 88
        oracle scripts pass on both amd64 and arm64 against 9front.
 
+  The kernel audit, part 3 (2026-12-17): the devices (`dev*.rs`),
+  against 9front's `sys/src/9/port/dev*.c`:
+     - **Common device layer and `sysfile::write`** (`port/dev.rs`,
+       `error.rs`, `sysfile.rs`, `lib/abi`): `dev::check_open` rejects
+       any non-`OREAD` open of a directory (including `OTRUNC`/`ORCLOSE`)
+       with `permission denied`; `dirread_gen` returns `i/o count too
+       small` (`Eshort`) when the first entry does not fit; `Entry::encode_chan`
+       sets `QTMOUNT`/`DMMOUNT` on `CMSG` transport chans and device root
+       stats name directories via `last_elem(c.name())` as `devstat` does;
+       `sysfile::write` invokes `dev.write` for 0-byte writes too (matching
+       9front `sysfile.c:write`).
+     - **`#c`, `#e`, `#|`, `#d`, `#s`** (`devcons.rs`, `devenv.rs`,
+       `devpipe.rs`, `qio.rs`, `devdup.rs`, `devsrv.rs`): `#c/reboot` is
+       `0220`, `#c/pid`/`#c/ppid` stat length `12`, `#c/sysname` rejects
+       non-zero offsets, empty writes and `>= 256` bytes with `bad arg in
+       system call`. `#e` pins its `Egrp` in `c.aux` on open/create (so an
+       open fd survives `rfork(RFCENVG)`), adds `#ec` (`0664` global config
+       env), tracks dir `vers`, and uses `Etoolong`/`Etoobig`. `#|` uses
+       `0500`/`0666` perms, rejects non-`OREAD` dir opens with `bad arg in
+       system call`, and implements `pipewstat` queue limits (`qsetlimit`).
+       `#d` rejects `ORCLOSE` (`permission denied`), rejects non-`OREAD`
+       dir opens (`file is a directory`), rejects `QTAUTH`, and normalizes
+       `OEXEC` to `OREAD`. `#s` returns `file already exists` on `OTRUNC`,
+       rejects `ORCLOSE` on both dir and file (`permission denied`),
+       returns `file is a directory` on non-`OREAD` dir open, `not a
+       directory` on non-dir read, `name too long` / `read or write too
+       large` on create/write, rejects `QTAUTH` posts, and implements
+       `srvwstat` rename/chmod.
+     - **`#p` and `#M`** (`devproc.rs`, `proc.rs`, `note.rs`, `devmnt.rs`,
+       `chan.rs`): `#p` adds `#p/trace` (read-only, single-open) and
+       `#p/n/ppid`, sets `status` stat length `176` (`STATSIZE`) and `wait`
+       length `nwait`, makes `ctl`/`note` readable and `args` writable,
+       remembers `notepg`'s noteid on open, enforces kproc/mode checks and
+       `ERRMAX` write limits (`Etoobig`), lets `changenoteid` return to
+       own `pid` and returns `permission denied` on unknown noteids, and
+       quotes `ns` paths with `%q`. `#M`'s `mntwalk` preserves the last
+       error text (and tries remaining union members) when a server returns
+       `Rwalk` with 0 qids, and `mntread` rejects malformed directory
+       entries with `invalid directory entry received from server`.
+     - **Tests:** `tfile`, `tproc`, `tnote`, and `t9p` exercise every
+       device fix; full CI (fmt, clippy, deps, host tests, all QEMU boot
+       profiles, and all 88 oracle scripts on amd64 and arm64) is green.
+
 - **P1** is done apart from BTI, which waits on the toolchain. Its slices
   and the board results are in `docs/ROADMAP.md` and in git history
   (`5905e4d`..`96d70d8`).
@@ -1055,15 +1098,8 @@ and `rc` and the oracle are aligned to 9front (`../9front`).
 `/home/jkane/Projects/OS/9front`, with `../9front-vm` for live VM
 checks). Open work in order:
 
-1. **Kernel audit, part 3: the devices**, each `dev*.rs` against
-   9front's `dev*.c` (`devroot devcons devenv devproc devpipe devdup
-   devsrv devmnt`): permissions and errors on open (`#e` refuses a
-   directory opened to write with `permission denied`; Plan R says
-   `file is a directory`), `devstat`'s names for directories, `#p`'s
-   `trace` file and `procgen`, `#s`'s create and `OTRUNC`, `mntwalk`
-   when a server answers a walk with no qids (keeping the last error
-   text). Then **part 4**: `sysproc.c` and `proc.c` (rfork, exec,
-   exits, await, notes, errstr, segments).
+1. **Kernel audit, part 4**: `sysproc.c` and `proc.c` against 9front
+   (`rfork`, `exec`, `exits`, `await`, notes, `errstr`, segments).
 2. **P3 slice 11**: `awk` and `diff`, ported from `../9front/sys/src/cmd`
    (`awk`: its `awkgram.y` grammar, `run.c` interpreter and `re.c`;
    `diff`).

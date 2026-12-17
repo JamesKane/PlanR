@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{DMDIR, OpenMode, QTDIR, QTFILE, Qid};
 
-use crate::port::chan::{Chan, Walkqid};
+use crate::port::chan::{self, Chan, Walkqid};
 use crate::port::clock;
 use crate::port::dev::{self, Dev, Entry};
 use crate::port::error::{EBADARG, EBADSPEC, EPERM, Result};
@@ -88,11 +88,11 @@ impl Dev for Rtc {
 
     fn stat(&self, c: &Chan) -> Result<Vec<u8>> {
         let e = if c.qid.is_dir() {
-            Entry::new("#r", DIR, 0, DMDIR | 0o555)
+            Entry::new(chan::last_elem(c.name()), DIR, 0, DMDIR | 0o555)
         } else {
             Entry::new("rtc", FILE, 0, 0o664)
         };
-        Ok(e.encode(self, c.devno))
+        Ok(e.encode_chan(c))
     }
 
     fn open(&self, c: Chan, mode: OpenMode) -> Result<Arc<Chan>> {

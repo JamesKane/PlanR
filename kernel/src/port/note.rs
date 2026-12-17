@@ -162,6 +162,21 @@ pub(crate) fn post_group(noteid: u64, text: &[u8]) {
     }
 }
 
+/// Removes and returns the oldest queued note of `p` (Plan 9's read of
+/// `#p/n/note`), clearing `notepending` when the queue empties.
+pub(crate) fn take(p: &Proc) -> Option<Note> {
+    let (note, empty) = {
+        let mut n = p.notes().lock();
+        let note = n.pop();
+        (note, n.n == 0)
+    };
+    if empty {
+        p.clear_interrupted();
+    }
+    p.notes_checked();
+    note
+}
+
 /// Makes `p` exit on its way out to user mode, handler or not.
 pub(crate) fn kill(p: &Arc<Proc>) -> bool {
     if !p.is_user() {

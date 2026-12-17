@@ -35,9 +35,7 @@ use ninep::{Elems, HDRSZ, IOHDRSZ, NOFID, NOTAG, Rmsg, Tmsg, VERSION};
 
 use crate::port::chan::{Chan, Walkqid};
 use crate::port::dev::{Dev, EVE};
-use crate::port::error::{
-    EBADARG, EBADSTAT, EBADUSEFD, EHUNGUP, EINTR, EMOUNTRPC, ENOATTACH, ENONEXIST, Error, Result,
-};
+use crate::port::error::{EBADARG, EBADSTAT, EBADUSEFD, EHUNGUP, EINTR, EMOUNTRPC, ENOATTACH, Error, Result};
 use crate::port::lock::SpinLock;
 use crate::port::proc::{self, Rendez, Sleepable};
 use crate::port::qlock::QLock;
@@ -659,10 +657,9 @@ impl Dev for MntDev {
         if wqids.len() > names.len() {
             return Err("too many QIDs returned by walk".into());
         }
-        // A server should have said why; Plan 9 says what it said last.
-        if wqids.is_empty() && !names.is_empty() {
-            return Err(ENONEXIST.into());
-        }
+        // If the server returned 0 qids for a non-empty walk, return an
+        // empty `Walkqid` with `clone: None` (matching 9front `mntwalk`
+        // returning `nil` without overwriting `errstr`).
         let clone = (wqids.len() == names.len()).then(|| {
             let mut nc = Chan::new(&MNT, c.devno, wqids.last().copied().unwrap_or(c.qid), String::new());
             nc.path = c.path.clone();
@@ -758,6 +755,9 @@ impl Dev for MntDev {
                 while let Some((_, len)) = Dir::decode(&dst[at..n]) {
                     dirfix(&mut dst[at..at + len], c.devno);
                     at += len;
+                }
+                if at != n {
+                    return Err("invalid directory entry received from server".into());
                 }
                 return Ok(n);
             }

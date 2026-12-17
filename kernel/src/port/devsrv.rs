@@ -10,13 +10,19 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::{Access, DMDIR, OpenFlags, OpenMode, QTDIR, QTFILE, Qid};
+use abi::{Access, DMDIR, Dir, OpenFlags, OpenMode, QTAUTH, QTDIR, QTFILE, Qid};
 
-use crate::port::chan::{Chan, Walkqid};
+use crate::port::chan::{self, Chan, Walkqid};
 use crate::port::dev::{self, Dev, Entry};
-use crate::port::error::{EBADARG, EBADCHAR, EBADSPEC, EBADUSEFD, EEXIST, EISDIR, ENONEXIST, EPERM, ESHUTDOWN, Result};
+use crate::port::error::{
+    EBADARG, EBADCHAR, EBADSPEC, EBADUSEFD, EEXIST, EISDIR, ENONEXIST, ENOTDIR, EPERM, ESHUTDOWN, ETOOBIG, ETOOLONG,
+    Result,
+};
 use crate::port::lock::SpinLock;
 use crate::port::pgrp;
+
+/// The longest srv file name (9front: `sizeof(up->genbuf) - 1`).
+const NAME_MAX: usize = 127;
 
 /// A posted service.
 #[derive(Debug)]
@@ -87,28 +93,33 @@ impl Dev for SrvDev {
 
     fn stat(&self, c: &Chan) -> Result<Vec<u8>> {
         if c.qid.is_dir() {
-            return Ok(Entry::new("#s", DIR, 0, DIRPERM).encode(self, c.devno));
+            return Ok(Entry::new(chan::last_elem(c.name()), DIR, 0, DIRPERM).encode_chan(c));
         }
         let srvs = SRVS.lock();
         let s = srvs.iter().find(|s| s.path == c.qid.path).ok_or(ENONEXIST)?;
-        Ok(entry(s).encode(self, c.devno))
+        Ok(entry(s).encode_chan(c))
     }
 
     fn open(&self, c: Chan, mode: OpenMode) -> Result<Arc<Chan>> {
-        if c.qid.is_dir() {
-            if mode.flags.contains(OpenFlags::RCLOSE) {
-                return Err(EPERM.into());
-            }
-            return dev::open_checked(c, mode, DIRPERM);
-        }
         if mode.flags.contains(OpenFlags::TRUNC) {
-            return Err("srv file already exists".into());
+            return Err(EEXIST.into());
+        }
+        if mode.flags.contains(OpenFlags::RCLOSE) {
+            return Err(EPERM.into());
+        }
+        if c.qid.is_dir() {
+            if mode.access != Access::Read || !mode.flags.is_empty() {
+                return Err(EISDIR.into());
+            }
+            return Ok(c.opened(mode));
         }
         let srvs = SRVS.lock();
         let s = srvs.iter().find(|s| s.path == c.qid.path).ok_or(ESHUTDOWN)?;
         let posted = s.chan.as_ref().ok_or(ESHUTDOWN)?;
-        let posted_access = posted.mode.map(|m| m.access);
-        if Some(mode.access) != posted_access && posted_access != Some(Access::ReadWrite) {
+        let norm = |a: Access| if a == Access::Exec { Access::Read } else { a };
+        let want = norm(mode.access);
+        let had = posted.mode.map(|m| norm(m.access));
+        if Some(want) != had && had != Some(Access::ReadWrite) {
             return Err(EPERM.into());
         }
         // The open gives the posted chan in place of `c`.
@@ -119,6 +130,9 @@ impl Dev for SrvDev {
     fn create(&self, dir: Chan, name: &str, mode: OpenMode, perm: u32) -> Result<Arc<Chan>> {
         if mode.access != Access::Write || perm & DMDIR != 0 {
             return Err(EPERM.into());
+        }
+        if name.len() > NAME_MAX {
+            return Err(ETOOLONG.into());
         }
         if name.contains('/') {
             return Err(EBADCHAR.into());
@@ -142,7 +156,7 @@ impl Dev for SrvDev {
 
     fn read(&self, c: &Chan, buf: &mut [u8], offset: u64) -> Result<usize> {
         if !c.qid.is_dir() {
-            return Err(EISDIR.into());
+            return Err(ENOTDIR.into());
         }
         dev::dirread_gen(c, buf, offset, &dirgen)
     }
@@ -150,15 +164,15 @@ impl Dev for SrvDev {
     /// Posts the descriptor whose number is written.
     fn write(&self, c: &Chan, buf: &[u8], _offset: u64) -> Result<usize> {
         if buf.len() >= 32 {
-            return Err(EBADARG.into());
+            return Err(ETOOBIG.into());
         }
         let fd = core::str::from_utf8(buf)
             .ok()
             .and_then(|t| parse_number(t.trim_end_matches(['\n', '\0'])))
             .ok_or(EBADARG)?;
-        let (chan, cexec) = pgrp::fgrp()?.get_fd(fd)?;
-        if cexec || chan.mode.is_some_and(|m| m.flags.contains(OpenFlags::RCLOSE)) {
-            return Err("posted fd has remove-on-close or close-on-exec".into());
+        let chan = pgrp::fgrp()?.get(fd)?;
+        if chan.qid.ty & QTAUTH != 0 {
+            return Err("cannot post auth file in srv".into());
         }
         let mut srvs = SRVS.lock();
         let Some(s) = srvs.iter_mut().find(|s| s.path == c.qid.path) else {
@@ -188,6 +202,30 @@ impl Dev for SrvDev {
             srvs.remove(i)
         };
         drop(gone);
+        Ok(())
+    }
+
+    fn wstat(&self, c: &Chan, dir: &Dir<'_>) -> Result<()> {
+        if c.qid.is_dir() {
+            return Err(EPERM.into());
+        }
+        let mut srvs = SRVS.lock();
+        let i = srvs.iter().position(|s| s.path == c.qid.path).ok_or(ENONEXIST)?;
+        if !dir.name.is_empty() && dir.name != srvs[i].name {
+            if dir.name.contains('/') {
+                return Err(EBADCHAR.into());
+            }
+            if dir.name.len() > NAME_MAX {
+                return Err(ETOOLONG.into());
+            }
+            if srvs.iter().any(|s| s.name == dir.name) {
+                return Err(EEXIST.into());
+            }
+            srvs[i].name = String::from(dir.name);
+        }
+        if dir.mode != u32::MAX {
+            srvs[i].perm = dir.mode & 0o777;
+        }
         Ok(())
     }
 }

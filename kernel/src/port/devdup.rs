@@ -6,11 +6,11 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use abi::{Access, DMDIR, OpenFlags, OpenMode, QTDIR, QTFILE, Qid};
+use abi::{Access, DMDIR, OpenFlags, OpenMode, QTAUTH, QTDIR, QTFILE, Qid};
 
-use crate::port::chan::{Chan, Walkqid};
+use crate::port::chan::{self, Chan, Walkqid};
 use crate::port::dev::{self, Dev, Entry};
-use crate::port::error::{EBADSPEC, EBADUSEFD, ENONEXIST, EPERM, Result};
+use crate::port::error::{EBADSPEC, EBADUSEFD, EISDIR, ENONEXIST, EPERM, Result};
 use crate::port::pgrp;
 
 pub(crate) struct Dup;
@@ -119,28 +119,38 @@ impl Dev for Dup {
 
     fn stat(&self, c: &Chan) -> Result<Vec<u8>> {
         if c.qid.is_dir() {
-            return Ok(Entry::new("#d", DIR, 0, DMDIR | 0o555).encode(self, c.devno));
+            return Ok(Entry::new(chan::last_elem(c.name()), DIR, 0, DMDIR | 0o555).encode_chan(c));
         }
         let (fd, ctl) = which(c.qid.path);
         let f = pgrp::fgrp()?.get(fd).map_err(|_| ENONEXIST)?;
         #[allow(clippy::cast_possible_truncation)] // a descriptor
-        Ok(entry(fd as usize, ctl, &f).encode(self, c.devno))
+        Ok(entry(fd as usize, ctl, &f).encode_chan(c))
     }
 
     fn open(&self, c: Chan, mode: OpenMode) -> Result<Arc<Chan>> {
+        if mode.flags.contains(OpenFlags::RCLOSE) {
+            return Err(EPERM.into());
+        }
         if c.qid.is_dir() {
-            return dev::open_checked(c, mode, DMDIR | 0o555);
+            if mode.access != Access::Read || !mode.flags.is_empty() {
+                return Err(EISDIR.into());
+            }
+            return Ok(c.opened(mode));
         }
         let (fd, ctl) = which(c.qid.path);
         let f = pgrp::fgrp()?.get(fd)?;
-        if ctl {
-            return dev::open_checked(c, mode, 0o400);
+        if f.qid.ty & QTAUTH != 0 {
+            return Err(EPERM.into());
         }
-        // The same chan, if the mode is one it was opened for.
-        let had = f.mode.map_or(Access::Read, |m| m.access);
-        let ok = had == Access::ReadWrite
-            || (mode.access == had && !(had == Access::Read && mode.flags.contains(OpenFlags::TRUNC)));
-        if !ok {
+        if ctl {
+            return Ok(c.opened(mode));
+        }
+        // The same chan, if the mode is one it was opened for (`openmode`
+        // normalizes `OEXEC` to `OREAD` and strips `OTRUNC`).
+        let norm = |a: Access| if a == Access::Exec { Access::Read } else { a };
+        let had = f.mode.map_or(Access::Read, |m| norm(m.access));
+        let want = norm(mode.access);
+        if had != Access::ReadWrite && want != had {
             return Err(EBADUSEFD.into());
         }
         Ok(f)

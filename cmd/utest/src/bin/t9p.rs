@@ -16,7 +16,7 @@ use core::ffi::CStr;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use abi::{DMDIR, QTDIR, QTFILE};
+use abi::{DMDIR, DMMOUNT, QTDIR, QTFILE, QTMOUNT};
 use ninep::{NOFID, Qid, Rmsg, Tmsg};
 use r::{Access, BindFlags, Dir, NoteHow, OpenFlags, OpenMode, RforkFlags as F, Whence};
 
@@ -174,7 +174,12 @@ fn mount(c: r::Fd) -> Check {
         "seek on CMSG fd",
     )?;
     fails(r::fwstat(c, &st[..dn]), b"inappropriate use of fd", "fwstat on CMSG fd")?;
-    r::fstat(c, &mut st).map_err(|_| "fstat on CMSG fd failed")?;
+    let sn = r::fstat(c, &mut st).map_err(|_| "fstat on CMSG fd failed")?;
+    let (cd, _) = Dir::decode(&st[..sn]).ok_or("bad fstat on CMSG fd")?;
+    ensure(
+        cd.mode & DMMOUNT != 0 && cd.qid.ty & QTMOUNT != 0,
+        "fstat on CMSG fd missing DMMOUNT/QTMOUNT",
+    )?;
     r::fd2path(c, &mut buf).map_err(|_| "fd2path on CMSG fd failed")?;
     // A null `aname` is a bad address, as in Plan 9.
     // SAFETY: tests the kernel's null-pointer check on `aname`.
@@ -220,23 +225,7 @@ fn files() -> Check {
     // Several elements, and the server's own error text.
     let n = read_file(c"/n/sub/deep", &mut buf).map_err(|_| "read /n/sub/deep failed")?;
     ensure(&buf[..n] == b"deep\n", "/n/sub/deep's contents")?;
-    // A walk that fails at its first name gives the server's error; one
-    // that stops later, Plan 9's own; either names the file.
-    fails(
-        r::open(c"/n/nothing", READ),
-        b"'/n/nothing' no such toy file",
-        "a missing file",
-    )?;
-    fails(
-        r::open(c"/n/sub/nothing", READ),
-        b"'/n/sub/nothing' does not exist",
-        "a missing file in a directory",
-    )?;
-    fails(
-        r::open(c"/n/sub/deep/x", READ),
-        b"'/n/sub/deep' not a directory",
-        "a walk through a file",
-    )?;
+    walk_errors()?;
     // More than one message's worth.
     let mut big = [0u8; BIG + 100];
     let fd = r::open(c"/n/big", READ).map_err(|_| "open /n/big failed")?;
@@ -298,6 +287,40 @@ fn files() -> Check {
     let fd = r::open(c"/n/sub/deep", trunc).map_err(|_| "open with OTRUNC failed")?;
     r::write(fd, b"deep\n").map_err(|_| "write failed")?;
     r::close(fd).map_err(|_| "close failed")
+}
+
+/// Walk failures over `#M`, including 9front's `mntwalk` 0-qid behavior.
+fn walk_errors() -> Check {
+    // A walk that fails at its first name gives the server's error; one
+    // that stops later, Plan 9's own; either names the file.
+    fails(
+        r::open(c"/n/nothing", READ),
+        b"'/n/nothing' no such toy file",
+        "a missing file",
+    )?;
+    fails(
+        r::open(c"/n/sub/nothing", READ),
+        b"'/n/sub/nothing' does not exist",
+        "a missing file in a directory",
+    )?;
+    fails(
+        r::open(c"/n/sub/deep/x", READ),
+        b"'/n/sub/deep' not a directory",
+        "a walk through a file",
+    )?;
+    // 9front `mntwalk`: when a server returns Rwalk with 0 qids for a
+    // non-empty walk, the kernel preserves the last error text (and tries
+    // remaining union members).
+    fails(
+        r::open(c"/n/hello", mode_excl()),
+        b"bad arg in system call",
+        "seed errstr",
+    )?;
+    fails(
+        r::open(c"/n/noqids", READ),
+        b"'/n/noqids' bad arg in system call",
+        "mntwalk with 0 qids preserves last errstr",
+    )
 }
 
 fn mode_excl() -> OpenMode {
@@ -711,6 +734,11 @@ impl Server {
                         break;
                     }
                     let Some(c) = self.child(path, w) else {
+                        if n == 0 && *w == "noqids" {
+                            // Deliberately return Rwalk with 0 qids (no Rerror)
+                            // to test 9front `mntwalk` error preservation.
+                            break;
+                        }
                         if n == 0 {
                             return Ok(Fail("no such toy file"));
                         }

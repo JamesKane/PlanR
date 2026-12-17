@@ -64,8 +64,6 @@ impl Block {
 #[derive(Debug)]
 pub(crate) struct Queue {
     st: SpinLock<State>,
-    /// The bytes queued at which writers wait.
-    limit: usize,
     /// A message queue: a read drops what of its block does not fit.
     msg: bool,
     /// Readers wait here for a block; writers, for room.
@@ -80,6 +78,8 @@ struct State {
     blocks: VecDeque<Block>,
     /// The bytes queued.
     len: usize,
+    /// The bytes queued at which writers wait.
+    limit: usize,
     closed: bool,
     /// Why, once closed; `None` for a plain hangup.
     err: Option<Error>,
@@ -95,12 +95,12 @@ impl Queue {
             st: SpinLock::new(State {
                 blocks: VecDeque::new(),
                 len: 0,
+                limit,
                 closed: false,
                 err: None,
                 eofs: 0,
                 flow: false,
             }),
-            limit,
             msg,
             readers: QLock::new(()),
             writers: QLock::new(()),
@@ -112,6 +112,22 @@ impl Queue {
     /// The bytes queued.
     pub(crate) fn len(&self) -> usize {
         self.st.lock().len
+    }
+
+    /// Sets the flow-control limit (Plan 9's `qsetlimit`).
+    pub(crate) fn set_limit(&self, limit: usize) {
+        let wake = {
+            let mut st = self.st.lock();
+            st.limit = limit;
+            let wake = st.flow && st.len < st.limit;
+            if wake {
+                st.flow = false;
+            }
+            wake
+        };
+        if wake {
+            self.wr.wakeup_all();
+        }
     }
 
     /// Takes the next block, waiting for one; `None` at end of file.
@@ -140,7 +156,7 @@ impl Queue {
             }
             b.data.truncate(b.rp + max);
         }
-        let wake = st.flow && st.len < self.limit / 2;
+        let wake = st.flow && st.len < st.limit / 2;
         if wake {
             st.flow = false;
         }
@@ -178,7 +194,7 @@ impl Queue {
         // Queued already, so a wait cut short loses nothing.
         let room = || {
             let st = self.st.lock();
-            st.closed || st.len < self.limit
+            st.closed || st.len < st.limit
         };
         while !room() {
             self.st.lock().flow = true;

@@ -20,9 +20,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::{DMDIR, OpenMode, QTDIR, QTFILE, Qid};
 
-use crate::port::chan::{Chan, Walkqid};
+use crate::port::chan::{self, Chan, Walkqid};
 use crate::port::dev::{self, Dev, EVE, Entry};
-use crate::port::error::{EBADCTL, EBADSPEC, ENONEXIST, EPERM, Result};
+use crate::port::error::{EBADARG, EBADCTL, EBADSPEC, ENONEXIST, EPERM, Result};
 use crate::port::lock::SpinLock;
 use crate::port::proc::{Rendez, Sleepable, Spawn};
 use crate::port::qio::{Block, Queue};
@@ -30,20 +30,20 @@ use crate::port::{clock, console, devrtc, note, proc};
 
 const QDIR: u64 = 0;
 
-/// The files: name, qid path and permissions.
-const FILES: &[(&str, u64, u32)] = &[
-    ("cons", 1, 0o660),
-    ("consctl", 11, 0o220),
-    ("drivers", 2, 0o444),
-    ("null", 3, 0o666),
-    ("osversion", 4, 0o444),
-    ("pid", 5, 0o444),
-    ("ppid", 6, 0o444),
-    ("reboot", 12, 0o660),
-    ("sysname", 7, 0o664),
-    ("time", 8, 0o444),
-    ("user", 9, 0o444),
-    ("zero", 10, 0o444),
+/// The files: name, qid path, length, and permissions (9front `devcons.c`).
+const FILES: &[(&str, u64, u64, u32)] = &[
+    ("cons", 1, 0, 0o660),
+    ("consctl", 11, 0, 0o220),
+    ("drivers", 2, 0, 0o444),
+    ("null", 3, 0, 0o666),
+    ("osversion", 4, 0, 0o444),
+    ("pid", 5, 12, 0o444),
+    ("ppid", 6, 12, 0o444),
+    ("reboot", 12, 0, 0o220),
+    ("sysname", 7, 0, 0o664),
+    ("time", 8, 0, 0o444),
+    ("user", 9, 0, 0o444),
+    ("zero", 10, 0, 0o444),
 ];
 const QCONS: u64 = 1;
 const QDRIVERS: u64 = 2;
@@ -58,8 +58,8 @@ const QZERO: u64 = 10;
 const QCONSCTL: u64 = 11;
 const QREBOOT: u64 = 12;
 
-/// The longest `sysname`.
-const SYSNAME_MAX: usize = 64;
+/// The longest `sysname` buffer in 9front (`devcons.c`: `char tmp[256]`).
+const SYSNAME_MAX: usize = 256;
 
 static SYSNAME_TEXT: SpinLock<String> = SpinLock::new(String::new());
 
@@ -76,15 +76,15 @@ fn qid(path: u64) -> Qid {
 }
 
 fn dirgen(_: &Chan, i: usize) -> Option<Entry> {
-    let &(name, path, perm) = FILES.get(i)?;
-    Some(Entry::new(name, qid(path), 0, perm))
+    let &(name, path, len, perm) = FILES.get(i)?;
+    Some(Entry::new(name, qid(path), len, perm))
 }
 
 fn perm(path: u64) -> u32 {
     if path == QDIR {
         return DMDIR | 0o555;
     }
-    FILES.iter().find(|f| f.1 == path).map_or(0, |f| f.2)
+    FILES.iter().find(|f| f.1 == path).map_or(0, |f| f.3)
 }
 
 /// A number as Plan 9's `readnum` gives it.
@@ -149,13 +149,13 @@ impl Dev for Cons {
 
     fn stat(&self, c: &Chan) -> Result<Vec<u8>> {
         let e = match c.qid.path {
-            QDIR => Entry::new("#c", c.qid, 0, perm(QDIR)),
+            QDIR => Entry::new(chan::last_elem(c.name()), c.qid, 0, perm(QDIR)),
             p => {
                 let f = FILES.iter().find(|f| f.1 == p).ok_or(ENONEXIST)?;
-                Entry::new(f.0, c.qid, 0, f.2)
+                Entry::new(f.0, c.qid, f.2, f.3)
             }
         };
-        Ok(e.encode(self, c.devno))
+        Ok(e.encode_chan(c))
     }
 
     fn open(&self, c: Chan, mode: OpenMode) -> Result<Arc<Chan>> {
@@ -190,7 +190,7 @@ impl Dev for Cons {
         }
     }
 
-    fn write(&self, c: &Chan, buf: &[u8], _: u64) -> Result<usize> {
+    fn write(&self, c: &Chan, buf: &[u8], offset: u64) -> Result<usize> {
         match c.qid.path {
             QCONS => {
                 console::write_bytes(buf);
@@ -203,10 +203,12 @@ impl Dev for Cons {
             QNULL => Ok(buf.len()),
             QREBOOT => reboot(buf),
             QSYSNAME => {
-                let s = core::str::from_utf8(buf).map_err(|_| EPERM)?;
-                let s = s.trim_end_matches('\n');
-                let cut = s.char_indices().nth(SYSNAME_MAX).map_or(s.len(), |(i, _)| i);
-                *SYSNAME_TEXT.lock() = String::from(&s[..cut]);
+                if offset != 0 || buf.is_empty() || buf.len() >= SYSNAME_MAX {
+                    return Err(EBADARG.into());
+                }
+                let s = core::str::from_utf8(buf).map_err(|_| EBADARG)?;
+                let s = s.strip_suffix('\n').unwrap_or(s);
+                *SYSNAME_TEXT.lock() = String::from(s);
                 Ok(buf.len())
             }
             _ => Err(EPERM.into()),

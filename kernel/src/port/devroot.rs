@@ -203,7 +203,7 @@ impl Dev for Root {
     }
 
     fn stat(&self, c: &Chan) -> Result<Vec<u8>> {
-        Ok(tree().entry(node(c)).encode(self, c.devno))
+        Ok(tree().entry(node(c)).encode_chan(c))
     }
 
     fn open(&self, c: Chan, mode: OpenMode) -> Result<Arc<Chan>> {
