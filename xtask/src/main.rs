@@ -43,8 +43,10 @@ options:
   --only NAME              test: run only the boot test NAME (e.g. cons)
   --config FILE            image, qemu: use FILE as plan9.ini (e.g.
                            scripts/hwcheck.ini for the boards)
+  --gefs                   image, qemu: build a persistent gefs root disk image
 ";
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 struct Opts {
     arches: Vec<Arch>,
@@ -57,6 +59,8 @@ struct Opts {
     only: Option<String>,
     /// image, qemu: the `plan9.ini` to put on the image instead of [`CONFIG`].
     config: Option<PathBuf>,
+    /// image, qemu: build a persistent `gefs` root disk image.
+    gefs: bool,
 }
 
 fn main() -> ExitCode {
@@ -116,6 +120,7 @@ fn parse_opts(args: &[String], single_default: bool) -> Result<Opts, String> {
         all_profiles: false,
         only: None,
         config: None,
+        gefs: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -131,6 +136,7 @@ fn parse_opts(args: &[String], single_default: bool) -> Result<Opts, String> {
             "--release" => opts.release = true,
             "--gui" => opts.gui = true,
             "--all-profiles" => opts.all_profiles = true,
+            "--gefs" => opts.gefs = true,
             "--only" => opts.only = Some(it.next().ok_or("--only needs a test name")?.clone()),
             "--config" => opts.config = Some(it.next().ok_or("--config needs a file")?.into()),
             "--timeout" => {
@@ -180,6 +186,7 @@ struct Built {
     loader: PathBuf,
     kernel: PathBuf,
     archive: PathBuf,
+    files: Vec<(String, Vec<u8>, u32)>,
 }
 
 /// User programs for the boot archive: each package, and the binaries of
@@ -297,10 +304,13 @@ fn root_files() -> Result<Vec<(String, Vec<u8>, u32)>, String> {
     Ok(out)
 }
 
+/// An archived file entry: `(relative path, bytes, unix mode)`.
+type ArchiveFile = (String, Vec<u8>, u32);
+
 /// Builds the user programs for `arch` and packs them into the boot
 /// archive ([`archive_path`]), with `root/` ([`root_files`]) and the
 /// oracle scripts.
-fn build_archive(arch: Arch, release: bool) -> Result<PathBuf, String> {
+fn build_archive(arch: Arch, release: bool) -> Result<(PathBuf, Vec<ArchiveFile>), String> {
     let profile = if release { "release" } else { "debug" };
     let mut files = Vec::new();
     for &(package, bins) in USER_PROGRAMS {
@@ -332,7 +342,7 @@ fn build_archive(arch: Arch, release: bool) -> Result<PathBuf, String> {
     let out = build_dir(arch).join("boot.arc");
     fs::create_dir_all(build_dir(arch)).map_err(|e| e.to_string())?;
     fs::write(&out, archive).map_err(|e| format!("{}: {e}", out.display()))?;
-    Ok(out)
+    Ok((out, files))
 }
 
 fn build(opts: &Opts) -> Result<Vec<Built>, String> {
@@ -354,12 +364,13 @@ fn build(opts: &Opts) -> Result<Vec<Built>, String> {
             let kernel = build_dir(arch).join("kernel");
             fs::create_dir_all(build_dir(arch)).map_err(|e| e.to_string())?;
             ksyms::embed(arch, &linked, &kernel)?;
-            let archive = build_archive(arch, opts.release)?;
+            let (archive, files) = build_archive(arch, opts.release)?;
             Ok(Built {
                 arch,
                 loader,
                 kernel,
                 archive,
+                files,
             })
         })
         .collect()
@@ -660,9 +671,33 @@ const BOOT_TESTS: &[BootTest] = &[
 fn images(opts: &Opts) -> Result<Vec<PathBuf>, String> {
     let config = match &opts.config {
         Some(p) => fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
+        None if opts.gefs => format!("{CONFIG}root=gefs\n"),
         None => CONFIG.to_string(),
     };
-    write_images(&build(opts)?, "planr.img", &config)
+    let built = build(opts)?;
+    if opts.gefs {
+        write_gefs_images(&built, "planr-gefs.img", &config)
+    } else {
+        write_images(&built, "planr.img", &config)
+    }
+}
+
+fn write_gefs_images(built: &[Built], name: &str, config: &str) -> Result<Vec<PathBuf>, String> {
+    built
+        .iter()
+        .map(|b| {
+            let out = build_dir(b.arch).join(name);
+            let contents = image::Contents {
+                loader: &b.loader,
+                kernel: &b.kernel,
+                archive: &b.archive,
+                config,
+            };
+            image::write_gefs(b.arch, &contents, &b.files, &out)?;
+            println!("xtask: wrote {} (persistent gefs root)", out.display());
+            Ok(out)
+        })
+        .collect()
 }
 
 fn write_images(built: &[Built], name: &str, config: &str) -> Result<Vec<PathBuf>, String> {

@@ -1,6 +1,9 @@
 # Plan R's name space, as Plan 9's /lib/namespace builds it
-# (see newns(2)). The root is the boot archive, already at /, so
-# there is no root file server to mount.
+# (see newns(2)). When boot mounted a persistent root file server at
+# #s/boot, mount it on /; otherwise / stays on the boot archive.
+
+# root
+mount -c #s/boot /
 
 # kernel devices
 bind #c /dev

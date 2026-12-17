@@ -298,6 +298,11 @@ pub(crate) fn halt() -> ! {
     }
 }
 
+/// Powers the machine off via PSCI `SYSTEM_OFF`.
+pub(crate) fn poweroff() -> ! {
+    exit(ExitCode::Success)
+}
+
 /// PSCI `SYSTEM_OFF`. QEMU exits with status 0 either way; the test harness
 /// tells success from failure by the console markers.
 pub(crate) fn exit(_code: ExitCode) -> ! {

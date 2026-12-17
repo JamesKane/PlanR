@@ -13,5 +13,6 @@ workspace = true
 bootarc = { path = "../lib/bootarc" }
 elf = { path = "../lib/elf" }
 fat = { path = "../lib/fat" }
+gefs = { path = "../lib/gefs" }
 gpt = { path = "../lib/gpt" }
 ksyms = { path = "../lib/ksyms" }

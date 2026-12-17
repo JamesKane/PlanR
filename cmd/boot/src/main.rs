@@ -21,10 +21,11 @@ extern crate alloc;
 
 use alloc::ffi::CString;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::CStr;
 
-use r::{Access, BindFlags, OpenFlags, OpenMode, Rerr, Text};
+use r::{Access, BindFlags, OpenFlags, OpenMode, Rerr, RforkFlags, Text};
 
 r::main!(run);
 
@@ -72,6 +73,85 @@ fn fatal(s: &[u8]) -> ! {
     r::exits(Some(msg.as_bytes()))
 }
 
+fn run_wait(prog: &str, argv: &[&str]) -> bool {
+    let Ok(p) = CString::new(prog.as_bytes()) else {
+        return false;
+    };
+    let cargs: Vec<CString> = argv.iter().filter_map(|s| CString::new(s.as_bytes()).ok()).collect();
+    let refs: Vec<&CStr> = cargs.iter().map(CString::as_c_str).collect();
+    match r::rfork(RforkFlags::PROC | RforkFlags::FDG) {
+        Ok(0) => {
+            let _ = r::exec(&p, &refs);
+            r::exits(Some(b"exec failed"));
+        }
+        Ok(pid) => {
+            while let Ok(w) = r::wait() {
+                if w.pid == pid {
+                    return w.msg.is_empty();
+                }
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn path_exists(path: &str) -> bool {
+    let Ok(c) = CString::new(path.as_bytes()) else {
+        return false;
+    };
+    if let Ok(fd) = r::open(&c, mode(Access::Read)) {
+        let _ = r::close(fd);
+        true
+    } else {
+        false
+    }
+}
+
+/// Discovers GPT partitions via `disk/parts`, starts `gefs` posting `#s/boot`,
+/// and mounts the persistent `gefs` root on `/`.
+fn try_mount_gefs_root(cputype: &str, root_spec: &str) -> bool {
+    let _ = r::bind(c"#S", c"/dev", BindFlags::AFTER);
+    let parts_bin = format!("/{cputype}/bin/disk/parts");
+    let _ = run_wait(&parts_bin, &["parts"]);
+
+    let dev = if root_spec.starts_with('/') || root_spec.starts_with('#') {
+        if path_exists(root_spec) {
+            Some(String::from(root_spec))
+        } else {
+            None
+        }
+    } else {
+        ["/dev/sdF0/fs", "/dev/sdN0/fs", "/dev/sdE0/fs"]
+            .into_iter()
+            .find(|p| path_exists(p))
+            .map(String::from)
+    };
+    let Some(fs_dev) = dev else {
+        return false;
+    };
+
+    let gefs_bin = format!("/{cputype}/bin/gefs");
+    if !run_wait(&gefs_bin, &["gefs", "-f", &fs_dev, "-s", "boot"]) {
+        r::eprintln!("boot: gefs failed on {fs_dev}");
+        return false;
+    }
+    let Ok(fd) = r::open(c"#s/boot", mode(Access::ReadWrite)) else {
+        r::eprintln!("boot: cannot open #s/boot");
+        return false;
+    };
+    let ok = r::mount(fd, None, c"/", BindFlags::CREATE, c"").is_ok();
+    let _ = r::close(fd);
+    if ok {
+        let _ = r::chdir(c"/");
+        r::println!("boot: mounted gefs root from {fs_dev}");
+        true
+    } else {
+        r::eprintln!("boot: mount #s/boot on / failed");
+        false
+    }
+}
+
 fn run(args: r::Args) -> Result<(), &'static str> {
     opencons();
     bindenvsrv();
@@ -84,6 +164,14 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         }
     }
     let cputype = readfile(c"#e/cputype");
+    if let Some(root_env) = r::getenv(b"root")
+        && let Ok(spec) = core::str::from_utf8(&root_env)
+        && !spec.is_empty()
+        && spec != "archive"
+        && let Ok(cpu) = core::str::from_utf8(&cputype)
+    {
+        let _ = try_mount_gefs_root(cpu.trim(), spec.trim());
+    }
     execinit(&cputype, mflag)
 }
 

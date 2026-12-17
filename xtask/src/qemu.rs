@@ -281,27 +281,43 @@ pub(crate) fn run_test(
     if let Some(t) = input.get(typed) {
         return fail(format!("console never asked for input after {:?}", t.after));
     }
+    check_outcome(arch, expect, ok, panicked, needles, &seen, status).or_else(fail)
+}
+
+fn check_outcome(
+    arch: Arch,
+    expect: &Expect,
+    ok: bool,
+    panicked: bool,
+    needles: &[&str],
+    seen: &[bool],
+    status: std::process::ExitStatus,
+) -> Result<(), String> {
     let want_status = match expect {
-        Expect::Ok(_) if !ok => return fail(format!("QEMU exited ({status}) without {OK_MARKER:?}")),
-        Expect::Halt(_) if !ok => return fail(format!("QEMU exited ({status}) without {HALT_MARKER:?}")),
+        Expect::Ok(_) if !ok => return Err(format!("QEMU exited ({status}) without {OK_MARKER:?}")),
+        Expect::Halt(_) if !ok => return Err(format!("QEMU exited ({status}) without {HALT_MARKER:?}")),
         Expect::Ok(_) | Expect::Halt(_) => {
-            if let Some((n, _)) = needles.iter().zip(&seen).find(|(_, s)| !**s) {
-                return fail(format!("console lacks {n:?}"));
+            if let Some((n, _)) = needles.iter().zip(seen).find(|(_, s)| !**s) {
+                return Err(format!("console lacks {n:?}"));
             }
             arch.success_status()
         }
-        Expect::Panic(_) if !panicked => return fail(format!("QEMU exited ({status}) without {KERNEL_PANIC:?}")),
+        Expect::Panic(_) if !panicked => return Err(format!("QEMU exited ({status}) without {KERNEL_PANIC:?}")),
         Expect::Panic(_) => {
-            if let Some((n, _)) = needles.iter().zip(&seen).find(|(_, s)| !**s) {
-                return fail(format!("panic report lacks {n:?}"));
+            if let Some((n, _)) = needles.iter().zip(seen).find(|(_, s)| !**s) {
+                return Err(format!("panic report lacks {n:?}"));
             }
             arch.failure_status()
         }
     };
-    if status.code() == Some(want_status) {
+    let status_ok = match expect {
+        Expect::Halt(_) => status.code() == Some(0) || status.code() == Some(want_status),
+        _ => status.code() == Some(want_status),
+    };
+    if status_ok {
         Ok(())
     } else {
-        fail(format!("QEMU exited with {status}, expected {want_status}"))
+        Err(format!("QEMU exited with {status}, expected {want_status}"))
     }
 }
 

@@ -154,7 +154,7 @@ I/O, and `qemu-xhci` USB HID keyboard input.
     snapshots (`adm`/`main`/`empty`/`dump`), `adm/{users,ctl,status}`,
     tested via `ninep::client` on host and over `virtio-blk`/`nvme` in
     QEMU.
-14. Persistent root boot (`cmd/boot` discovering Plan R partitions via
+14. ✅ Persistent root boot (`cmd/boot` discovering Plan R partitions via
     `disk/parts` and mounting `gefs` as `/`), `xtask` host `gefs` disk
     image builder, and `/dev/reboot` power-off through AML `_S5`.
 15. P4 exit test & CI gate (`*-real` QEMU profile on amd64 & arm64):

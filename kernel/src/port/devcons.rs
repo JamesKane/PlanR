@@ -241,7 +241,7 @@ fn reboot(buf: &[u8]) -> Result<usize> {
         ["halt"] => {
             crate::port::devmgr::quiesce_all();
             crate::println!("kernel: halt");
-            crate::arch::exit(crate::arch::ExitCode::Success)
+            crate::arch::poweroff()
         }
         ["reboot"] => {
             crate::port::devmgr::quiesce_all();

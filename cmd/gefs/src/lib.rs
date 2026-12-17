@@ -130,6 +130,9 @@ impl<B: BlockIo> Fs for Gefs9p<B> {
     fn create(&mut self, dir: &GefsFile, name: &str, perm: u32, _mode: u8, uname: &str) -> SrvResult<GefsFile> {
         let node = self.fs.create(&dir.node, name, perm, uname).map_err(map_err)?;
         self.dirty = true;
+        if (perm & abi::DMDIR) != 0 {
+            let _ = self.sync_if_dirty();
+        }
         let x = self.fs.stat_node(&node).map_err(map_err)?;
         Ok(GefsFile {
             node,
@@ -173,6 +176,7 @@ impl<B: BlockIo> Fs for Gefs9p<B> {
             .wstat(&f.node, new_name, new_mode, new_len, access_time, mod_time, uname)
             .map_err(map_err)?;
         self.dirty = true;
+        let _ = self.sync_if_dirty();
         Ok(())
     }
 

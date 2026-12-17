@@ -346,6 +346,41 @@ pub(crate) fn halt() -> ! {
     }
 }
 
+/// Powers the machine off via ACPI `\_S5` (`PM1a_CNT` / `PM1b_CNT`), falling
+/// back to QEMU's `isa-debug-exit` and then `hlt`.
+pub(crate) fn poweroff() -> ! {
+    if crate::port::config::halt_on_exit() {
+        crate::println!("kernel: halted (exit=halt); reset or power-cycle to continue");
+        halt();
+    }
+    if let Some(s5) = crate::port::acpi::s5_info() {
+        const SLP_EN: u16 = 1 << 13;
+        crate::println!("acpi: S5 power-off (typa={} typb={})", s5.slp_typa, s5.slp_typb);
+        let write_pm1 = |reg: Option<acpi::Gas>, typ: u8| {
+            let Some(reg) = reg else { return };
+            let val = (u16::from(typ) << 10) | SLP_EN;
+            match reg.space {
+                AddressSpace::SystemIo => {
+                    if let Ok(port) = u16::try_from(reg.address) {
+                        outw(port, val);
+                    }
+                }
+                AddressSpace::SystemMemory => {
+                    if let Some(va) = mm::map_phys(reg.address, 2, MapKind::Device) {
+                        // SAFETY: FADT PM1 control register mapped as device MMIO.
+                        unsafe { (va as *mut u16).write_volatile(val) };
+                    }
+                }
+                _ => {}
+            }
+        };
+        write_pm1(s5.pm1a, s5.slp_typa);
+        write_pm1(s5.pm1b, s5.slp_typb);
+        crate::port::clock::spin_until(|| false, 100_000_000);
+    }
+    exit(ExitCode::Success)
+}
+
 /// QEMU's `isa-debug-exit` device (port 0xf4) makes QEMU exit with status
 /// `(value << 1) | 1`: 99 for success, 97 for failure. On real hardware the
 /// write goes nowhere and we halt.
@@ -410,6 +445,11 @@ pub(crate) fn inb(port: u16) -> u8 {
 pub(crate) fn outb(port: u16, v: u8) {
     // SAFETY: port I/O to a device the caller owns.
     unsafe { asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack)) };
+}
+
+pub(crate) fn outw(port: u16, v: u16) {
+    // SAFETY: port I/O to a device the caller owns.
+    unsafe { asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack)) };
 }
 
 /// Allocates a free IDT vector for PCI MSI/MSI-X targeting the boot CPU's
