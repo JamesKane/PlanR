@@ -41,6 +41,14 @@ check '#r' test -e '#r/rtc'
 ramfs
 check /tmp eval '>/tmp/test-run echo started && ~ `{cat /tmp/test-run} started && rm /tmp/test-run'
 check /dev/sd eval 'disk/parts /dev/sdF0 && test -e /dev/sdF0/esp && disk/gpt /dev/sdF0/data | grep -s esp'
+fn checkusb {
+	usb/kb -t || return fail
+	if(test -e /dev/usb/ep1.0)
+		usb/usbd -l | grep -s 03/01/01
+	if not
+		status=''
+}
+check /dev/usb checkusb
 
 # The programs: what each is run as, and the status it should exit
 # with after its name and pid: '' for a normal exit, trap for a trap.

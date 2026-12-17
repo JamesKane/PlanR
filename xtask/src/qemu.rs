@@ -43,6 +43,7 @@ pub(crate) struct Typed {
 pub(crate) const CPUS: u32 = 4;
 
 /// The virtual machine beyond the profile.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Machine {
     pub(crate) cpus: u32,
@@ -52,6 +53,8 @@ pub(crate) struct Machine {
     pub(crate) nvme: bool,
     /// Attach a secondary scratch AHCI SATA disk (`sdE0`).
     pub(crate) ahci: bool,
+    /// Attach a `qemu-xhci` host controller with a `usb-kbd` HID keyboard.
+    pub(crate) xhci: bool,
 }
 
 fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Command, String> {
@@ -106,6 +109,10 @@ fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Comm
             }
         }
     }
+    if m.xhci {
+        c.args(["-device", "qemu-xhci,id=xhci0"]);
+        c.args(["-device", "usb-kbd,bus=xhci0.0"]);
+    }
     if !m.reboot {
         c.arg("-no-reboot");
     }
@@ -118,6 +125,7 @@ pub(crate) fn run_interactive(arch: Arch, img: &Path, gui: bool) -> Result<(), S
         reboot: true,
         nvme: false,
         ahci: false,
+        xhci: false,
     };
     let mut c = command(arch, &arch.profiles()[0], img, m)?;
     // mon:stdio multiplexes the monitor onto the console: Ctrl-A X quits.

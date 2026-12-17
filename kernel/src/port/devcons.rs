@@ -35,6 +35,7 @@ const FILES: &[(&str, u64, u64, u32)] = &[
     ("cons", 1, 0, 0o660),
     ("consctl", 11, 0, 0o220),
     ("drivers", 2, 0, 0o444),
+    ("kbin", 13, 0, 0o220),
     ("null", 3, 0, 0o666),
     ("osversion", 4, 0, 0o444),
     ("pid", 5, 12, 0o444),
@@ -57,6 +58,7 @@ const QUSER: u64 = 9;
 const QZERO: u64 = 10;
 const QCONSCTL: u64 = 11;
 const QREBOOT: u64 = 12;
+const QKBIN: u64 = 13;
 
 /// The longest `sysname` buffer in 9front (`devcons.c`: `char tmp[256]`).
 const SYSNAME_MAX: usize = 256;
@@ -198,6 +200,20 @@ impl Dev for Cons {
             }
             QCONSCTL => {
                 consctl(buf)?;
+                Ok(buf.len())
+            }
+            QKBIN => {
+                {
+                    let mut raw = RAW.lock();
+                    for &b in buf {
+                        if raw.len < RAW_MAX {
+                            let idx = (raw.start + raw.len) % RAW_MAX;
+                            raw.buf[idx] = b;
+                            raw.len += 1;
+                        }
+                    }
+                }
+                RAW_READY.wakeup();
                 Ok(buf.len())
             }
             QNULL => Ok(buf.len()),

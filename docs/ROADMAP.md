@@ -142,7 +142,7 @@ I/O, and `qemu-xhci` USB HID keyboard input.
    and detach/rebind under I/O.
 9. ✅ AHCI driver (`sdE`) + `lib/gpt` (shared with `xtask`) + `disk/parts`
    and `disk/gpt`.
-10. xHCI host controller (`#u/usb/epN.M`, attaching via PCIe and ACPI
+10. ✅ xHCI host controller (`#u/usb/epN.M`, attaching via PCIe and ACPI
     `PNP0D10`) + user-space `usb/usbd` & `usb/kb` HID keyboard, tested
     with QEMU `qemu-xhci` + `usb-kbd`.
 11. `lib/fat` (read/write FAT32 shared with `xtask`, verified with

@@ -233,6 +233,8 @@ const USER_PROGRAMS: &[(&str, &[&str])] = &[
             "tr",
             "uniq",
             "unmount",
+            "usbd",
+            "usbkb",
             "wc",
             "xd",
         ],
@@ -256,6 +258,8 @@ fn archive_path(arch: Arch, bin: &str) -> String {
         "newns" => format!("{arch}/bin/auth/newns"),
         "diskparts" => format!("{arch}/bin/disk/parts"),
         "diskgpt" => format!("{arch}/bin/disk/gpt"),
+        "usbd" => format!("{arch}/bin/usb/usbd"),
+        "usbkb" => format!("{arch}/bin/usb/kb"),
         _ => format!("{arch}/bin/{bin}"),
     }
 }
@@ -384,6 +388,7 @@ const FOUR_CPUS: qemu::Machine = qemu::Machine {
     reboot: false,
     nvme: false,
     ahci: false,
+    xhci: false,
 };
 
 const FOUR_CPUS_STORAGE: qemu::Machine = qemu::Machine {
@@ -391,6 +396,7 @@ const FOUR_CPUS_STORAGE: qemu::Machine = qemu::Machine {
     reboot: false,
     nvme: true,
     ahci: true,
+    xhci: true,
 };
 
 /// What the kernel prints when init, having run every test program,
@@ -495,6 +501,7 @@ const BOOT_TESTS: &[BootTest] = &[
             INIT_OK,
             "sd: nvme read, write, flush, and reset: ok",
             "sd: ahci read, write, flush, and reset: ok",
+            "usb: xhci enumerates HID keyboard: ok",
         ]),
         every_profile: true,
         only: None,
@@ -536,6 +543,7 @@ const BOOT_TESTS: &[BootTest] = &[
             reboot: false,
             nvme: false,
             ahci: false,
+            xhci: false,
         },
         input: &[],
     },
@@ -610,6 +618,7 @@ const BOOT_TESTS: &[BootTest] = &[
             reboot: false,
             nvme: false,
             ahci: false,
+            xhci: false,
         },
         input: &[],
     },
@@ -641,6 +650,7 @@ const BOOT_TESTS: &[BootTest] = &[
             reboot: true,
             nvme: false,
             ahci: false,
+            xhci: false,
         },
         input: &[],
     },

@@ -19,7 +19,9 @@ use abi::{Access, DMMOUNT, Dir, OpenFlags, OpenMode, QTMOUNT, Qid};
 
 use crate::port::chan::{Chan, Walkqid};
 use crate::port::error::{ENONEXIST, ENOTDIR, EPERM, ESHORT, Result};
-use crate::port::{devarch, devcons, devdup, devenv, devmnt, devpipe, devpnp, devproc, devroot, devrtc, devsd, devsrv};
+use crate::port::{
+    devarch, devcons, devdup, devenv, devmnt, devpipe, devpnp, devproc, devroot, devrtc, devsd, devsrv, devusb,
+};
 
 /// The host owner, who owns everything until there are other users.
 pub(crate) const EVE: &str = "eve";
@@ -68,7 +70,7 @@ pub(crate) trait Dev: Sync {
 }
 
 /// Every device, in the order `#c/drivers` lists them.
-pub(crate) fn all() -> [&'static dyn Dev; 12] {
+pub(crate) fn all() -> [&'static dyn Dev; 13] {
     [
         &devroot::ROOT,
         &devcons::CONS,
@@ -82,6 +84,7 @@ pub(crate) fn all() -> [&'static dyn Dev; 12] {
         &devarch::ARCH,
         &devpnp::PNP,
         &devsd::SD,
+        &devusb::USB,
     ]
 }
 

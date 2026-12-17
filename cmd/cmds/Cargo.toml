@@ -238,3 +238,15 @@ name = "diskgpt"
 path = "src/bin/diskgpt.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "usbd"
+path = "src/bin/usbd.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "usbkb"
+path = "src/bin/usbkb.rs"
+test = false
+bench = false

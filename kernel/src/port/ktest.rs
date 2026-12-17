@@ -5,7 +5,7 @@
 //! `cargo xtask test` reads the console.
 
 use crate::arch;
-use crate::drivers::{ahci, nvme, virtio_blk};
+use crate::drivers::{ahci, nvme, virtio_blk, xhci};
 use crate::port::{
     acpi, chan, clock, console, cpu, devmgr, dma, exec, heap, intr, mm, mmu, pci, proc, qlock, syscall, trap, uaccess,
 };
@@ -104,6 +104,10 @@ const TESTS: &[(&str, TestFn)] = &[
     (
         "sd: ahci read, write, flush, and reset",
         ahci::ktests::ahci_rw_flush_and_reset,
+    ),
+    (
+        "usb: xhci enumerates HID keyboard",
+        xhci::ktests::xhci_enumerates_usb_kbd,
     ),
     ("exec: programs' memory is freed", exec::ktests::memory_freed),
     ("heap: collections allocate", heap::ktests::collections_work),

@@ -10,3 +10,4 @@ pub(crate) mod pl011;
 pub(crate) mod uart16550;
 pub(crate) mod virtio_blk;
 pub(crate) mod virtio_pci;
+pub(crate) mod xhci;
