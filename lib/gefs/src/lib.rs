@@ -8,12 +8,14 @@ extern crate alloc;
 
 pub mod arena;
 pub mod format;
+pub mod fs;
 pub mod hash;
 pub mod io;
 pub mod store;
 pub mod tree;
 
 pub use format::{BLKSZ, BLKSZ_U64, Bptr, LMUT, Msg, ODELETE, OINSERT, OWSTAT, Superblock, TreeMeta, Xdir};
+pub use fs::{GefsFs, NodeKind, UserTable};
 pub use io::{BlockIo, GefsError, MemBlockIo};
 pub use store::{CheckReport, GefsStore};
 

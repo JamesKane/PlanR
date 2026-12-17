@@ -1,0 +1,29 @@
+[package]
+name = "gefs_cmd"
+description = "Plan R gefs 9P2000 file server (9front-compatible CoW B-epsilon fs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+autobins = false
+
+[lib]
+bench = false
+
+[[bin]]
+name = "gefs"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../../lib/abi" }
+gefs = { path = "../../lib/gefs" }
+ninep = { path = "../../lib/9p", features = ["server"] }
+r = { path = "../../lib/r" }
+
+[dev-dependencies]
+ninep = { path = "../../lib/9p", features = ["server", "client"] }
+
+[lints]
+workspace = true

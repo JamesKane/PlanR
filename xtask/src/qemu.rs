@@ -85,7 +85,7 @@ fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Comm
     if m.nvme {
         let nvme_img = dir.join("nvme-scratch.img");
         let f = std::fs::File::create(&nvme_img).map_err(|e| format!("creating {}: {e}", nvme_img.display()))?;
-        f.set_len(4 << 20)
+        f.set_len(8 << 20)
             .map_err(|e| format!("sizing {}: {e}", nvme_img.display()))?;
         c.arg("-drive")
             .arg(format!("if=none,id=nvme0,format=raw,file={}", nvme_img.display()));

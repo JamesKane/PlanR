@@ -150,7 +150,7 @@ I/O, and `qemu-xhci` USB HID keyboard input.
 12. ✅ `gefs` core storage engine (`lib/gefs`): 16 KiB blocks, MetroHash64,
     dual superblocks, arenas & allocation logs, CoW B-epsilon tree,
     `ream`, and `check`; host-tested, fuzzed, and crash-recovery tested.
-13. `gefs` snapshots, users & 9P2000 server (`cmd/gefs`): deadlists, O(1)
+13. ✅ `gefs` snapshots, users & 9P2000 server (`cmd/gefs`): deadlists, O(1)
     snapshots (`adm`/`main`/`empty`/`dump`), `adm/{users,ctl,status}`,
     tested via `ninep::client` on host and over `virtio-blk`/`nvme` in
     QEMU.

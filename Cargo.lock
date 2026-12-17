@@ -93,6 +93,16 @@ name = "gefs"
 version = "0.1.0"
 
 [[package]]
+name = "gefs_cmd"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "gefs",
+ "ninep",
+ "r",
+]
+
+[[package]]
 name = "gpt"
 version = "0.1.0"
 dependencies = [

@@ -54,6 +54,32 @@ fn checkdos {
 	}
 }
 check dossrv checkdos
+fn checkgefs {
+	if(! test -e /dev/sdN0/data)
+		status=''
+	if not {
+		echo rw >/dev/sdN0/ctl
+		mkdir -p /tmp/gefs /tmp/gadm /tmp/gdump
+		rm -f /srv/tgefs
+		ok=()
+		if(gefs -r -f /dev/sdN0/data >/dev/null && gefs -c -f /dev/sdN0/data >/dev/null && gefs -f /dev/sdN0/data -m /tmp/gefs -s tgefs){
+			if(mount -c /srv/tgefs /tmp/gadm adm && mount /srv/tgefs /tmp/gdump dump){
+				if(echo first-ver >/tmp/gefs/hello.txt && echo snap main s1 >/tmp/gadm/ctl && echo second-ver >/tmp/gefs/hello.txt && echo sync >/tmp/gadm/ctl){
+					if(~ `{cat /tmp/gefs/hello.txt} second-ver && ~ `{cat /tmp/gdump/s1/hello.txt} first-ver)
+						ok=1
+				}
+				unmount /tmp/gdump
+				unmount /tmp/gadm
+			}
+			unmount /tmp/gefs
+			rm -f /srv/tgefs
+			if(~ $#ok 1 && ! gefs -c -f /dev/sdN0/data >/dev/null)
+				ok=()
+		}
+		~ $#ok 1
+	}
+}
+check gefs checkgefs
 fn checkusb {
 	if(! usb/kb -t)
 		status=usbkb
