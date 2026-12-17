@@ -5,7 +5,7 @@
 //! `cargo xtask test` reads the console.
 
 use crate::arch;
-use crate::port::{chan, clock, console, cpu, exec, heap, intr, mm, mmu, proc, qlock, syscall, trap, uaccess};
+use crate::port::{chan, clock, console, cpu, devmgr, exec, heap, intr, mm, mmu, proc, qlock, syscall, trap, uaccess};
 use crate::println;
 
 /// Why a test did not pass.
@@ -74,6 +74,10 @@ const TESTS: &[(&str, TestFn)] = &[
     ),
     ("chan: names clean as cleanname cleans them", chan::ktests::names_clean),
     ("chan: errors name the file", chan::ktests::errors_name_files),
+    (
+        "devmgr: lifecycle, gate revocation, and reattach",
+        devmgr::ktests::lifecycle_and_gate,
+    ),
     ("exec: programs' memory is freed", exec::ktests::memory_freed),
     ("heap: collections allocate", heap::ktests::collections_work),
     ("heap: empty slabs return", heap::ktests::slabs_return),

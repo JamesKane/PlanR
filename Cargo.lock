@@ -99,6 +99,7 @@ dependencies = [
  "acpi",
  "bootarc",
  "bootinfo",
+ "devtree",
  "elf",
  "fbtext",
  "frames",
@@ -106,6 +107,7 @@ dependencies = [
  "ksyms",
  "logring",
  "ninep",
+ "regs",
 ]
 
 [[package]]

@@ -126,7 +126,7 @@ I/O, and `qemu-xhci` USB HID keyboard input.
    `_PRT`/`_INI`/`_OSC`/power resources/`_S5`/PCC regions, host-tested on
    all 4 sets in `oracle/acpi-corpus` (including Ryzen's 15 SSDTs and
    Orange Pi's DSDT) and fuzzed.
-4. Kernel device manager (`DeviceRef`, `Binding`, `Gate`, context tokens,
+4. ✅ Kernel device manager (`DeviceRef`, `Binding`, `Gate`, context tokens,
    grant ledger, verifier mode, detach/reset/rebind), `#$` device tree
    fs, early-device adoption, and reverse-topological `quiesce`.
 5. IRQ domains (amd64 MSI/MSI-X + IOAPIC `_PRT`; arm64 GICv3 ITS + LPIs

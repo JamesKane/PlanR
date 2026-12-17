@@ -14,9 +14,10 @@ bench = false
 
 [dependencies]
 abi = { path = "../lib/abi" }
-acpi = { path = "../lib/acpi" }
+acpi = { path = "../lib/acpi", features = ["aml"] }
 bootarc = { path = "../lib/bootarc" }
 bootinfo = { path = "../lib/bootinfo" }
+devtree = { path = "../lib/devtree" }
 elf = { path = "../lib/elf" }
 fbtext = { path = "../lib/fbtext" }
 frames = { path = "../lib/frames" }
@@ -24,6 +25,7 @@ heap = { path = "../lib/heap" }
 ksyms = { path = "../lib/ksyms" }
 logring = { path = "../lib/logring" }
 ninep = { path = "../lib/9p" }
+regs = { path = "../lib/regs" }
 
 [lints]
 workspace = true

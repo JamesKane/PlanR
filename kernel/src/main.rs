@@ -20,7 +20,7 @@ use bootinfo::{BootInfo, EntryLevel, RegionKind};
 use port::config::{self, Config, TestMode};
 use port::console::{self, ConsoleSource};
 use port::early::{self, Stage};
-use port::{acpi, clock, cpu, devcons, devroot, devrtc, exec, intr, ktest, mm, timer, trap};
+use port::{acpi, clock, cpu, devcons, devmgr, devroot, devrtc, exec, intr, ktest, mm, timer, trap};
 
 /// Marker lines `cargo xtask test` scans the serial log for.
 const OK_MARKER: &str = "kernel: ok";
@@ -57,6 +57,7 @@ extern "C" fn kmain(info: &'static BootInfo) -> ! {
 }
 
 /// The rest of the boot CPU's start-up, on a kernel stack.
+#[allow(clippy::too_many_lines)]
 extern "C" fn boot_main(info: usize) -> ! {
     // SAFETY: `kmain` passed the address of its `&'static BootInfo`.
     let info: &'static BootInfo = unsafe { &*(info as *const BootInfo) };
@@ -127,6 +128,12 @@ extern "C" fn boot_main(info: usize) -> ! {
         Err(e) => println!("intr: {e}; continuing without interrupts"),
     }
     devrtc::init(info.boot_time);
+    let cons_kind = match source {
+        ConsoleSource::Spcr(_) => "spcr-uart",
+        ConsoleSource::Dbg2(_) => "dbg2-uart",
+        ConsoleSource::Default(_) => "default-uart",
+    };
+    devmgr::init(arch::NAME, cons_kind);
     if interrupts.is_ok() {
         devcons::start_input();
     }

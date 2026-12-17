@@ -223,10 +223,14 @@ fn reboot(buf: &[u8]) -> Result<usize> {
     let words: alloc::vec::Vec<&str> = text.split_ascii_whitespace().collect();
     match words.as_slice() {
         ["halt"] => {
+            crate::port::devmgr::quiesce_all();
             crate::println!("kernel: halt");
             crate::arch::exit(crate::arch::ExitCode::Success)
         }
-        ["reboot"] => crate::arch::reset(None),
+        ["reboot"] => {
+            crate::port::devmgr::quiesce_all();
+            crate::arch::reset(None)
+        }
         ["reboot", ..] => Err("reboot into another kernel is not yet supported".into()),
         ["panic", ..] => panic!("/dev/reboot"),
         _ => Err(EBADCTL.into()),
