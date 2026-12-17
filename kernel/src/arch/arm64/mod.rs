@@ -350,3 +350,42 @@ pub(crate) fn inb(_port: u16) -> u8 {
 }
 
 pub(crate) fn outb(_port: u16, _v: u8) {}
+
+/// Allocates one MSI/MSI-X LPI through the `GICv3` ITS.
+pub(crate) fn alloc_msi(dev_id: u32, event_id: u32) -> crate::port::error::Result<crate::port::irq::MsiTarget> {
+    gic::its_alloc_msi(dev_id, event_id)
+}
+
+/// Enables a GIC SPI for `gsi` and returns its interrupt ID.
+pub(crate) fn enable_gsi(gsi: u32, level: bool, _active_low: bool) -> crate::port::error::Result<usize> {
+    if !gic::is_spi(gsi) {
+        return Err("GSI is not a valid GIC SPI".into());
+    }
+    gic::enable_spi_mode(gsi, level);
+    Ok(gsi as usize)
+}
+
+/// Disables a GIC SPI.
+pub(crate) fn disable_gsi(gsi: u32) {
+    if gic::is_spi(gsi) {
+        gic::disable_spi(gsi);
+    }
+}
+
+/// Cleans and invalidates CPU data cache lines for DMA output on arm64.
+pub(crate) fn dma_clean_range(virt: u64, len: usize) {
+    let mut addr = virt & !63;
+    let end = virt.saturating_add(len as u64);
+    while addr < end {
+        // SAFETY: cleans & invalidates one cache line to Point of Coherency.
+        unsafe { asm!("dc civac, {}", in(reg) addr, options(nostack)) };
+        addr += 64;
+    }
+    // SAFETY: ensures cache maintenance completes before device DMA starts.
+    unsafe { asm!("dsb sy", options(nostack)) };
+}
+
+/// Invalidates CPU data cache lines before reading DMA input on arm64.
+pub(crate) fn dma_invalidate_range(virt: u64, len: usize) {
+    dma_clean_range(virt, len);
+}

@@ -7,13 +7,16 @@
 //! portable code sees: SGIs 0-15, PPIs 16-31, SPIs 32-1019. LPIs (and the
 //! ITS) come with `PCIe` MSI.
 
+use alloc::collections::BTreeMap;
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use acpi::{Madt, MadtEntry};
+use bootinfo::phys_to_virt;
 
 use crate::port::cpu::{self, MAXCPU};
 use crate::port::intr;
+use crate::port::lock::SpinLock;
 use crate::port::mm::{self, MapKind};
 use crate::println;
 
@@ -229,6 +232,7 @@ pub(crate) fn init(madt: &Madt<'_>) -> Result<(), &'static str> {
         lines - 32,
         packed_affinity(me)
     );
+    init_its(madt);
     Ok(())
 }
 
@@ -350,6 +354,262 @@ pub(crate) fn is_spi(id: u32) -> bool {
 /// routed to the boot CPU.
 pub(crate) fn enable_spi(id: u32) {
     wr32(gicd() + GICD_ISENABLER + u64::from(id / 32) * 4, 1 << (id % 32));
+}
+
+/// Configures trigger mode and enables SPI `id`.
+pub(crate) fn enable_spi_mode(id: u32, level: bool) {
+    let reg = gicd() + GICD_ICFGR + u64::from(id / 16) * 4;
+    let shift = (id % 16) * 2 + 1;
+    let cur = rd32(reg);
+    let next = if level { cur & !(1 << shift) } else { cur | (1 << shift) };
+    wr32(reg, next);
+    enable_spi(id);
+}
+
+/// Disables SPI `id`.
+pub(crate) fn disable_spi(id: u32) {
+    wr32(gicd() + GICD_ICENABLER + u64::from(id / 32) * 4, 1 << (id % 32));
+}
+
+// --- GICv3 ITS (Interrupt Translation Service) for PCIe MSI/MSI-X ---
+
+const GITS_CTLR: u64 = 0x0000;
+const GITS_TYPER: u64 = 0x0008;
+const GITS_CBASER: u64 = 0x0080;
+const GITS_CWRITER: u64 = 0x0088;
+const GITS_CREADR: u64 = 0x0090;
+const GITS_BASER: u64 = 0x0100;
+const GITS_TRANSLATER_OFF: u64 = 0x1_0040;
+const GITS_BYTES: u64 = 0x2_0000;
+
+const GICR_CTLR: u64 = 0x0000;
+const GICR_PROPBASER: u64 = 0x0070;
+const GICR_PENDBASER: u64 = 0x0078;
+
+const ITS_CMD_SIZE: usize = 32;
+const ITS_QUEUE_PAGES: usize = 16; // 64 KiB command queue (order 4)
+const ITS_QUEUE_BYTES: usize = ITS_QUEUE_PAGES * 4096;
+
+struct ItsState {
+    phys: u64,
+    va: u64,
+    cmd_va: u64,
+    cmd_write: usize,
+    rd_target: u64,
+    next_lpi: u32,
+    itts: BTreeMap<u32, u64>,
+}
+
+static ITS: SpinLock<Option<ItsState>> = SpinLock::new(None);
+
+fn dsb_sy() {
+    // SAFETY: data synchronization barrier.
+    unsafe { asm!("dsb sy", options(nostack)) };
+}
+
+fn clean_dcache(va: u64, len: usize) {
+    let mut addr = va & !63;
+    let end = va.saturating_add(len as u64);
+    while addr < end {
+        // SAFETY: cleans and invalidates one cache line by VA to PoC.
+        unsafe { asm!("dc civac, {}", in(reg) addr, options(nostack)) };
+        addr += 64;
+    }
+    dsb_sy();
+}
+
+impl ItsState {
+    fn submit(&mut self, words: [u64; 4]) {
+        let slot = (self.cmd_va + self.cmd_write as u64) as *mut u64;
+        for (i, &w) in words.iter().enumerate() {
+            // SAFETY: `cmd_va` is our 64 KiB aligned ITS command queue.
+            unsafe { slot.add(i).write_volatile(w) };
+        }
+        clean_dcache(self.cmd_va + self.cmd_write as u64, ITS_CMD_SIZE);
+        self.cmd_write = (self.cmd_write + ITS_CMD_SIZE) % ITS_QUEUE_BYTES;
+        wr64(self.va + GITS_CWRITER, self.cmd_write as u64);
+        dsb_sy();
+        for _ in 0..1_000_000 {
+            #[allow(clippy::cast_possible_truncation)]
+            if (rd64(self.va + GITS_CREADR) as usize & (ITS_QUEUE_BYTES - 1)) == self.cmd_write {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn cmd_sync(&mut self) {
+        self.submit([0x05, 0, self.rd_target, 0]);
+    }
+
+    fn cmd_mapc(&mut self, icid: u16) {
+        let valid = 1u64 << 63;
+        self.submit([0x09, 0, valid | self.rd_target | u64::from(icid), 0]);
+    }
+
+    fn cmd_invall(&mut self, icid: u16) {
+        self.submit([0x0d, 0, u64::from(icid), 0]);
+    }
+
+    fn cmd_mapd(&mut self, dev_id: u32, itt_phys: u64, size_bits: u8) {
+        let valid = 1u64 << 63;
+        self.submit([
+            0x08 | (u64::from(dev_id) << 32),
+            u64::from(size_bits),
+            valid | (itt_phys & !0xff),
+            0,
+        ]);
+    }
+
+    fn cmd_mapti(&mut self, dev_id: u32, event_id: u32, lpi: u32, icid: u16) {
+        self.submit([
+            0x0a | (u64::from(dev_id) << 32),
+            u64::from(event_id) | (u64::from(lpi) << 32),
+            u64::from(icid),
+            0,
+        ]);
+    }
+
+    fn cmd_inv(&mut self, dev_id: u32, event_id: u32) {
+        self.submit([0x0c | (u64::from(dev_id) << 32), u64::from(event_id), 0, 0]);
+    }
+}
+
+fn init_its(madt: &Madt<'_>) {
+    let Some(its_phys) = madt.entries().find_map(|e| match e {
+        MadtEntry::GicIts { base, .. } => Some(base),
+        _ => None,
+    }) else {
+        return;
+    };
+    let Some(va) = mm::map_phys(its_phys, GITS_BYTES, MapKind::Device) else {
+        return;
+    };
+
+    // Disable ITS while programming base registers.
+    wr32(va + GITS_CTLR, 0);
+    let typer = rd64(va + GITS_TYPER);
+    let pta = (typer & (1 << 19)) != 0;
+
+    // 1. Set up LPI property & pending tables on boot CPU's redistributor.
+    let Some(prop_phys) = mm::alloc_frames(2) else {
+        return;
+    }; // 16 KiB
+    let Some(pend_phys) = mm::alloc_frames(4) else {
+        return;
+    }; // 64 KiB
+    let prop_va = phys_to_virt(prop_phys);
+    // Enable all LPIs at PRIORITY (bit 0 = enable, bits 7:2 = priority).
+    // SAFETY: `prop_va` is our 16 KiB frame allocation.
+    unsafe { core::ptr::write_bytes(prop_va as *mut u8, (PRIORITY & !3) | 1, 16 * 1024) };
+    clean_dcache(prop_va, 16 * 1024);
+    clean_dcache(phys_to_virt(pend_phys), 64 * 1024);
+
+    let r = gicr();
+    let cache_attr: u64 = (1 << 10) | (7 << 7); // InnerShareable | RaWaWb
+    wr64(
+        r + GICR_PROPBASER,
+        (prop_phys & 0x000f_ffff_ffff_f000) | cache_attr | 0x0d,
+    );
+    wr64(
+        r + GICR_PENDBASER,
+        (pend_phys & 0x000f_ffff_ffff_0000) | cache_attr | (1 << 62),
+    );
+    wr32(r + GICR_CTLR, rd32(r + GICR_CTLR) | 1); // EnableLPIs
+    dsb_sy();
+
+    // Compute redistributor target for MAPC/SYNC (either physical address or
+    // processor number from GICR_TYPER[23:8]).
+    let rd_target = if pta {
+        let rd_phys = madt
+            .entries()
+            .find_map(|e| match e {
+                MadtEntry::Gicr { base, .. } => Some(base),
+                _ => None,
+            })
+            .unwrap_or(0);
+        rd_phys & 0x000f_ffff_ffff_0000
+    } else {
+        let proc_num = (rd64(r + GICR_TYPER) >> 8) & 0xffff;
+        proc_num << 16
+    };
+
+    // 2. Allocate flat Device and Collection tables in GITS_BASER[0..8].
+    for i in 0..8u64 {
+        let reg = va + GITS_BASER + i * 8;
+        let baser = rd64(reg);
+        let ty = (baser >> 56) & 0x7;
+        if ty != 1 && ty != 4 {
+            continue;
+        }
+        // Allocate 64 KiB (16 x 4 KiB pages) flat table.
+        let Some(tbl_phys) = mm::alloc_frames(4) else {
+            return;
+        };
+        clean_dcache(phys_to_virt(tbl_phys), 64 * 1024);
+        // Valid(63) | RaWaWb(61:59=7) | InnerShareable(11:10=1) | PageSize=4K(9:8=0) | Pages-1=15
+        let val = (1u64 << 63) | (7u64 << 59) | (1u64 << 10) | (tbl_phys & 0x0000_ffff_ffff_f000) | 0x0f;
+        wr64(reg, val);
+    }
+
+    // 3. Allocate 64 KiB command queue in GITS_CBASER.
+    let Some(cmd_phys) = mm::alloc_frames(4) else {
+        return;
+    };
+    let cmd_va = phys_to_virt(cmd_phys);
+    clean_dcache(cmd_va, ITS_QUEUE_BYTES);
+    let cbaser = (1u64 << 63) | (7u64 << 59) | (1u64 << 10) | (cmd_phys & 0x0000_ffff_ffff_f000) | 0x0f;
+    wr64(va + GITS_CBASER, cbaser);
+    wr64(va + GITS_CWRITER, 0);
+    wr32(va + GITS_CTLR, 1);
+    dsb_sy();
+
+    let mut state = ItsState {
+        phys: its_phys,
+        va,
+        cmd_va,
+        cmd_write: 0,
+        rd_target,
+        next_lpi: 8192,
+        itts: BTreeMap::new(),
+    };
+    state.cmd_mapc(0);
+    state.cmd_invall(0);
+    state.cmd_sync();
+    *ITS.lock() = Some(state);
+    println!("gic: ITS at {its_phys:#x} ready (LPIs 8192..8448)");
+}
+
+/// Allocates one LPI via the `GICv3` ITS for requester `dev_id` and `event_id`.
+pub(crate) fn its_alloc_msi(dev_id: u32, event_id: u32) -> crate::port::error::Result<crate::port::irq::MsiTarget> {
+    let mut guard = ITS.lock();
+    let Some(its) = guard.as_mut() else {
+        return Err("no GICv3 ITS available".into());
+    };
+    let mut lpi = its.next_lpi;
+    while !intr::is_free(lpi as usize) {
+        lpi += 1;
+        if lpi as usize >= intr::LPI_BASE + intr::LPI_COUNT {
+            return Err("no free LPI vectors".into());
+        }
+    }
+    its.next_lpi = lpi + 1;
+
+    if !its.itts.contains_key(&dev_id) {
+        let itt_phys = mm::alloc_frame().ok_or("out of memory for ITT")?;
+        clean_dcache(phys_to_virt(itt_phys), 4096);
+        its.cmd_mapd(dev_id, itt_phys, 7); // up to 256 events per device
+        its.itts.insert(dev_id, itt_phys);
+    }
+    its.cmd_mapti(dev_id, event_id, lpi, 0);
+    its.cmd_inv(dev_id, event_id);
+    its.cmd_sync();
+
+    Ok(crate::port::irq::MsiTarget {
+        addr: its.phys + GITS_TRANSLATER_OFF,
+        data: event_id,
+        vector: lpi as usize,
+    })
 }
 
 /// Sends SGI `id` to this CPU.

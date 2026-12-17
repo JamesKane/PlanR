@@ -411,3 +411,46 @@ pub(crate) fn outb(port: u16, v: u8) {
     // SAFETY: port I/O to a device the caller owns.
     unsafe { asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack)) };
 }
+
+/// Allocates a free IDT vector for PCI MSI/MSI-X targeting the boot CPU's
+/// local APIC.
+pub(crate) fn alloc_msi(_dev_id: u32, _event_id: u32) -> crate::port::error::Result<crate::port::irq::MsiTarget> {
+    for vec in 0x50usize..usize::from(TIMER_VECTOR) {
+        if intr::is_free(vec) {
+            let dest = apic::id() & 0xff;
+            #[allow(clippy::cast_possible_truncation)]
+            return Ok(crate::port::irq::MsiTarget {
+                addr: 0xfee0_0000 | (u64::from(dest) << 12),
+                data: vec as u32,
+                vector: vec,
+            });
+        }
+    }
+    Err("no free MSI vectors".into())
+}
+
+/// Routes GSI `gsi` through the I/O APIC to the boot CPU and returns its IDT
+/// vector.
+pub(crate) fn enable_gsi(gsi: u32, level: bool, active_low: bool) -> crate::port::error::Result<usize> {
+    let pol = if active_low { Polarity::Low } else { Polarity::High };
+    let trig = if level { Trigger::Level } else { Trigger::Edge };
+    let vec = ioapic::route(gsi, pol, trig, apic::id())?;
+    Ok(usize::from(vec))
+}
+
+/// Masks GSI `gsi` in the I/O APIC.
+pub(crate) fn disable_gsi(gsi: u32) {
+    ioapic::mask(gsi);
+}
+
+/// x86-64 DMA is cache-coherent; issue a store/memory fence.
+pub(crate) fn dma_clean_range(_virt: u64, _len: usize) {
+    // SAFETY: memory fence only.
+    unsafe { asm!("sfence", options(nostack, preserves_flags)) };
+}
+
+/// x86-64 DMA is cache-coherent; issue a load/memory fence.
+pub(crate) fn dma_invalidate_range(_virt: u64, _len: usize) {
+    // SAFETY: memory fence only.
+    unsafe { asm!("lfence", options(nostack, preserves_flags)) };
+}

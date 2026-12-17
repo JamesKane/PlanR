@@ -129,7 +129,7 @@ I/O, and `qemu-xhci` USB HID keyboard input.
 4. ✅ Kernel device manager (`DeviceRef`, `Binding`, `Gate`, context tokens,
    grant ledger, verifier mode, detach/reset/rebind), `#$` device tree
    fs, early-device adoption, and reverse-topological `quiesce`.
-5. IRQ domains (amd64 MSI/MSI-X + IOAPIC `_PRT`; arm64 GICv3 ITS + LPIs
+5. ✅ IRQ domains (amd64 MSI/MSI-X + IOAPIC `_PRT`; arm64 GICv3 ITS + LPIs
    with erratum 2941627 + ACPI GED) and DMA broker (coherent/stream/pool,
    direct + bounce, cache maintenance).
 6. ACPI platform bus and PCIe ECAM bus (`MCFG`, multi-window segments,

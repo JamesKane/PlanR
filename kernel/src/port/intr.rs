@@ -1,32 +1,45 @@
-//! Interrupt dispatch: a handler per vector, and counts for reporting.
+//! Interrupt dispatch: a handler per vector (plain `fn()` or context-carrying
+//! `fn(usize)`), plus counts for reporting and clean unregister on driver
+//! detach.
 //!
-//! What a vector number means is the architecture's business (an IDT
-//! vector on amd64, a GIC interrupt ID on arm64). The architecture code
-//! acknowledges the controller around [`dispatch`].
+//! On arm64, `GICv3` LPI vectors (`8192..8192+256`) live in a separate compact
+//! table alongside `0..NVEC` so `SLOTS` stays small.
 
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch;
 use crate::port::lock::SpinLock;
 
-/// An interrupt handler. Runs with interrupts off.
+/// A plain interrupt handler. Runs with interrupts off.
 pub(crate) type Handler = fn();
+/// A context-carrying interrupt handler for multi-instance drivers.
+pub(crate) type CtxHandler = fn(usize);
+
+/// First `GICv3` LPI interrupt ID and count supported for MSI/MSI-X on arm64.
+pub(crate) const LPI_BASE: usize = 8192;
+pub(crate) const LPI_COUNT: usize = 256;
 
 #[derive(Debug)]
 struct Slot {
-    /// A [`Handler`] as a pointer, or null.
+    /// A [`Handler`] or [`CtxHandler`] function pointer, or null.
     handler: AtomicPtr<()>,
+    /// Context argument; `usize::MAX` marks a plain `fn()` handler.
+    ctx: AtomicUsize,
     count: AtomicU64,
 }
 
 #[allow(clippy::declare_interior_mutable_const)] // only an array initializer
 const EMPTY: Slot = Slot {
     handler: AtomicPtr::new(core::ptr::null_mut()),
+    ctx: AtomicUsize::new(usize::MAX),
     count: AtomicU64::new(0),
 };
 
 static SLOTS: [Slot; arch::NVEC] = [EMPTY; arch::NVEC];
 static NAMES: SpinLock<[&str; arch::NVEC]> = SpinLock::new([""; arch::NVEC]);
+
+static LPI_SLOTS: [Slot; LPI_COUNT] = [EMPTY; LPI_COUNT];
+static LPI_NAMES: SpinLock<[&str; LPI_COUNT]> = SpinLock::new([""; LPI_COUNT]);
 
 /// Why a handler could not be installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,24 +57,104 @@ impl core::fmt::Display for Error {
     }
 }
 
-/// Installs `handler` for `vector`. The caller enables the source.
-pub(crate) fn register(vector: usize, name: &'static str, handler: Handler) -> Result<(), Error> {
-    let slot = SLOTS.get(vector).ok_or(Error::OutOfRange(vector))?;
-    let mut names = NAMES.lock();
-    if !slot.handler.load(Ordering::Relaxed).is_null() {
-        return Err(Error::Busy {
-            vector,
-            owner: names[vector],
-        });
+fn slot_for(vector: usize) -> Option<&'static Slot> {
+    if vector < arch::NVEC {
+        Some(&SLOTS[vector])
+    } else if (LPI_BASE..LPI_BASE + LPI_COUNT).contains(&vector) {
+        Some(&LPI_SLOTS[vector - LPI_BASE])
+    } else {
+        None
     }
-    names[vector] = name;
-    slot.handler.store(handler as *mut (), Ordering::Release);
+}
+
+/// Installs plain `handler` for `vector`. The caller enables the source.
+pub(crate) fn register(vector: usize, name: &'static str, handler: Handler) -> Result<(), Error> {
+    let slot = slot_for(vector).ok_or(Error::OutOfRange(vector))?;
+    if vector < arch::NVEC {
+        let mut names = NAMES.lock();
+        if !slot.handler.load(Ordering::Relaxed).is_null() {
+            return Err(Error::Busy {
+                vector,
+                owner: names[vector],
+            });
+        }
+        names[vector] = name;
+        slot.ctx.store(usize::MAX, Ordering::Relaxed);
+        slot.handler.store(handler as *mut (), Ordering::Release);
+    } else {
+        let idx = vector - LPI_BASE;
+        let mut names = LPI_NAMES.lock();
+        if !slot.handler.load(Ordering::Relaxed).is_null() {
+            return Err(Error::Busy {
+                vector,
+                owner: names[idx],
+            });
+        }
+        names[idx] = name;
+        slot.ctx.store(usize::MAX, Ordering::Relaxed);
+        slot.handler.store(handler as *mut (), Ordering::Release);
+    }
     Ok(())
+}
+
+/// Installs context-carrying `handler(ctx)` for `vector` (`ctx` must not be
+/// `usize::MAX`).
+pub(crate) fn register_ctx(vector: usize, name: &'static str, handler: CtxHandler, ctx: usize) -> Result<(), Error> {
+    let slot = slot_for(vector).ok_or(Error::OutOfRange(vector))?;
+    if vector < arch::NVEC {
+        let mut names = NAMES.lock();
+        if !slot.handler.load(Ordering::Relaxed).is_null() {
+            return Err(Error::Busy {
+                vector,
+                owner: names[vector],
+            });
+        }
+        names[vector] = name;
+        slot.ctx.store(ctx, Ordering::Relaxed);
+        slot.handler.store(handler as *mut (), Ordering::Release);
+    } else {
+        let idx = vector - LPI_BASE;
+        let mut names = LPI_NAMES.lock();
+        if !slot.handler.load(Ordering::Relaxed).is_null() {
+            return Err(Error::Busy {
+                vector,
+                owner: names[idx],
+            });
+        }
+        names[idx] = name;
+        slot.ctx.store(ctx, Ordering::Relaxed);
+        slot.handler.store(handler as *mut (), Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Returns true if `vector` currently has no registered handler.
+pub(crate) fn is_free(vector: usize) -> bool {
+    slot_for(vector).is_some_and(|s| s.handler.load(Ordering::Acquire).is_null())
+}
+
+/// Removes the handler installed on `vector` (used during driver detach).
+pub(crate) fn unregister(vector: usize) {
+    let Some(slot) = slot_for(vector) else {
+        return;
+    };
+    if vector < arch::NVEC {
+        let mut names = NAMES.lock();
+        slot.handler.store(core::ptr::null_mut(), Ordering::Release);
+        slot.ctx.store(usize::MAX, Ordering::Relaxed);
+        names[vector] = "";
+    } else {
+        let idx = vector - LPI_BASE;
+        let mut names = LPI_NAMES.lock();
+        slot.handler.store(core::ptr::null_mut(), Ordering::Release);
+        slot.ctx.store(usize::MAX, Ordering::Relaxed);
+        names[idx] = "";
+    }
 }
 
 /// Runs the handler for `vector`; false if there is none.
 pub(crate) fn dispatch(vector: usize) -> bool {
-    let Some(slot) = SLOTS.get(vector) else {
+    let Some(slot) = slot_for(vector) else {
         return false;
     };
     let h = slot.handler.load(Ordering::Acquire);
@@ -69,34 +162,51 @@ pub(crate) fn dispatch(vector: usize) -> bool {
         return false;
     }
     slot.count.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: only `register` stores here, and it stores a `Handler`.
-    let h = unsafe { core::mem::transmute::<*mut (), Handler>(h) };
-    h();
+    let ctx = slot.ctx.load(Ordering::Relaxed);
+    if ctx == usize::MAX {
+        // SAFETY: `register` stores a `Handler` with `ctx == usize::MAX`.
+        let h = unsafe { core::mem::transmute::<*mut (), Handler>(h) };
+        h();
+    } else {
+        // SAFETY: `register_ctx` stores a `CtxHandler` with `ctx != usize::MAX`.
+        let h = unsafe { core::mem::transmute::<*mut (), CtxHandler>(h) };
+        h(ctx);
+    }
     true
 }
 
 /// How many times `vector`'s handler has run.
 pub(crate) fn count(vector: usize) -> u64 {
-    SLOTS.get(vector).map_or(0, |s| s.count.load(Ordering::Relaxed))
+    slot_for(vector).map_or(0, |s| s.count.load(Ordering::Relaxed))
 }
 
 /// Calls `f` with each registered vector, its name and its count.
 pub(crate) fn each(mut f: impl FnMut(usize, &str, u64)) {
-    let names = NAMES.lock();
-    for (v, slot) in SLOTS.iter().enumerate() {
-        if !slot.handler.load(Ordering::Relaxed).is_null() {
-            f(v, names[v], slot.count.load(Ordering::Relaxed));
+    {
+        let names = NAMES.lock();
+        for (v, slot) in SLOTS.iter().enumerate() {
+            if !slot.handler.load(Ordering::Relaxed).is_null() {
+                f(v, names[v], slot.count.load(Ordering::Relaxed));
+            }
+        }
+    }
+    {
+        let names = LPI_NAMES.lock();
+        for (i, slot) in LPI_SLOTS.iter().enumerate() {
+            if !slot.handler.load(Ordering::Relaxed).is_null() {
+                f(LPI_BASE + i, names[i], slot.count.load(Ordering::Relaxed));
+            }
         }
     }
 }
 
 /// Tests run by [`crate::port::ktest`].
 pub(crate) mod ktests {
-    use crate::port::ktest::TestResult;
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use crate::arch;
     use crate::port::clock;
+    use crate::port::ktest::TestResult;
 
     static HITS: AtomicU64 = AtomicU64::new(0);
 
