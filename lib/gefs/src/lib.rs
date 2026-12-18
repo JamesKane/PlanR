@@ -201,6 +201,98 @@ mod tests {
         }
     }
 
+    /// A [`MemBlockIo`] whose `budget`-th write lands only in part: the first
+    /// `keep` bytes are new and the rest stay as they were. Later writes fail.
+    struct TornIo {
+        mem: MemBlockIo,
+        budget: usize,
+        keep: usize,
+        torn: bool,
+    }
+
+    impl BlockIo for TornIo {
+        fn len(&self) -> u64 {
+            self.mem.len()
+        }
+
+        fn read_block(&mut self, addr: u64, buf: &mut [u8; BLKSZ]) -> Result<(), GefsError> {
+            self.mem.read_block(addr, buf)
+        }
+
+        fn write_block(&mut self, addr: u64, buf: &[u8; BLKSZ]) -> Result<(), GefsError> {
+            if self.torn {
+                return Err(GefsError::Io);
+            }
+            if self.budget == 0 {
+                self.torn = true;
+                let mut cur = [0u8; BLKSZ];
+                self.mem.read_block(addr, &mut cur)?;
+                cur[..self.keep].copy_from_slice(&buf[..self.keep]);
+                self.mem.write_block(addr, &cur)?;
+                return Err(GefsError::Io);
+            }
+            self.budget -= 1;
+            self.mem.write_block(addr, buf)
+        }
+    }
+
+    /// A torn write (any 512-byte prefix of the block made it) at any point of
+    /// a sync must leave the last committed state intact and loadable.
+    #[test]
+    fn torn_writes_never_damage_the_committed_log() {
+        let mut store = GefsStore::ream(MemBlockIo::new(8 * 1024 * 1024), "eve").unwrap();
+        let (mut main_t, _) = store.open_snap("main").unwrap();
+        let mut probes = 0u32;
+        for step in 0..40u32 {
+            let k = pack_dkey(7, Some(&format!("f{step}")));
+            let ins = |step: u32, name: &str| Msg {
+                op: OINSERT,
+                k: pack_dkey(7, Some(name)),
+                v: vec![u8::try_from(step & 0xff).unwrap(); 64],
+            };
+            upsert(&mut store, &mut main_t, vec![ins(step, &format!("f{step}"))]).unwrap();
+            store.save_tree(&main_t).unwrap();
+            // The crash probe: tear every write of this sync, in turn.
+            for budget in 0..40 {
+                for keep in [64usize, 512, 4096] {
+                    let mut probe = GefsStore::load(TornIo {
+                        mem: MemBlockIo::from_vec(store.io.data.clone()),
+                        budget: usize::MAX,
+                        keep,
+                        torn: false,
+                    })
+                    .unwrap();
+                    probe.io.budget = budget;
+                    let (mut pt, _) = probe.open_snap("main").unwrap();
+                    upsert(&mut probe, &mut pt, vec![ins(step, "crash")]).unwrap();
+                    probe.save_tree(&pt).unwrap();
+                    let _ = probe.sync();
+                    probes += 1;
+                    let mut after = GefsStore::load(MemBlockIo::from_vec(probe.io.mem.data.clone()))
+                        .unwrap_or_else(|e| panic!("step {step} budget {budget} keep {keep}: reload: {e}"));
+                    let (m, _) = after.open_snap("main").unwrap();
+                    // Everything committed before this sync is still there.
+                    if step > 0 {
+                        let prev = pack_dkey(7, Some(&format!("f{}", step - 1)));
+                        assert!(
+                            lookup(&mut after, &m, &prev).unwrap().is_some(),
+                            "step {step} budget {budget} keep {keep}: committed data lost"
+                        );
+                    }
+                    after
+                        .sync()
+                        .unwrap_or_else(|e| panic!("step {step} budget {budget} keep {keep}: resync: {e}"));
+                    after
+                        .check()
+                        .unwrap_or_else(|e| panic!("step {step} budget {budget} keep {keep}: {e}"));
+                }
+            }
+            let _ = k;
+            store.sync().unwrap();
+        }
+        assert!(probes > 0);
+    }
+
     #[test]
     fn log_compaction_is_crash_safe_at_every_write() {
         let mut store = GefsStore::ream(

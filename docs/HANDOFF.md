@@ -1673,11 +1673,23 @@ passes on both architectures; none of it has run on the boards yet.
   error, flushes the drive at stop, skips one bad port instead of the whole
   controller, and skips 4Kn drives with a message.
 
-Not done from group A: the on-disk log tail is still rewritten in place (a
-torn write can damage committed history, and the superblock fallback only
-helps if the older log still replays); gefs has no repair tool; the tree a snapshot was cloned from still
-never reclaims blocks by itself (run `gc`); nothing has run on the boards; the 512-byte
-sector assumption remains in FAT, GPT and AHCI.
+- **A committed log block is never rewritten.** New log entries go into a
+  fresh block, which opens with its own `LOG_ALLOC1` record and is linked from
+  the committed tail. The link is the only change to the committed block (the
+  `logp` field in the header; the payload and its hash stay as they were). It is
+  tagged with the sync that made it (`Bptr.bgen`), and replay ignores a link
+  newer than the superblock's `qgen`, so an older superblock never sees entries
+  from a sync that did not finish. Arenas nothing was logged to get no barrier
+  and no new block. Cost: one 16 KiB log block per touched arena per sync until
+  `compress_log` runs (at 16 blocks). Images from before this change load
+  unchanged (their links carry `bgen -1`). Test:
+  `torn_writes_never_damage_the_committed_log` tears every write of a sync at
+  64, 512 and 4096 bytes. It fails on the old code with a log hash mismatch.
+
+Not done from group A: gefs has no repair tool beyond `check` and `gc`; the tree
+a snapshot was cloned from still never reclaims blocks by itself (run `gc`);
+nothing has run on the boards; the 512-byte sector assumption remains in FAT,
+GPT and AHCI. The header sector of a block is assumed to be written atomically.
 
 ## Open caveats
 

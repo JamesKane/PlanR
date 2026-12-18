@@ -394,9 +394,13 @@ mod tests {
                 free_after_first = free;
             }
             if round > 3 {
-                // Allow a little slack for log growth and deferred frees.
+                // Each arena may hold a short log chain (one block per sync
+                // that touched it) until compaction: that is the slack.
+                let st = srv.borrow();
+                let st = &st.fs.fs.store;
+                let slack = (st.arenas.len() as u64) * (st.log_compress_at as u64 + 2) * 16384;
                 assert!(
-                    free + 40 * 16384 >= free_after_first,
+                    free + slack >= free_after_first,
                     "round {round}: free {free} fell far below {free_after_first}"
                 );
             }

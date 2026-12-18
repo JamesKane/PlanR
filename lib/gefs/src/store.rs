@@ -423,7 +423,10 @@ impl<B: BlockIo> GefsStore<B> {
             if a.nlog > self.log_compress_at {
                 a.compress_log(&mut self.io)?;
             }
-            a.log_barrier(&mut self.io, qgen)?;
+            // An arena nothing was logged to keeps its committed tail as is.
+            if !a.tail_committed {
+                a.log_barrier(&mut self.io, qgen)?;
+            }
             let abp = a.flush(&mut self.io)?;
             new_arenabp.push(abp);
         }
@@ -441,6 +444,10 @@ impl<B: BlockIo> GefsStore<B> {
         self.io.flush()?;
         self.io.write_block(self.sb1_addr, &sb_raw)?;
         self.io.flush()?;
+
+        for a in &mut self.arenas {
+            a.mark_committed(qgen);
+        }
 
         // The superblock no longer references replaced log chains: free them.
         // Blocks replaced since the last commit are now unreachable.
@@ -528,7 +535,8 @@ impl<B: BlockIo> GefsStore<B> {
         for a in &self.arenas {
             let mut cur = a.loghd;
             let mut raw = [0u8; BLKSZ];
-            let mut left = a.nlog;
+            // Blocks started since the last commit are not linked on disk yet.
+            let mut left = a.nlog - a.fresh.len().min(a.nlog);
             while !cur.is_nil() && left > 0 {
                 left -= 1;
                 let addr = u64::try_from(cur.addr).map_err(|_| GefsError::Corrupt(String::from("bad log addr")))?;
@@ -537,6 +545,7 @@ impl<B: BlockIo> GefsStore<B> {
                 cur = crate::format::LogBlock::unpack(&raw, TLOG)?.logp;
             }
             live.insert(a.logtl_addr);
+            live.extend(a.fresh.iter().copied());
         }
 
         // Sweep: whatever is allocated and unmarked goes back.
@@ -548,7 +557,8 @@ impl<B: BlockIo> GefsStore<B> {
             };
             let mut addr = start;
             while addr + BLKSZ_U64 <= end {
-                if !live.contains(&addr) && !self.arenas[i].is_free(addr) {
+                // Log blocks that freeing itself starts are live, too.
+                if !live.contains(&addr) && !self.arenas[i].is_free(addr) && !self.arenas[i].fresh.contains(&addr) {
                     self.cache.remove(&addr);
                     self.arenas[i].free_blk(&mut self.io, addr)?;
                     freed += 1;
@@ -637,7 +647,8 @@ impl<B: BlockIo> GefsStore<B> {
             let mut raw = [0u8; BLKSZ];
             // Only the committed part of the chain: blocks chained on after the
             // last commit are not part of this state and may be free.
-            let mut left = a.nlog;
+            // Blocks started since the last commit are not linked on disk yet.
+            let mut left = a.nlog - a.fresh.len().min(a.nlog);
             while !cur.is_nil() && left > 0 {
                 left -= 1;
                 let addr = u64::try_from(cur.addr).map_err(|_| GefsError::Corrupt(String::from("bad log addr")))?;
@@ -647,6 +658,11 @@ impl<B: BlockIo> GefsStore<B> {
                 self.io.read_block(addr, &mut raw)?;
                 let lb = crate::format::LogBlock::unpack(&raw, TLOG)?;
                 cur = lb.logp;
+            }
+            for &addr in &a.fresh {
+                if a.is_free(addr) {
+                    return Err(GefsError::Corrupt(format!("arena log block {addr:#x} marked free")));
+                }
             }
         }
 

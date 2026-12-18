@@ -23,6 +23,16 @@ pub struct Arena {
     pub logtl_addr: u64,
     pub logtl: LogBlock,
     pub logtl_dirty: bool,
+    /// True when `logtl` is exactly what the committed superblock replays: it
+    /// must never be modified on disk. New entries start a fresh block that is
+    /// linked from it (`link`), tagged with the generation that created it.
+    pub tail_committed: bool,
+    /// The committed tail with its new link, written (header only) at flush.
+    pub link: Option<(u64, LogBlock)>,
+    /// Log blocks started since the last commit (not on the committed chain).
+    pub fresh: Vec<u64>,
+    /// Generation of the sync being built (`qgen + 1`); tags new links.
+    pub cur_gen: i64,
     pub nlog: usize,
     /// Coalesced free extents: `start_byte_offset -> byte_length` (all `BLKSZ`-aligned).
     pub free: BTreeMap<u64, u64>,
@@ -94,6 +104,10 @@ impl Arena {
                 logtl_addr: log_addr,
                 logtl: log_blk,
                 logtl_dirty: false,
+                tail_committed: false,
+                link: None,
+                fresh: Vec::new(),
+                cur_gen: 1,
                 nlog: 1,
                 free,
                 deferred_free: Vec::new(),
@@ -129,6 +143,10 @@ impl Arena {
                 payload: Vec::new(),
             },
             logtl_dirty: false,
+            tail_committed: false,
+            link: None,
+            fresh: Vec::new(),
+            cur_gen: qgen + 1,
             nlog: 0,
             free: BTreeMap::new(),
             deferred_free: Vec::new(),
@@ -162,11 +180,18 @@ impl Arena {
                         #[allow(clippy::cast_possible_wrap)]
                         let g = (ent >> 8) as i64;
                         if g >= qgen {
-                            blk.logp = Bptr::ZERO;
-                            blk.payload.truncate(i);
                             self.logtl_addr = addr;
+                            blk.logp = Bptr::ZERO;
+                            if i + step == blk.payload.len() {
+                                // The barrier closes the block: keep it all.
+                                self.tail_committed = true;
+                            } else {
+                                // Older images appended in place past the
+                                // barrier: cut it off at the next write.
+                                blk.payload.truncate(i);
+                                self.logtl_dirty = true;
+                            }
                             self.logtl = blk;
-                            self.logtl_dirty = true;
                             return Ok(());
                         }
                     }
@@ -201,9 +226,13 @@ impl Arena {
                 i += step;
             }
 
-            if blk.logp.is_nil() {
+            // A link made by a sync newer than `qgen` leads to entries that
+            // were never committed: it is not part of this state.
+            if blk.logp.is_nil() || blk.logp.bgen > qgen {
+                blk.logp = Bptr::ZERO;
                 self.logtl_addr = addr;
                 self.logtl = blk;
+                self.tail_committed = true;
                 return Ok(());
             }
             bp = blk.logp;
@@ -288,34 +317,69 @@ impl Arena {
         Some(off)
     }
 
+    /// Starts a new tail block linked from the current one. The current tail
+    /// is rewritten only when it is not committed; a committed tail is left
+    /// alone on disk until `flush` writes its link (header bytes only, the
+    /// payload and its hash do not change).
+    fn start_block<B: BlockIo>(&mut self, io: &mut B) -> Result<(), GefsError> {
+        let next_addr = self.take_one_free().ok_or(GefsError::NoSpace)?;
+        // The new block opens with its own allocation record, so the block it
+        // is linked from need not change.
+        let new_blk = LogBlock {
+            ty: TLOG,
+            logp: Bptr::ZERO,
+            payload: (next_addr | LOG_ALLOC1).to_be_bytes().to_vec(),
+        };
+        let link = Bptr {
+            #[allow(clippy::cast_possible_wrap)]
+            addr: next_addr as i64,
+            hash: u64::MAX,
+            bgen: self.cur_gen,
+        };
+        let mut old = self.logtl.clone();
+        old.logp = link;
+        if self.tail_committed {
+            self.link = Some((self.logtl_addr, old));
+        } else {
+            let raw_old = match old.pack() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.give_back(next_addr);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = io.write_block(self.logtl_addr, &raw_old) {
+                self.give_back(next_addr);
+                return Err(e);
+            }
+            if self.logtl_addr.cast_signed() == self.loghd.addr {
+                self.loghd.hash = blkhash(&raw_old);
+            }
+        }
+        self.logtl_addr = next_addr;
+        self.logtl = new_blk;
+        self.logtl_dirty = true;
+        self.tail_committed = false;
+        self.nlog += 1;
+        self.fresh.push(next_addr);
+        Ok(())
+    }
+
+    fn give_back(&mut self, addr: u64) {
+        self.free_range(addr, BLKSZ_U64);
+        self.used = self.used.saturating_sub(BLKSZ_U64);
+    }
+
+    /// Called once the superblock naming this log is durable.
+    pub fn mark_committed(&mut self, qgen: i64) {
+        self.tail_committed = !self.logtl_dirty && self.link.is_none();
+        self.cur_gen = qgen + 1;
+        self.fresh.clear();
+    }
+
     fn append_log<B: BlockIo>(&mut self, io: &mut B, op: u64, off: u64, len: u64) -> Result<(), GefsError> {
-        if self.logtl.payload.len() >= LOGSPC - LOGSLOP {
-            // Chain to a new allocation log block.
-            let next_addr = self.take_one_free().ok_or(GefsError::NoSpace)?;
-            self.logtl
-                .payload
-                .extend_from_slice(&(next_addr | LOG_ALLOC1).to_be_bytes());
-            self.logtl.logp = Bptr {
-                #[allow(clippy::cast_possible_wrap)]
-                addr: next_addr as i64,
-                hash: u64::MAX,
-                bgen: -1,
-            };
-            let new_blk = LogBlock {
-                ty: TLOG,
-                logp: Bptr::ZERO,
-                payload: Vec::new(),
-            };
-            let raw_new = new_blk.pack()?;
-            io.write_block(next_addr, &raw_new)?;
-            self.logtl.logp.hash = blkhash(&raw_new);
-
-            let raw_old = self.logtl.pack()?;
-            io.write_block(self.logtl_addr, &raw_old)?;
-
-            self.logtl_addr = next_addr;
-            self.logtl = new_blk;
-            self.nlog += 1;
+        if self.tail_committed || self.logtl.payload.len() >= LOGSPC - LOGSLOP {
+            self.start_block(io)?;
         }
 
         let actual_op = if op == LOG_ALLOC && len == BLKSZ_U64 {
@@ -370,6 +434,14 @@ impl Arena {
             }
             self.logtl_dirty = false;
         }
+        if let Some((addr, blk)) = &self.link {
+            let raw = blk.pack()?;
+            io.write_block(*addr, &raw)?;
+            if addr.cast_signed() == self.loghd.addr {
+                self.loghd.hash = blkhash(&raw);
+            }
+            self.link = None;
+        }
         let meta = ArenaMeta {
             loghd: self.loghd,
             #[allow(clippy::cast_possible_wrap)]
@@ -403,7 +475,10 @@ impl Arena {
         let mut old_logs = Vec::new();
         let mut cur = work.loghd;
         let mut raw = [0u8; BLKSZ];
-        while !cur.is_nil() {
+        // Only the committed part of the chain is on disk by its links.
+        let mut left = work.nlog - work.fresh.len().min(work.nlog);
+        while !cur.is_nil() && left > 0 {
+            left -= 1;
             let addr = u64::try_from(cur.addr).map_err(|_| GefsError::Corrupt(String::from("bad log addr")))?;
             old_logs.push(addr);
             io.read_block(addr, &mut raw)?;
@@ -427,10 +502,13 @@ impl Arena {
             payload: Vec::new(),
         };
         work.nlog = 1;
+        work.tail_committed = false;
+        work.link = None;
         for (off, len) in snapshot_free {
             work.append_log(io, LOG_FREE, off, len)?;
         }
         work.logtl_dirty = true;
+        old_logs.append(&mut work.fresh);
         work.deferred_free.extend(old_logs);
         *self = work;
         Ok(())
