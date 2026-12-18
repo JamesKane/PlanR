@@ -11,6 +11,7 @@ mod deps;
 mod image;
 mod json;
 mod ksyms;
+mod netboot;
 mod oracle;
 mod qemu;
 mod qmp;
@@ -30,6 +31,7 @@ commands:
   image    build, then write the bootable GPT disk image
   qemu     build, write the image, and boot it interactively in QEMU
   test     host unit tests, then headless QEMU boot tests
+  netboot  build and serve kernels/archives over TFTP (default 0.0.0.0:69)
   deps     check the dependency rule (ADR 0001)
   acpidump boot QEMU and write its ACPI tables to oracle/acpi-corpus
   oracle   run oracle/{rc,cmd}'s scripts on plan9port and in QEMU, and compare
@@ -45,6 +47,7 @@ options:
   --config FILE            image, qemu: use FILE as plan9.ini (e.g.
                            scripts/hwcheck.ini for the boards)
   --gefs                   image, qemu: build a persistent gefs root disk image
+  --bind ADDR:PORT         netboot: UDP bind address (default 0.0.0.0:69)
 ";
 
 #[allow(clippy::struct_excessive_bools)]
@@ -62,6 +65,8 @@ struct Opts {
     config: Option<PathBuf>,
     /// image, qemu: build a persistent `gefs` root disk image.
     gefs: bool,
+    /// netboot: UDP listen address (`0.0.0.0:69`).
+    bind: String,
 }
 
 fn main() -> ExitCode {
@@ -96,6 +101,7 @@ fn run(args: &[String]) -> Result<(), String> {
             qemu::run_interactive(arch, &img, opts.gui)
         }
         "test" => test(&opts),
+        "netboot" => serve_netboot(&opts),
         "deps" => deps::check(&root()),
         "acpidump" => acpidump::run(&opts),
         "oracle" => oracle::run(&opts),
@@ -122,6 +128,7 @@ fn parse_opts(args: &[String], single_default: bool) -> Result<Opts, String> {
         only: None,
         config: None,
         gefs: false,
+        bind: String::from("0.0.0.0:69"),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -138,6 +145,7 @@ fn parse_opts(args: &[String], single_default: bool) -> Result<Opts, String> {
             "--gui" => opts.gui = true,
             "--all-profiles" => opts.all_profiles = true,
             "--gefs" => opts.gefs = true,
+            "--bind" => opts.bind.clone_from(it.next().ok_or("--bind needs ADDR:PORT")?),
             "--only" => opts.only = Some(it.next().ok_or("--only needs a test name")?.clone()),
             "--config" => opts.config = Some(it.next().ok_or("--config needs a file")?.into()),
             "--timeout" => {
@@ -781,7 +789,7 @@ fn write_images(built: &[Built], name: &str, config: &str) -> Result<Vec<PathBuf
 const HOST_TESTED: &[&str] = &[
     "ninep", "abi", "acpi", "auth", "awk", "bootarc", "bootinfo", "devtree", "diff", "dossrv", "draw", "elf", "fat",
     "fbtext", "flate", "frames", "gefs", "gefs_cmd", "gpt", "grep", "heap", "ksyms", "logring", "memdraw", "mk", "ndb",
-    "net", "plumb", "r", "rc", "regexp", "regs", "rterm", "sam", "sec", "tar", "ttf", "uefi", "xtask",
+    "net", "plumb", "r", "rc", "regexp", "regs", "rge", "rterm", "sam", "sec", "tar", "ttf", "uefi", "xtask",
 ];
 
 fn with_packages(c: &mut Command, packages: &[&str]) {
@@ -1289,6 +1297,80 @@ fn run_gui_rio_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) -> 
     Ok(())
 }
 
+/// Stages `BOOT{X64,AA64}.EFI`, `planr/{kernel,boot.arc,plan9.ini}`, and
+/// per-arch `planr/<arch>/{kernel,boot.arc,plan9.ini}` into `dir`.
+fn stage_tftp_dir(built: &[Built], config: &str, dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir.join("planr")).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    for b in built {
+        fs::copy(&b.loader, dir.join(b.arch.boot_file())).map_err(|e| format!("copy loader: {e}"))?;
+        let arch_dir = dir.join("planr").join(b.arch.name());
+        fs::create_dir_all(&arch_dir).map_err(|e| format!("mkdir {}: {e}", arch_dir.display()))?;
+        fs::copy(&b.kernel, arch_dir.join("kernel")).map_err(|e| format!("copy kernel: {e}"))?;
+        fs::copy(&b.archive, arch_dir.join("boot.arc")).map_err(|e| format!("copy archive: {e}"))?;
+        fs::write(arch_dir.join("plan9.ini"), config).map_err(|e| format!("write plan9.ini: {e}"))?;
+    }
+    if let [single] = built {
+        let top = dir.join("planr");
+        fs::copy(&single.kernel, top.join("kernel")).map_err(|e| format!("copy kernel: {e}"))?;
+        fs::copy(&single.archive, top.join("boot.arc")).map_err(|e| format!("copy archive: {e}"))?;
+        fs::write(top.join("plan9.ini"), config).map_err(|e| format!("write plan9.ini: {e}"))?;
+    }
+    Ok(())
+}
+
+fn serve_netboot(opts: &Opts) -> Result<(), String> {
+    let built = build(opts)?;
+    let config = match &opts.config {
+        Some(path) => fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        None => String::from(CONFIG),
+    };
+    let dir = root().join("build/tftp");
+    stage_tftp_dir(&built, &config, &dir)?;
+    println!("xtask: staged TFTP root in {}", dir.display());
+    netboot::serve(&dir, &opts.bind)
+}
+
+const NETBOOT_INPUT: &[qemu::Typed] = &[qemu::Typed {
+    after: "init: starting /bin/rc",
+    send: b"echo p7-netboot-^ok && echo halt >/dev/reboot\r",
+}];
+
+/// Automated diskless UEFI PXE/TFTP netboot CI test on both `amd64` and `arm64`.
+fn run_netboot_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) -> Result<(), String> {
+    const CONFIG_NETBOOT: &str = "# Plan R P7 diskless PXE/TFTP netboot test\ntest=cons\n";
+    for b in built {
+        let arch = b.arch;
+        let profile = &arch.profiles()[0];
+        let name = format!("{arch}/{} netboot", profile.name);
+        let tftp_dir = build_dir(arch).join("tftp-test");
+        let _ = fs::remove_dir_all(&tftp_dir);
+        stage_tftp_dir(std::slice::from_ref(b), CONFIG_NETBOOT, &tftp_dir)?;
+        let expect = Expect::Halt(&[
+            "9boot: netboot",
+            "9boot: tftp planr/kernel",
+            "9boot: tftp planr/boot.arc",
+            "p7-netboot-ok",
+        ]);
+        match qemu::run_pxe_test(
+            arch,
+            profile,
+            "netboot",
+            &tftp_dir,
+            arch.boot_file(),
+            &expect,
+            NETBOOT_INPUT,
+            timeout,
+        ) {
+            Ok(()) => println!("xtask: {name} test: PASS"),
+            Err(e) => {
+                println!("xtask: {name} test: FAIL: {e}");
+                failed.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn test(opts: &Opts) -> Result<(), String> {
     host_tests()?;
     let built = build(opts)?;
@@ -1332,6 +1414,9 @@ fn test(opts: &Opts) -> Result<(), String> {
     }
     if opts.only.as_deref().is_none_or(|n| n == "gui-rio") {
         run_gui_rio_test(&built, opts.timeout, &mut failed)?;
+    }
+    if opts.only.as_deref().is_none_or(|n| n == "netboot") {
+        run_netboot_test(&built, opts.timeout, &mut failed)?;
     }
     if failed.is_empty() {
         Ok(())

@@ -69,14 +69,16 @@ pub(crate) enum NetMode {
     None,
     User,
     UserHostFwd { forwards: Vec<(u16, u16)> },
+    PxeTftp { tftp_dir: PathBuf, bootfile: String },
     StreamServer { sock: PathBuf, mac: String },
     StreamClient { sock: PathBuf, mac: String },
 }
 
+#[allow(clippy::too_many_lines)]
 fn command_with_net(
     arch: Arch,
     profile: &Profile,
-    img: &Path,
+    img: Option<&Path>,
     m: Machine,
     net: &NetMode,
     vars_tag: &str,
@@ -102,12 +104,14 @@ fn command_with_net(
         .arg(format!("if=pflash,format=raw,readonly=on,file={}", fw.code.display()));
     c.arg("-drive")
         .arg(format!("if=pflash,format=raw,file={}", vars.display()));
-    c.arg("-drive").arg(format!(
-        "if=none,id=disk,format=raw,file={}{}",
-        img.display(),
-        if vars_tag == "default" { "" } else { ",readonly=on" }
-    ));
-    c.args(["-device", "virtio-blk-pci,drive=disk"]);
+    if let Some(img) = img {
+        c.arg("-drive").arg(format!(
+            "if=none,id=disk,format=raw,file={}{}",
+            img.display(),
+            if vars_tag == "default" { "" } else { ",readonly=on" }
+        ));
+        c.args(["-device", "virtio-blk-pci,drive=disk"]);
+    }
     c.args(["-device", "virtio-rng-pci"]);
     if m.nvme {
         let nvme_img = dir.join("nvme-scratch.img");
@@ -164,6 +168,19 @@ fn command_with_net(
             c.args(["-netdev", &arg]);
             c.args(["-device", "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56"]);
         }
+        NetMode::PxeTftp { tftp_dir, bootfile } => {
+            c.args([
+                "-netdev",
+                &format!(
+                    "user,id=net0,restrict=on,tftp={},bootfile={bootfile}",
+                    tftp_dir.display()
+                ),
+            ]);
+            c.args([
+                "-device",
+                "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,bootindex=1",
+            ]);
+        }
         NetMode::StreamServer { sock, mac } => {
             c.args([
                 "-netdev",
@@ -187,7 +204,7 @@ fn command_with_net(
 
 fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Command, String> {
     let net = if m.net { NetMode::User } else { NetMode::None };
-    command_with_net(arch, profile, img, m, &net, "default")
+    command_with_net(arch, profile, Some(img), m, &net, "default")
 }
 
 pub(crate) fn run_interactive(arch: Arch, img: &Path, gui: bool) -> Result<(), String> {
@@ -275,7 +292,49 @@ pub(crate) fn run_test(
     input: &[Typed],
     timeout_secs: u64,
 ) -> Result<(), String> {
-    let mut c = command(arch, profile, img, m)?;
+    let c = command(arch, profile, img, m)?;
+    run_command_test(arch, profile, test, c, expect, input, timeout_secs)
+}
+
+/// Diskless UEFI PXE/TFTP boot test via QEMU user-mode TFTP (`-netdev user,tftp=...,bootfile=...`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_pxe_test(
+    arch: Arch,
+    profile: &Profile,
+    test: &str,
+    tftp_dir: &Path,
+    bootfile: &str,
+    expect: &Expect,
+    input: &[Typed],
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let m = Machine {
+        cpus: 2,
+        reboot: false,
+        nvme: false,
+        ahci: false,
+        xhci: false,
+        net: true,
+        gpu: false,
+        input: false,
+    };
+    let net = NetMode::PxeTftp {
+        tftp_dir: tftp_dir.to_path_buf(),
+        bootfile: bootfile.to_string(),
+    };
+    let c = command_with_net(arch, profile, None, m, &net, "pxe")?;
+    run_command_test(arch, profile, test, c, expect, input, timeout_secs)
+}
+
+fn run_command_test(
+    arch: Arch,
+    profile: &Profile,
+    test: &str,
+    mut c: Command,
+    expect: &Expect,
+    input: &[Typed],
+    timeout_secs: u64,
+) -> Result<(), String> {
     c.args(["-display", "none", "-serial", "stdio"]);
     debug_hooks(&mut c);
     let stdin = if input.is_empty() {
@@ -428,7 +487,7 @@ impl VmSession {
         net: &NetMode,
         qmp_sock: Option<&Path>,
     ) -> Result<Self, String> {
-        let mut c = command_with_net(arch, profile, img, m, net, label)?;
+        let mut c = command_with_net(arch, profile, Some(img), m, net, label)?;
         c.args(["-display", "none", "-serial", "stdio", "-monitor", "none"]);
         if let Some(sock) = qmp_sock {
             let _ = std::fs::remove_file(sock);
