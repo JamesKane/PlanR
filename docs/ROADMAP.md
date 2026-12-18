@@ -196,7 +196,7 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
 **Slices** (one commit each; amd64 + arm64 in CI):
 1. ✅ Entropy & randomness: kernel ChaCha20 CSPRNG (`RDRAND`/`RNDR` + jitter),
    `virtio-rng` (`#![forbid(unsafe_code)]`), `#c/random`, and `Sys::Getrandom` (Q7).
-2. `lib/sec` core: constant-time helpers, SHA-2/3, BLAKE2/3, HMAC, HKDF,
+2. ✅ `lib/sec` core: constant-time helpers, SHA-2/3, BLAKE2/3, HMAC, HKDF,
    PBKDF2, bitsliced AES-128/256-GCM, ChaCha20-Poly1305; host-tested
    differentially against OpenSSL + RFC/NIST/Wycheproof vectors (ADR 0004).
 3. `lib/sec` asymmetric & X.509: constant-time `BigUint`, X25519, Ed25519,

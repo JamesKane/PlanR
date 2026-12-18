@@ -215,6 +215,10 @@ name = "regs"
 version = "0.1.0"
 
 [[package]]
+name = "sec"
+version = "0.1.0"
+
+[[package]]
 name = "tar"
 version = "0.1.0"
 dependencies = [
