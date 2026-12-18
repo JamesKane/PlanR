@@ -7,6 +7,7 @@ mod acpidump;
 mod arch;
 mod crc32;
 mod demangle;
+mod deploy;
 mod deps;
 mod image;
 mod json;
@@ -32,6 +33,7 @@ commands:
   qemu     build, write the image, and boot it interactively in QEMU
   test     host unit tests, then headless QEMU boot tests
   netboot  build and serve kernels/archives over TFTP (default 0.0.0.0:69)
+  deploy   safely deploy to a physical reference board (x870e|opi6p)
   deps     check the dependency rule (ADR 0001)
   acpidump boot QEMU and write its ACPI tables to oracle/acpi-corpus
   oracle   run oracle/{rc,cmd}'s scripts on plan9port and in QEMU, and compare
@@ -46,8 +48,14 @@ options:
   --only NAME              test: run only the boot test NAME (e.g. cons)
   --config FILE            image, qemu: use FILE as plan9.ini (e.g.
                            scripts/hwcheck.ini for the boards)
-  --gefs                   image, qemu: build a persistent gefs root disk image
+  --gefs                   image, qemu, deploy: build/flash persistent gefs root
+  --split-parts            image: write standalone planr-esp.img + planr-gefs.img
   --bind ADDR:PORT         netboot: UDP bind address (default 0.0.0.0:69)
+  --machine x870e|opi6p    deploy: target reference board
+  --host HOST              deploy: override board SSH host
+  --one-shot               deploy: write planr/nextboot.ini instead of plan9.ini
+  --dry-run                deploy: preflight checks only (write nothing)
+  --reboot                 deploy: reboot target after installing
 ";
 
 #[allow(clippy::struct_excessive_bools)]
@@ -63,10 +71,22 @@ struct Opts {
     only: Option<String>,
     /// image, qemu: the `plan9.ini` to put on the image instead of [`CONFIG`].
     config: Option<PathBuf>,
-    /// image, qemu: build a persistent `gefs` root disk image.
+    /// image, qemu, deploy: build/flash a persistent `gefs` root image.
     gefs: bool,
+    /// image: write standalone `planr-esp.img` and `planr-gefs.img`.
+    split_parts: bool,
     /// netboot: UDP listen address (`0.0.0.0:69`).
     bind: String,
+    /// deploy: target reference machine (`x870e` or `opi6p`).
+    machine: Option<String>,
+    /// deploy: override board SSH host.
+    host: Option<String>,
+    /// deploy: install one-shot `nextboot.ini` instead of `plan9.ini`.
+    one_shot: bool,
+    /// deploy: run preflight checks without writing.
+    dry_run: bool,
+    /// deploy: reboot the target board after staging.
+    reboot: bool,
 }
 
 fn main() -> ExitCode {
@@ -102,6 +122,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "test" => test(&opts),
         "netboot" => serve_netboot(&opts),
+        "deploy" => run_deploy(&opts),
         "deps" => deps::check(&root()),
         "acpidump" => acpidump::run(&opts),
         "oracle" => oracle::run(&opts),
@@ -128,7 +149,13 @@ fn parse_opts(args: &[String], single_default: bool) -> Result<Opts, String> {
         only: None,
         config: None,
         gefs: false,
+        split_parts: false,
         bind: String::from("0.0.0.0:69"),
+        machine: None,
+        host: None,
+        one_shot: false,
+        dry_run: false,
+        reboot: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -145,7 +172,13 @@ fn parse_opts(args: &[String], single_default: bool) -> Result<Opts, String> {
             "--gui" => opts.gui = true,
             "--all-profiles" => opts.all_profiles = true,
             "--gefs" => opts.gefs = true,
+            "--split-parts" => opts.split_parts = true,
             "--bind" => opts.bind.clone_from(it.next().ok_or("--bind needs ADDR:PORT")?),
+            "--machine" => opts.machine = Some(it.next().ok_or("--machine needs x870e or opi6p")?.clone()),
+            "--host" => opts.host = Some(it.next().ok_or("--host needs a hostname or IP")?.clone()),
+            "--one-shot" => opts.one_shot = true,
+            "--dry-run" => opts.dry_run = true,
+            "--reboot" => opts.reboot = true,
             "--only" => opts.only = Some(it.next().ok_or("--only needs a test name")?.clone()),
             "--config" => opts.config = Some(it.next().ok_or("--config needs a file")?.into()),
             "--timeout" => {
@@ -742,11 +775,67 @@ fn images(opts: &Opts) -> Result<Vec<PathBuf>, String> {
         None => CONFIG.to_string(),
     };
     let built = build(opts)?;
-    if opts.gefs {
+    if opts.split_parts {
+        let mut results = Vec::new();
+        for b in &built {
+            let contents = image::Contents {
+                loader: &b.loader,
+                kernel: &b.kernel,
+                archive: &b.archive,
+                config: &config,
+            };
+            let (esp, gfs) = image::write_split_parts(b.arch, &contents, &b.files, &build_dir(b.arch))?;
+            println!("xtask: wrote {} and {}", esp.display(), gfs.display());
+            results.push(esp);
+        }
+        Ok(results)
+    } else if opts.gefs {
         write_gefs_images(&built, "planr-gefs.img", &config)
     } else {
         write_images(&built, "planr.img", &config)
     }
+}
+
+fn run_deploy(opts: &Opts) -> Result<(), String> {
+    let machine_name = opts.machine.as_deref().ok_or("deploy requires --machine x870e|opi6p")?;
+    let m = deploy::lookup_machine(machine_name)?;
+    let build_opts = Opts {
+        arches: vec![m.arch],
+        ..opts.clone()
+    };
+    let built = build(&build_opts)?.remove(0);
+    let config = match &opts.config {
+        Some(p) => fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
+        None => String::from(CONFIG),
+    };
+    let gefs_img = if opts.gefs {
+        let contents = image::Contents {
+            loader: &built.loader,
+            kernel: &built.kernel,
+            archive: &built.archive,
+            config: &config,
+        };
+        let (_, gfs) = image::write_split_parts(built.arch, &contents, &built.files, &build_dir(built.arch))?;
+        Some(gfs)
+    } else {
+        None
+    };
+    let dopts = deploy::DeployOpts {
+        host: opts.host.clone(),
+        one_shot: opts.one_shot,
+        flash_gefs: opts.gefs,
+        dry_run: opts.dry_run,
+        reboot: opts.reboot,
+    };
+    deploy::run(
+        &dopts,
+        m,
+        &built.loader,
+        &built.kernel,
+        &built.archive,
+        &config,
+        gefs_img.as_deref(),
+    )
 }
 
 fn write_gefs_images(built: &[Built], name: &str, config: &str) -> Result<Vec<PathBuf>, String> {

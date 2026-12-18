@@ -171,6 +171,76 @@ pub(crate) fn write_gefs(
     std::fs::write(out, &disk).map_err(|e| format!("{}: {e}", out.display()))
 }
 
+/// Builds standalone partition images (`planr-esp.img` FAT32 and
+/// `planr-gefs.img` populated `gefs`) in `out_dir` for flashing into
+/// pre-provisioned GPT partitions on a shared dual-OS physical `NVMe`.
+pub(crate) fn write_split_parts(
+    arch: Arch,
+    c: &Contents<'_>,
+    files: &[(String, Vec<u8>, u32)],
+    out_dir: &Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    const ESP_SECTORS: u64 = 196_608; // 96 MiB FAT32
+    const GEFS_BYTES: usize = 96 << 20; // 96 MiB initial gefs image (16 KiB aligned)
+
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let mut root = Dir::default();
+    root.insert(&format!("EFI/BOOT/{}", arch.boot_file()), read(c.loader)?)?;
+    root.insert("PLANR/KERNEL", read(c.kernel)?)?;
+    root.insert("PLANR/BOOT.ARC", read(c.archive)?)?;
+    root.insert("PLANR/PLAN9.INI", c.config.as_bytes().to_vec())?;
+    root.insert("PLANR/LAST.LOG", Vec::new())?;
+
+    let vol = Volume {
+        sectors: u32::try_from(ESP_SECTORS).expect("fits"),
+        hidden: 0,
+        label: "PLANR ESP",
+        serial: crate::crc32::crc32(format!("planr-{arch}-split").as_bytes()),
+    };
+    let esp_fs = fat::build(&vol, &root)?;
+
+    let mut gfs = gefs::GefsFs::ream(gefs::MemBlockIo::new(GEFS_BYTES), "eve").map_err(|e| e.to_string())?;
+    let main_root = gfs.attach("main").map_err(|e| e.to_string())?;
+    for dir in [
+        "dev", "fd", "env", "proc", "srv", "bin", "tmp", "n", "mnt", "net", "usr",
+    ] {
+        if gfs.walk(&main_root, dir).is_err() {
+            let _ = gfs.create(&main_root, dir, gefs::fs::DMDIR | 0o755, "eve");
+        }
+    }
+    if let Ok(n_dir) = gfs.walk(&main_root, "n") {
+        for sub in ["adm", "dump", "esp"] {
+            let _ = gfs.create(&n_dir, sub, gefs::fs::DMDIR | 0o755, "eve");
+        }
+    }
+    if let Ok(mnt_dir) = gfs.walk(&main_root, "mnt") {
+        for sub in ["term", "factotum", "keys", "plumb", "acme", "wsys"] {
+            let _ = gfs.create(&mnt_dir, sub, gefs::fs::DMDIR | 0o755, "eve");
+        }
+    }
+    if let Ok(usr_dir) = gfs.walk(&main_root, "usr") {
+        let eve_dir = gfs
+            .walk(&usr_dir, "eve")
+            .or_else(|_| gfs.create(&usr_dir, "eve", gefs::fs::DMDIR | 0o755, "eve"))
+            .map_err(|e| e.to_string())?;
+        let _ = gfs.create(&eve_dir, "tmp", gefs::fs::DMDIR | 0o775, "eve");
+    }
+    for (path, data, mode) in files {
+        gfs.populate_file("main", path, *mode, data, "eve")
+            .map_err(|e| format!("gefs populate {path}: {e}"))?;
+    }
+    gfs.store.sync().map_err(|e| format!("gefs sync: {e}"))?;
+    gfs.store.check().map_err(|e| format!("gefs check: {e}"))?;
+    let gefs_img = gfs.store.io.data;
+
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    let esp_path = out_dir.join("planr-esp.img");
+    let gefs_path = out_dir.join("planr-gefs.img");
+    std::fs::write(&esp_path, &esp_fs).map_err(|e| format!("{}: {e}", esp_path.display()))?;
+    std::fs::write(&gefs_path, &gefs_img).map_err(|e| format!("{}: {e}", gefs_path.display()))?;
+    Ok((esp_path, gefs_path))
+}
+
 /// Host-side consistency and content check on a persistent `gefs` root disk
 /// image after a guest boot has written files, taken a snapshot, and halted.
 pub(crate) fn verify_gefs_after_boot(img: &Path) -> Result<(), String> {
