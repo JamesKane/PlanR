@@ -470,6 +470,97 @@ impl<B: BlockIo> GefsStore<B> {
         Ok(())
     }
 
+    /// Mark-and-sweep: frees every allocated block that no tree, log chain or
+    /// header refers to. This gives back what snapshot deletion, the lack of a
+    /// deadlist, and crashes leave behind. Returns the number of blocks freed.
+    ///
+    /// Nothing is freed unless every live tree was read and verified first.
+    pub fn gc(&mut self) -> Result<u64, GefsError> {
+        // Commit and release everything pending, so the log matches the disk.
+        self.sync()?;
+        if !self.pending_free.is_empty() || self.arenas.iter().any(|a| !a.deferred_free.is_empty()) {
+            return Err(GefsError::InvalidArg(String::from(
+                "gc: blocks still pending release; retry",
+            )));
+        }
+
+        // A tree that no label names (its label was deleted) is garbage: every
+        // tree that still matters holds its own complete root. Drop those
+        // entries first so the walk below does not keep their blocks alive.
+        let st = self.snap_tree;
+        let mut dead_keys = Vec::new();
+        for (k, v) in tree::scan_prefix(self, &st, &[KSNAP])? {
+            if TreeMeta::unpack(&v)?.nlbl <= 0 {
+                dead_keys.push(k);
+            }
+        }
+        if !dead_keys.is_empty() {
+            let msgs = dead_keys
+                .into_iter()
+                .map(|k| Msg {
+                    op: crate::format::ODELETE,
+                    k,
+                    v: Vec::new(),
+                })
+                .collect();
+            let mut st = self.snap_tree;
+            st.tgen = self.sb.nextgen;
+            self.upsert_snap_tree(&mut st, msgs)?;
+            self.snap_tree = st;
+            self.sb.snap_bp = st.bp;
+            self.sb.snap_ht = st.ht;
+            self.sync()?;
+        }
+
+        // Mark: the snapshot tree and every tree it lists.
+        let mut live: BTreeSet<u64> = BTreeSet::new();
+        let mut data: BTreeSet<u64> = BTreeSet::new();
+        let st = self.snap_tree;
+        self.check_btree(st.bp, st.ht, None, None, &mut live, &mut data)?;
+        let snaps = tree::scan_prefix(self, &st, &[KSNAP])?;
+        for (_, v) in &snaps {
+            let t = TreeMeta::unpack(v)?;
+            self.check_btree(t.bp, t.ht, None, None, &mut live, &mut data)?;
+        }
+        live.extend(data);
+
+        // Each arena's log chain (the committed part) is live too.
+        for a in &self.arenas {
+            let mut cur = a.loghd;
+            let mut raw = [0u8; BLKSZ];
+            let mut left = a.nlog;
+            while !cur.is_nil() && left > 0 {
+                left -= 1;
+                let addr = u64::try_from(cur.addr).map_err(|_| GefsError::Corrupt(String::from("bad log addr")))?;
+                live.insert(addr);
+                self.io.read_block(addr, &mut raw)?;
+                cur = crate::format::LogBlock::unpack(&raw, TLOG)?.logp;
+            }
+            live.insert(a.logtl_addr);
+        }
+
+        // Sweep: whatever is allocated and unmarked goes back.
+        let mut freed = 0u64;
+        for i in 0..self.arenas.len() {
+            let (start, end) = {
+                let a = &self.arenas[i];
+                (a.hd_addr + 2 * BLKSZ_U64, a.hd_addr + a.size)
+            };
+            let mut addr = start;
+            while addr + BLKSZ_U64 <= end {
+                if !live.contains(&addr) && !self.arenas[i].is_free(addr) {
+                    self.cache.remove(&addr);
+                    self.arenas[i].free_blk(&mut self.io, addr)?;
+                    freed += 1;
+                }
+                addr += BLKSZ_U64;
+            }
+        }
+        self.dead_blocks.clear();
+        self.sync()?;
+        Ok(freed)
+    }
+
     /// Returns `(total_bytes, used_bytes, free_bytes)` across all arenas.
     #[must_use]
     pub fn space_stats(&self) -> (u64, u64, u64) {
@@ -666,6 +757,14 @@ impl<B: BlockIo> GefsStore<B> {
         for (i, m) in piv.msgs.iter().enumerate() {
             if i > 0 && piv.msgs[i - 1].k > m.k {
                 return Err(GefsError::Corrupt(String::from("pivot msgs out of order")));
+            }
+            // A data pointer can still be sitting in a buffered message.
+            if m.op == OINSERT && m.k.first() == Some(&KDAT) && m.v.len() == 24 {
+                let dbp = Bptr::unpack(&m.v)?;
+                let daddr = u64::try_from(dbp.addr).map_err(|_| GefsError::Corrupt(String::from("bad data addr")))?;
+                if data_seen.insert(daddr) {
+                    let _ = self.read_checked(dbp)?;
+                }
             }
             if let Some(h) = hi
                 && m.k.as_slice() >= h

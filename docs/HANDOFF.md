@@ -1660,6 +1660,11 @@ passes on both architectures; none of it has run on the boards yet.
   superblock first and falls back to the other if its arenas will not replay.
   `gefs -s boot` starts a process that writes `sync` to `adm/ctl` every 30 s
   (only for the root, since it is a client of the server).
+- **`gc`** (`echo gc >/n/gadm/ctl`): mark-and-sweep that frees every allocated
+  block no label's tree, log chain or header refers to. It also drops the
+  snapshot-tree entries whose labels were deleted. This is the stand-in for
+  9front's deadlist: it reclaims what snapshot deletion and crashes leave
+  behind, but only when run. Nothing frees blocks automatically after a `snap`.
 - **acme `Put`** overwrites in place and then sets the length, and reports
   failures in `+Errors`.
 - **Storage drivers.** NVMe and virtio no longer desynchronise after a timeout:
@@ -1670,8 +1675,8 @@ passes on both architectures; none of it has run on the boards yet.
 
 Not done from group A: the on-disk log tail is still rewritten in place (a
 torn write can damage committed history, and the superblock fallback only
-helps if the older log still replays); gefs has no repair tool; snapshot trees (and the tree a snapshot was cloned
-from) still never reclaim blocks; nothing has run on the boards; the 512-byte
+helps if the older log still replays); gefs has no repair tool; the tree a snapshot was cloned from still
+never reclaims blocks by itself (run `gc`); nothing has run on the boards; the 512-byte
 sector assumption remains in FAT, GPT and AHCI.
 
 ## Open caveats

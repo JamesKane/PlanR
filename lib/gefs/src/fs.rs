@@ -784,6 +784,9 @@ impl<B: BlockIo> GefsFs<B> {
                     self.store.snapshot(old, new, false)?;
                     self.store.sync()?;
                 }
+                ["gc"] => {
+                    let _ = self.store.gc()?;
+                }
                 ["check"] => {
                     self.store.sync()?;
                     let _ = self.store.check()?;

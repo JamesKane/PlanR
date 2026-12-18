@@ -275,6 +275,48 @@ mod tests {
     }
 
     #[test]
+    fn gc_gives_back_blocks_of_deleted_snapshots_and_keeps_the_rest() {
+        let mut fs = GefsFs::ream(MemBlockIo::new(16 * 1024 * 1024), "eve").unwrap();
+        let root = fs.attach("main").unwrap();
+        let f = fs.create(&root, "data", 0o644, "eve").unwrap();
+        let big: Vec<u8> = (0..200_000u32).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        fs.write(&f, 0, &big, "eve").unwrap();
+        fs.store.sync().unwrap();
+        let free_before_snap = fs.store.space_stats().2;
+
+        // A snapshot pins the old blocks; rewriting the file then leaks them
+        // for good (no deadlist), even after the snapshot is deleted.
+        fs.exec_ctl("snap main s1\n").unwrap();
+        let root = fs.attach("main").unwrap();
+        let f = fs.walk(&root, "data").unwrap();
+        let other: Vec<u8> = (0..200_000u32).map(|i| u8::try_from((i * 7) % 253).unwrap()).collect();
+        fs.write(&f, 0, &other, "eve").unwrap();
+        fs.exec_ctl("sync\n").unwrap();
+        fs.exec_ctl("snap -d s1\n").unwrap();
+        let free_leaky = fs.store.space_stats().2;
+        assert!(free_leaky < free_before_snap, "the rewrite should have consumed space");
+
+        let freed = fs.store.gc().unwrap();
+        assert!(freed > 0, "gc found nothing to free");
+        let free_after = fs.store.space_stats().2;
+        assert!(free_after > free_leaky);
+        fs.store.check().unwrap();
+
+        // The live file is intact, also after a reload from the raw disk.
+        let raw = fs.store.io.data.clone();
+        let mut again = GefsFs::load(MemBlockIo::from_vec(raw)).unwrap();
+        again.store.check().unwrap();
+        let root = again.attach("main").unwrap();
+        let f = again.walk(&root, "data").unwrap();
+        let mut got = vec![0u8; other.len()];
+        let n = again.read(&f, 0, &mut got).unwrap();
+        assert_eq!(&got[..n], &other[..]);
+
+        // A second gc has nothing left to do.
+        assert_eq!(fs.store.gc().unwrap(), 0);
+    }
+
+    #[test]
     fn deterministic_fuzz_upsert_delete_sync_check() {
         let mem = MemBlockIo::new(16 * 1024 * 1024);
         let mut store = GefsStore::ream(mem, "eve").unwrap();
