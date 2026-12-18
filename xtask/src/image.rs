@@ -120,7 +120,9 @@ pub(crate) fn write_gefs(
     let mut gfs = gefs::GefsFs::ream(gefs::MemBlockIo::new(gefs_bytes), "eve").map_err(|e| e.to_string())?;
     let main_root = gfs.attach("main").map_err(|e| e.to_string())?;
     // Create standard Plan R mountpoint directories in the persistent root.
-    for dir in ["dev", "fd", "env", "proc", "srv", "bin", "tmp", "n", "usr"] {
+    for dir in [
+        "dev", "fd", "env", "proc", "srv", "bin", "tmp", "n", "mnt", "net", "usr",
+    ] {
         if gfs.walk(&main_root, dir).is_err() {
             let _ = gfs.create(&main_root, dir, gefs::fs::DMDIR | 0o755, "eve");
         }

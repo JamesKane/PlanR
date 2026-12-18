@@ -518,6 +518,7 @@ const BOOT_TESTS: &[BootTest] = &[
             "usb: xhci enumerates HID keyboard: ok",
             "rng: virtio-rng seeds CSPRNG and survives reset: ok",
             "net: virtio-net exchanges ARP and survives reset: ok",
+            "ip: loopback TCPv4/TCPv6 and UDPv4/UDPv6 end-to-end: ok",
         ]),
         every_profile: true,
         only: None,

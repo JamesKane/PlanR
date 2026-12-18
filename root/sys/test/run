@@ -89,6 +89,7 @@ fn checkusb {
 		status=''
 }
 check /dev/usb checkusb
+check /net eval 'test -e /net/ipifc/0/status && test -e /net/tcp/clone && grep -s 127.0.0.1 /net/ipifc/0/status'
 
 # The programs: what each is run as, and the status it should exit
 # with after its name and pid: '' for a normal exit, trap for a trap.

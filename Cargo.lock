@@ -142,6 +142,7 @@ dependencies = [
  "heap",
  "ksyms",
  "logring",
+ "net",
  "ninep",
  "regs",
 ]

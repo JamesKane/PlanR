@@ -7,7 +7,8 @@
 use crate::arch;
 use crate::drivers::{ahci, nvme, virtio_blk, virtio_net, virtio_rng, xhci};
 use crate::port::{
-    acpi, chan, clock, console, cpu, devmgr, dma, exec, heap, intr, mm, mmu, pci, proc, qlock, syscall, trap, uaccess,
+    acpi, chan, clock, console, cpu, devip, devmgr, dma, exec, heap, intr, mm, mmu, pci, proc, qlock, syscall, trap,
+    uaccess,
 };
 use crate::println;
 
@@ -116,6 +117,10 @@ const TESTS: &[(&str, TestFn)] = &[
     (
         "net: virtio-net exchanges ARP and survives reset",
         virtio_net::ktests::virtio_net_arp_and_reset,
+    ),
+    (
+        "ip: loopback TCPv4/TCPv6 and UDPv4/UDPv6 end-to-end",
+        devip::ktests::loopback_tcp_and_udp_dual_stack,
     ),
     ("exec: programs' memory is freed", exec::ktests::memory_freed),
     ("heap: collections allocate", heap::ktests::collections_work),

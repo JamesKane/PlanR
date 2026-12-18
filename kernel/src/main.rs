@@ -144,8 +144,10 @@ extern "C" fn boot_main(info: usize) -> ! {
     acpi::init_bus(acpi.as_ref().ok());
     pci::init(acpi.as_ref().ok());
     devmgr::probe_all();
+    port::devip::init();
     if interrupts.is_ok() {
         devcons::start_input();
+        port::devip::start_kproc();
     }
 
     match config.test_mode() {

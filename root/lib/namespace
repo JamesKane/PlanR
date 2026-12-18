@@ -14,6 +14,8 @@ bind -c #s /srv
 bind -b #P /dev
 bind -a #S /dev
 bind -a #u /dev
+bind -a #l /net
+bind -a #I /net
 
 # standard bin
 bind /$cputype/bin /bin
