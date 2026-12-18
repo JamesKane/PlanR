@@ -199,7 +199,7 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
 2. ✅ `lib/sec` core: constant-time helpers, SHA-2/3, BLAKE2/3, HMAC, HKDF,
    PBKDF2, bitsliced AES-128/256-GCM, ChaCha20-Poly1305; host-tested
    differentially against OpenSSL + RFC/NIST/Wycheproof vectors (ADR 0004).
-3. `lib/sec` asymmetric & X.509: constant-time `BigUint`, X25519, Ed25519,
+3. ✅ `lib/sec` asymmetric & X.509: constant-time `BigUint`, X25519, Ed25519,
    P-256 (ECDH/ECDSA), RSA-PSS/PKCS1v1.5 verify-only, ASN.1 DER X.509v3
    parser & PEM decoder; host-tested against OpenSSL.
 4. `virtio-net` (`#![forbid(unsafe_code)]`, multi-queue RX/TX on `virtio-pci`)

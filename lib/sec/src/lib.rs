@@ -10,13 +10,18 @@
 extern crate alloc;
 
 pub mod aes;
+pub mod bigint;
 pub mod blake;
 pub mod chacha;
 pub mod ct;
+pub mod curve25519;
 pub mod gcm;
 pub mod hmac;
+pub mod p256;
+pub mod rsa;
 pub mod sha2;
 pub mod sha3;
+pub mod x509;
 
 #[cfg(test)]
 mod tests {
@@ -394,5 +399,260 @@ mod tests {
         assert!(!cipher.decrypt_in_place(&nonce, &aad, &mut buf, &bad));
         assert!(cipher.decrypt_in_place(&nonce, &aad, &mut buf, &tag));
         assert_eq!(buf.as_slice(), pt.as_slice());
+    }
+
+    #[test]
+    fn x25519_matches_rfc7748() {
+        use crate::curve25519::{x25519, x25519_checked, x25519_public_key};
+
+        // RFC 7748 §5.2 test vector 1
+        let scalar: [u8; 32] = unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+            .try_into()
+            .unwrap();
+        let u: [u8; 32] = unhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            hex(&x25519(&scalar, &u)),
+            "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
+        );
+
+        // RFC 7748 §6.1 Alice/Bob DH exchange
+        let a_priv: [u8; 32] = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+            .try_into()
+            .unwrap();
+        let b_priv: [u8; 32] = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+            .try_into()
+            .unwrap();
+        let a_pub = x25519_public_key(&a_priv);
+        let b_pub = x25519_public_key(&b_priv);
+        assert_eq!(
+            hex(&a_pub),
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        );
+        assert_eq!(
+            hex(&b_pub),
+            "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+        );
+        let s1 = x25519_checked(&a_priv, &b_pub).unwrap();
+        let s2 = x25519_checked(&b_priv, &a_pub).unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(
+            hex(&s1),
+            "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+        );
+
+        // Low-order all-zero point must be rejected by x25519_checked.
+        assert!(x25519_checked(&a_priv, &[0u8; 32]).is_none());
+    }
+
+    #[test]
+    fn ed25519_matches_rfc8032() {
+        use crate::curve25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
+
+        // RFC 8032 §7.1 Test 1 (empty message)
+        let seed1: [u8; 32] = unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+            .try_into()
+            .unwrap();
+        let pk1 = ed25519_public_key(&seed1);
+        assert_eq!(
+            hex(&pk1),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+        let sig1 = ed25519_sign(&seed1, b"");
+        assert_eq!(
+            hex(&sig1),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+        assert!(ed25519_verify(&pk1, b"", &sig1));
+        assert!(!ed25519_verify(&pk1, b"x", &sig1));
+        let mut bad_sig = sig1;
+        bad_sig[63] ^= 0x80; // non-canonical S >= L
+        assert!(!ed25519_verify(&pk1, b"", &bad_sig));
+
+        // RFC 8032 §7.1 Test 2 (1-byte message 0x72)
+        let seed2: [u8; 32] = unhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+            .try_into()
+            .unwrap();
+        let pk2 = ed25519_public_key(&seed2);
+        assert_eq!(
+            hex(&pk2),
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+        );
+        let sig2 = ed25519_sign(&seed2, &[0x72]);
+        assert_eq!(
+            hex(&sig2),
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        );
+        assert!(ed25519_verify(&pk2, &[0x72], &sig2));
+    }
+
+    #[test]
+    fn p256_ecdh_and_ecdsa_work() {
+        use crate::p256::{
+            p256_ecdh, p256_ecdsa_raw_to_der, p256_ecdsa_sign_raw, p256_ecdsa_verify_der, p256_ecdsa_verify_raw,
+            p256_public_key,
+        };
+
+        let a_sec: [u8; 32] = unhex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+            .try_into()
+            .unwrap();
+        let b_sec: [u8; 32] = unhex("519b423d715f8b581f4fa8ee59f4771a5b44c8130b4e3eacca54a56dda72b464")
+            .try_into()
+            .unwrap();
+        let a_pub = p256_public_key(&a_sec).unwrap();
+        let b_pub = p256_public_key(&b_sec).unwrap();
+        let sh1 = p256_ecdh(&a_sec, &b_pub).unwrap();
+        let sh2 = p256_ecdh(&b_sec, &a_pub).unwrap();
+        assert_eq!(sh1, sh2);
+
+        // RFC 6979 A.2.5 P-256 + SHA-256("sample")
+        let sig = p256_ecdsa_sign_raw(&a_sec, b"sample").unwrap();
+        assert_eq!(
+            hex(&sig[..32]),
+            "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"
+        );
+        assert_eq!(
+            hex(&sig[32..64]),
+            "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+        );
+        assert!(p256_ecdsa_verify_raw(&a_pub, b"sample", &sig));
+        assert!(!p256_ecdsa_verify_raw(&a_pub, b"tamper", &sig));
+
+        let der = p256_ecdsa_raw_to_der(&sig);
+        assert!(p256_ecdsa_verify_der(&a_pub, b"sample", &der));
+        assert!(!p256_ecdsa_verify_der(&a_pub, b"tamper", &der));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn x509_parses_and_verifies_openssl_ed25519_p256_and_rsa_certs() {
+        use crate::x509::{Certificate, PublicKey, SignatureAlg, pem_decode};
+
+        let tmp = std::env::temp_dir().join(format!("planr-sec-x509-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let cases: &[(&str, &[&str], SignatureAlg)] = &[
+            (
+                "ed25519",
+                &[
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ed25519",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=ed.planr.local",
+                    "-addext",
+                    "subjectAltName=DNS:ed.planr.local,DNS:*.planr.local,IP:10.0.2.15",
+                ],
+                SignatureAlg::Ed25519,
+            ),
+            (
+                "p256",
+                &[
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-sha256",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=p256.planr.local",
+                ],
+                SignatureAlg::EcdsaP256Sha256,
+            ),
+            (
+                "rsa-pkcs1",
+                &[
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-sha256",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=rsa.planr.local",
+                ],
+                SignatureAlg::RsaPkcs1Sha256,
+            ),
+            (
+                "rsa-pss",
+                &[
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-sha256",
+                    "-sigopt",
+                    "rsa_padding_mode:pss",
+                    "-sigopt",
+                    "rsa_pss_saltlen:digest",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=pss.planr.local",
+                ],
+                SignatureAlg::RsaPssSha256,
+            ),
+        ];
+
+        for &(label, base_args, want_alg) in cases {
+            let key_path = tmp.join(format!("{label}.key"));
+            let cert_path = tmp.join(format!("{label}.pem"));
+            let mut args: Vec<String> = base_args.iter().map(|s| (*s).to_string()).collect();
+            args.push("-keyout".into());
+            args.push(key_path.display().to_string());
+            args.push("-out".into());
+            args.push(cert_path.display().to_string());
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let _ = openssl_stdout(&refs, &[]);
+
+            let pem_bytes = std::fs::read(&cert_path).unwrap();
+            let blocks = pem_decode(&pem_bytes);
+            assert_eq!(blocks.len(), 1, "{label} pem blocks");
+            assert_eq!(blocks[0].0, "CERTIFICATE");
+
+            let cert = Certificate::parse_der(&blocks[0].1).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(cert.sig_alg, want_alg, "{label} sig alg");
+            assert!(
+                cert.verify_signature(&cert.public_key),
+                "{label} self-signed verify failed"
+            );
+
+            // Tampering with TBS must invalidate signature.
+            let mut tampered = cert.clone();
+            tampered.tbs_raw[10] ^= 0x01;
+            assert!(
+                !tampered.verify_signature(&cert.public_key),
+                "{label} tampered cert accepted"
+            );
+
+            match label {
+                "ed25519" => {
+                    assert!(matches!(cert.public_key, PublicKey::Ed25519(_)));
+                    assert!(cert.matches_host("ed.planr.local"));
+                    assert!(cert.matches_host("sub.planr.local"));
+                    assert!(!cert.matches_host("evil.other.local"));
+                }
+                "p256" => {
+                    assert!(matches!(cert.public_key, PublicKey::P256(_)));
+                    assert!(cert.matches_host("p256.planr.local"));
+                }
+                _ => {
+                    assert!(matches!(cert.public_key, PublicKey::Rsa(_)));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
