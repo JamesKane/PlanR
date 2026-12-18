@@ -81,6 +81,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "draw"
+version = "0.1.0"
+dependencies = [
+ "memdraw",
+ "r",
+ "ttf",
+]
+
+[[package]]
 name = "elf"
 version = "0.1.0"
 

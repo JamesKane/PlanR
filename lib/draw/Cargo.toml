@@ -1,0 +1,15 @@
+[package]
+name = "draw"
+description = "Plan R user-space graphics library: Display, Font (TTF subfonts), Mouse/Kbd, menuhit, and Frame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+memdraw = { path = "../memdraw" }
+r = { path = "../r" }
+ttf = { path = "../ttf" }
+
+[lints]
+workspace = true

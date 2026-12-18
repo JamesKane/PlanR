@@ -213,6 +213,11 @@ pub fn top() -> usize {
 
 /// The program's heap.
 #[cfg(all(not(test), target_os = "none"))]
+pub(crate) fn with_lock<T>(f: impl FnOnce() -> T) -> T {
+    global::with_lock(f)
+}
+
+#[cfg(all(not(test), target_os = "none"))]
 mod global {
     use core::alloc::{GlobalAlloc, Layout};
     use core::cell::UnsafeCell;
@@ -268,6 +273,13 @@ mod global {
 
     pub(super) fn top() -> usize {
         HEAP.with(|a| a.top())
+    }
+
+    /// Runs `f` while holding the global allocator spinlock (without touching
+    /// the arena). Used by `r::thread::rfork_proc` so a `CoW` child never
+    /// snapshots `HEAP.locked == true` from a sibling `RFMEM` thread.
+    pub(crate) fn with_lock<T>(f: impl FnOnce() -> T) -> T {
+        HEAP.with(|_| f())
     }
 
     #[global_allocator]

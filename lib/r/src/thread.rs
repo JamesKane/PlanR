@@ -143,6 +143,22 @@ mod imp {
 
 pub use imp::Semaphore;
 
+/// Safe `CoW` `rfork` callable from a process that has active `RFMEM` threads.
+///
+/// Acquires `lib/r`'s global heap lock across `Sys::Rfork` and releases it
+/// immediately in both parent and child, preventing the child from snapshotting
+/// a locked allocator. The child should perform only syscalls and `exec`
+/// without acquiring parent `r::thread::Mutex`es.
+#[cfg(all(not(test), target_os = "none"))]
+pub fn rfork_proc(flags: abi::RforkFlags) -> Result<u64, Error> {
+    crate::heap::with_lock(|| crate::rfork(flags))
+}
+
+#[cfg(not(all(not(test), target_os = "none")))]
+pub fn rfork_proc(_flags: abi::RforkFlags) -> Result<u64, Error> {
+    Err(Error::from_text(b"rfork_proc unsupported on host"))
+}
+
 // ---------------------------------------------------------------------------
 // Mutex<T>
 // ---------------------------------------------------------------------------
