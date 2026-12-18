@@ -43,6 +43,11 @@ pub struct Database {
 
 impl Database {
     #[must_use]
+    pub const fn new() -> Self {
+        Self { tuples: Vec::new() }
+    }
+
+    #[must_use]
     pub fn parse(text: &str) -> Self {
         let mut db = Self::default();
         db.append(text);

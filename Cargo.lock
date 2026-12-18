@@ -40,6 +40,9 @@ dependencies = [
  "abi",
  "flate",
  "gpt",
+ "ndb",
+ "net",
+ "ninep",
  "r",
  "regexp",
 ]

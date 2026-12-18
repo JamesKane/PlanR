@@ -1,0 +1,21 @@
+#!/bin/rc
+# 9fs: mount a Plan R / Plan 9 9P file service on /n/<name>
+
+rfork e
+if(~ $#* 0){
+	echo 'usage: 9fs name [mtpt]' >[1=2]
+	exit usage
+}
+
+name=$1
+if(~ $#* 1)
+	mtpt=/n/$name
+if not
+	mtpt=$2
+
+if(test -e /srv/$name){
+	mount -c /srv/$name $mtpt
+	exit $status
+}
+
+srv -m $name $name $mtpt

@@ -215,7 +215,7 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
 8. ✅ `libr` user threads/channels (`r::thread` on `rfork(RFPROC|RFMEM)`),
    `r::dial`/`announce`/`listen`/`accept`, and `lib/ndb` (`ndb(6)` parser &
    queries).
-9. Core network commands: `ndb/{cs,dns,query}`, `ip/{ipconfig,ping}`
+9. ✅ Core network commands: `ndb/{cs,dns,query}`, `ip/{ipconfig,ping}`
    (static, DHCPv4, IPv6 SLAAC/DHCPv6), `srv`, and `/rc/bin/9fs`.
 10. TLS 1.3 (`lib/sec::tls` RFC 8446 client/server + PSK), kernel `#a`
     (`devtls` AEAD record layer), `tlsclient`, `tlssrv`, and `hget`;

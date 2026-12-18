@@ -42,9 +42,8 @@ mod imp {
 
         pub fn acquire(&self) {
             loop {
-                match crate::semacquire(&self.val, true) {
-                    Ok(true) => return,
-                    Ok(false) | Err(_) => {}
+                if let Ok(true) = crate::semacquire(&self.val, true) {
+                    return;
                 }
             }
         }

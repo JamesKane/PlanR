@@ -663,11 +663,17 @@ impl NetStack {
         }
     }
 
-    fn ingest_ipv4(&mut self, _iface_id: usize, pkt: &[u8], now_ms: u64) {
+    fn ingest_ipv4(&mut self, iface_id: usize, pkt: &[u8], now_ms: u64) {
         let Some((hdr, frag)) = Ipv4Header::parse(pkt) else {
             return;
         };
-        if !hdr.dst.is_broadcast() && !hdr.dst.is_multicast() && !self.is_local_ip(IpAddr::V4(hdr.dst)) {
+        let is_dhcp_preconfig =
+            hdr.proto == PROTO_UDP && self.ifaces.get(iface_id).is_some_and(|i| i.first_v4().is_none());
+        if !hdr.dst.is_broadcast()
+            && !hdr.dst.is_multicast()
+            && !self.is_local_ip(IpAddr::V4(hdr.dst))
+            && !is_dhcp_preconfig
+        {
             return;
         }
         let Some(payload) = self.reasm.feed(hdr, frag, now_ms) else {

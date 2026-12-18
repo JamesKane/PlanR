@@ -173,6 +173,9 @@ bench = false
 abi = { path = "../../lib/abi" }
 flate = { path = "../../lib/flate" }
 gpt = { path = "../../lib/gpt" }
+ndb = { path = "../../lib/ndb" }
+net = { path = "../../lib/net" }
+ninep = { path = "../../lib/9p", features = ["server"] }
 r = { path = "../../lib/r" }
 regexp = { path = "../../lib/regexp" }
 
@@ -248,5 +251,41 @@ bench = false
 [[bin]]
 name = "usbkb"
 path = "src/bin/usbkb.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ndbquery"
+path = "src/bin/ndbquery.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ndbcs"
+path = "src/bin/ndbcs.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ndbdns"
+path = "src/bin/ndbdns.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ipconfig"
+path = "src/bin/ipconfig.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ping"
+path = "src/bin/ping.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "srv"
+path = "src/bin/srv.rs"
 test = false
 bench = false

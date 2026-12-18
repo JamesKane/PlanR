@@ -1,0 +1,24 @@
+# Plan R local network database (ndb(6))
+database=
+	file=/lib/ndb/local
+
+ip=127.0.0.1 sys=localhost dom=localhost
+ip=::1 sys=localhost dom=localhost
+
+ipnet=planr ip=10.0.2.0 ipmask=255.255.255.0
+	ipgw=10.0.2.2
+	dns=10.0.2.3
+	authdom=planr.local
+
+# Standard Plan 9 / Plan R service names
+tcp=dns port=53
+udp=dns port=53
+tcp=http port=80
+tcp=https port=443
+tcp=9fs port=564
+tcp=ticket port=567
+tcp=secstore port=5356
+tcp=exportfs port=17007
+tcp=ncpu port=17010
+tcp=cpu port=17013
+tcp=rcpu port=17019

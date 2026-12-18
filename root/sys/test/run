@@ -90,6 +90,23 @@ fn checkusb {
 }
 check /dev/usb checkusb
 check /net eval 'test -e /net/ipifc/0/status && test -e /net/tcp/clone && grep -s 127.0.0.1 /net/ipifc/0/status'
+fn checknetcmds {
+	if(! ~ `{ndb/query sys localhost ip} 127.0.0.1)
+		status=ndbquery
+	if not if(! @{rfork n; ndb/cs && ip/ping -q -n 2 -i 10 localhost >/dev/null && ip/ping -q -n 2 -i 10 ::1 >/dev/null})
+		status=pinglo
+	if not if(test -e '#l0/ether0/addr'){
+		if(! ip/ipconfig)
+			status=ipconfig
+		if not if(! ip/ping -q -n 2 -i 10 10.0.2.2 >/dev/null)
+			status=pinggw
+		if not
+			status=''
+	}
+	if not
+		status=''
+}
+check netcmds checknetcmds
 
 # The programs: what each is run as, and the status it should exit
 # with after its name and pid: '' for a normal exit, trap for a trap.
