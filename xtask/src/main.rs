@@ -760,7 +760,7 @@ fn write_images(built: &[Built], name: &str, config: &str) -> Result<Vec<PathBuf
 const HOST_TESTED: &[&str] = &[
     "ninep", "abi", "acpi", "auth", "awk", "bootarc", "bootinfo", "devtree", "diff", "dossrv", "elf", "fat", "fbtext",
     "flate", "frames", "gefs", "gefs_cmd", "gpt", "grep", "heap", "ksyms", "logring", "mk", "ndb", "net", "r", "rc",
-    "regexp", "regs", "sec", "tar", "uefi", "xtask",
+    "regexp", "regs", "rterm", "sec", "tar", "uefi", "xtask",
 ];
 
 fn with_packages(c: &mut Command, packages: &[&str]) {

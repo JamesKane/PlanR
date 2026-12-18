@@ -237,6 +237,16 @@ name = "regs"
 version = "0.1.0"
 
 [[package]]
+name = "rterm"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "auth",
+ "ninep",
+ "sec",
+]
+
+[[package]]
 name = "sec"
 version = "0.1.0"
 

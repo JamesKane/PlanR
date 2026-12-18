@@ -13,7 +13,7 @@ use std::process::Command;
 use crate::json::{self, Value};
 
 /// Host-zone packages: run on the development machine, never ship.
-const HOST_ZONE: &[&str] = &["xtask"];
+const HOST_ZONE: &[&str] = &["xtask", "rterm"];
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
