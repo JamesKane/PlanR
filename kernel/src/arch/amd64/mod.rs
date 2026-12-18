@@ -494,3 +494,42 @@ pub(crate) fn dma_invalidate_range(_virt: u64, _len: usize) {
     // SAFETY: memory fence only.
     unsafe { asm!("lfence", options(nostack, preserves_flags)) };
 }
+
+/// Reads 64 bits of hardware entropy via `RDRAND` if CPUID reports support.
+pub(crate) fn hw_random_u64() -> Option<u64> {
+    let ecx: u32;
+    // SAFETY: CPUID leaf 1 is universally available on x86-64.
+    unsafe {
+        asm!(
+            "push rbx",
+            "mov eax, 1",
+            "cpuid",
+            "pop rbx",
+            out("ecx") ecx,
+            out("eax") _,
+            out("edx") _,
+            options(nomem),
+        );
+    }
+    if ecx & (1 << 30) == 0 {
+        return None;
+    }
+    for _ in 0..10 {
+        let mut val: u64;
+        let mut ok: u8;
+        // SAFETY: CPUID confirmed RDRAND support above.
+        unsafe {
+            asm!(
+                "rdrand {val}",
+                "setc {ok}",
+                val = out(reg) val,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack),
+            );
+        }
+        if ok != 0 {
+            return Some(val);
+        }
+    }
+    None
+}

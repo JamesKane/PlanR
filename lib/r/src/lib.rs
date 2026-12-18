@@ -834,6 +834,12 @@ pub fn fauth(fd: Fd, aname: &CStr) -> Result<Fd, Error> {
     unsafe { call_n(Sys::Fauth, [fd as u64, ptr(aname), 0, 0, 0, 0]) }
 }
 
+/// Fills `buf` with cryptographically strong random bytes via `getrandom(2)`.
+pub fn getrandom(buf: &mut [u8]) -> Result<usize, Error> {
+    // SAFETY: the kernel writes at most `buf.len()` bytes into `buf`.
+    unsafe { call_n(Sys::Getrandom, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0, 0]) }
+}
+
 #[cfg(all(not(test), target_os = "none"))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {

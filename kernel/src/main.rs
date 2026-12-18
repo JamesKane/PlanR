@@ -128,6 +128,7 @@ extern "C" fn boot_main(info: usize) -> ! {
         Err(e) => println!("intr: {e}; continuing without interrupts"),
     }
     devrtc::init(info.boot_time);
+    port::rng::init();
     let cons_kind = match source {
         ConsoleSource::Spcr(_) => "spcr-uart",
         ConsoleSource::Dbg2(_) => "dbg2-uart",
@@ -135,6 +136,7 @@ extern "C" fn boot_main(info: usize) -> ! {
     };
     devmgr::init(arch::NAME, cons_kind);
     drivers::virtio_blk::register();
+    drivers::virtio_rng::register();
     drivers::nvme::register();
     drivers::ahci::register();
     drivers::xhci::register();

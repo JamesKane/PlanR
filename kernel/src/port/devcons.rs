@@ -40,6 +40,7 @@ const FILES: &[(&str, u64, u64, u32)] = &[
     ("osversion", 4, 0, 0o444),
     ("pid", 5, 12, 0o444),
     ("ppid", 6, 12, 0o444),
+    ("random", 14, 0, 0o444),
     ("reboot", 12, 0, 0o220),
     ("sysname", 7, 0, 0o664),
     ("time", 8, 0, 0o444),
@@ -59,6 +60,7 @@ const QZERO: u64 = 10;
 const QCONSCTL: u64 = 11;
 const QREBOOT: u64 = 12;
 const QKBIN: u64 = 13;
+const QRANDOM: u64 = 14;
 
 /// The longest `sysname` buffer in 9front (`devcons.c`: `char tmp[256]`).
 const SYSNAME_MAX: usize = 256;
@@ -186,6 +188,10 @@ impl Dev for Cons {
             QNULL => Ok(0),
             QZERO => {
                 buf.fill(0);
+                Ok(buf.len())
+            }
+            QRANDOM => {
+                crate::port::rng::fill_bytes(buf);
                 Ok(buf.len())
             }
             p => Ok(dev::read_bytes(text(p).ok_or(ENONEXIST)?.as_bytes(), buf, offset)),

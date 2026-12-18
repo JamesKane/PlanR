@@ -156,8 +156,9 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let pdev = pci::device(cx.id)?;
     let vpci = VirtioPci::init(cx.id, &pdev, 0)?;
     let vq = vpci.setup_queue(cx.id, 0)?;
-    let cap_lo = vpci.device_cfg().read32(0).map_err(|_| "virtio-blk cap")?;
-    let cap_hi = vpci.device_cfg().read32(4).map_err(|_| "virtio-blk cap")?;
+    let dev_cfg = vpci.device_cfg().ok_or("virtio-blk missing device cfg")?;
+    let cap_lo = dev_cfg.read32(0).map_err(|_| "virtio-blk cap")?;
+    let cap_hi = dev_cfg.read32(4).map_err(|_| "virtio-blk cap")?;
     let sectors = (u64::from(cap_hi) << 32) | u64::from(cap_lo);
     vpci.set_driver_ok()?;
 

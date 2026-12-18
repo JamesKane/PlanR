@@ -394,3 +394,32 @@ pub(crate) fn dma_clean_range(virt: u64, len: usize) {
 pub(crate) fn dma_invalidate_range(virt: u64, len: usize) {
     dma_clean_range(virt, len);
 }
+
+/// Reads 64 bits of hardware entropy via `RNDR` (`FEAT_RNG`) if supported.
+pub(crate) fn hw_random_u64() -> Option<u64> {
+    let isar0: u64;
+    // SAFETY: `ID_AA64ISAR0_EL1` is readable at EL1.
+    unsafe { asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack)) };
+    if (isar0 >> 60) == 0 {
+        return None;
+    }
+    for _ in 0..10 {
+        let val: u64;
+        let nzcv: u64;
+        // SAFETY: `FEAT_RNG` is advertised in `ID_AA64ISAR0_EL1.RNDR`; `s3_3_c2_c4_0` is `RNDR`.
+        unsafe {
+            asm!(
+                "mrs {val}, s3_3_c2_c4_0",
+                "mrs {nzcv}, nzcv",
+                val = out(reg) val,
+                nzcv = out(reg) nzcv,
+                options(nomem, nostack),
+            );
+        }
+        // Z flag (bit 30) is clear when RNDR returned valid entropy.
+        if nzcv & (1 << 30) == 0 {
+            return Some(val);
+        }
+    }
+    None
+}

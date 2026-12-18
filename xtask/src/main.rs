@@ -514,6 +514,7 @@ const BOOT_TESTS: &[BootTest] = &[
             "sd: nvme read, write, flush, and reset: ok",
             "sd: ahci read, write, flush, and reset: ok",
             "usb: xhci enumerates HID keyboard: ok",
+            "rng: virtio-rng seeds CSPRNG and survives reset: ok",
         ]),
         every_profile: true,
         only: None,

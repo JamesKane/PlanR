@@ -38,6 +38,7 @@ pub(crate) mod pgrp;
 pub(crate) mod proc;
 pub(crate) mod qio;
 pub(crate) mod qlock;
+pub(crate) mod rng;
 pub(crate) mod segment;
 pub(crate) mod sema;
 pub(crate) mod syscall;

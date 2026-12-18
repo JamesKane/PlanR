@@ -23,7 +23,6 @@ use crate::port::uaccess::{self, BadAddress};
 use crate::port::{clock, devrtc, exec, sema, sysfile};
 
 const EBADSYS: &str = "bad system call";
-const ENOTYET: &str = "system call not yet implemented";
 const ESOVERLAP: &str = "segments overlap";
 
 type SysResult = Result<u64, Error>;
@@ -68,6 +67,7 @@ pub(crate) fn dispatch(number: u64, args: [u64; abi::MAX_ARGS], u: &mut Ureg) ->
         Some(Sys::Await) => await_(args[0], args[1]),
         Some(Sys::Brk) => brk(args[0]),
         Some(Sys::Settls) => settls(args[0]),
+        Some(Sys::Getrandom) => getrandom(a0, a1),
         Some(Sys::Sleep) => sleep(args[0]),
         Some(Sys::Alarm) => Ok(alarm(a0)),
         Some(Sys::Nsec) => Ok(devrtc::nanoseconds()),
@@ -79,7 +79,6 @@ pub(crate) fn dispatch(number: u64, args: [u64; abi::MAX_ARGS], u: &mut Ureg) ->
         Some(Sys::Segdetach) => segdetach(a0),
         Some(Sys::Segfree) => segfree(a0, a1),
         Some(Sys::Segflush) => segflush(a0, a1),
-        Some(_) => Err(Error::from(ENOTYET)),
         None => Err(Error::from(EBADSYS)),
     };
     Some(abi::encode(r.map_err(|e| {
@@ -261,6 +260,22 @@ fn settls(addr: u64) -> SysResult {
     uaccess::check(addr, 0).map_err(|_| EBADARG)?;
     proc::set_tls(addr);
     Ok(0)
+}
+
+/// `getrandom(buf, n) -> n`: fills `buf` with cryptographically strong
+/// random bytes from the kernel CSPRNG (capped at 64 KiB per call).
+fn getrandom(buf: u64, n: u64) -> SysResult {
+    const MAX_LEN: usize = 64 * 1024;
+    let total = usize::try_from(n).unwrap_or(MAX_LEN).min(MAX_LEN);
+    let mut tmp = [0u8; 4096];
+    let mut done = 0usize;
+    while done < total {
+        let take = (total - done).min(tmp.len());
+        crate::port::rng::fill_bytes(&mut tmp[..take]);
+        uaccess::copy_out(buf.wrapping_add(done as u64), &tmp[..take])?;
+        done += take;
+    }
+    Ok(done as u64)
 }
 
 /// The counter time `ms` milliseconds from now.

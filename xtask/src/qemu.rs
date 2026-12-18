@@ -82,6 +82,7 @@ fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Comm
     c.arg("-drive")
         .arg(format!("if=none,id=disk,format=raw,file={}", img.display()));
     c.args(["-device", "virtio-blk-pci,drive=disk"]);
+    c.args(["-device", "virtio-rng-pci"]);
     if m.nvme {
         let nvme_img = dir.join("nvme-scratch.img");
         let f = std::fs::File::create(&nvme_img).map_err(|e| format!("creating {}: {e}", nvme_img.display()))?;

@@ -25,7 +25,8 @@ fn run(_: r::Args) -> Result<(), &'static str> {
     env()?;
     exec_path()?;
     notes()?;
-    time()
+    time()?;
+    random()
 }
 
 fn dirs() -> Check {
@@ -149,4 +150,18 @@ fn time() -> Check {
     r::remove(c"/env/timezone").map_err(|_| "remove failed")?;
     ensure(tm.zone == "EST" && tm.tzoff == -18000, "the zone from /env/timezone")?;
     ensure(r::time::tm2sec(&tm) == t, "tm2sec of localtime")
+}
+
+fn random() -> Check {
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    ensure(r::getrandom(&mut a).ok() == Some(32), "getrandom 1 failed")?;
+    ensure(r::getrandom(&mut b).ok() == Some(32), "getrandom 2 failed")?;
+    ensure(a != [0u8; 32] && b != [0u8; 32] && a != b, "getrandom duplicate/zero")?;
+
+    let fd = r::open(c"/dev/random", READ).map_err(|_| "cannot open /dev/random")?;
+    let mut c = [0u8; 32];
+    let n = r::read(fd, &mut c).map_err(|_| "read /dev/random failed")?;
+    let _ = r::close(fd);
+    ensure(n == 32 && c != [0u8; 32] && c != a && c != b, "/dev/random invalid")
 }

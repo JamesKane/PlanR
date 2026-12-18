@@ -155,7 +155,7 @@ pub(crate) struct VirtioPci {
     notify: KernelMmio,
     notify_mult: u32,
     isr: Option<KernelMmio>,
-    device_cfg: KernelMmio,
+    device_cfg: Option<KernelMmio>,
 }
 
 impl VirtioPci {
@@ -205,7 +205,7 @@ impl VirtioPci {
         let common = map_cap(common_loc.ok_or("virtio missing COMMON_CFG")?)?;
         let notify = map_cap(notify_loc.ok_or("virtio missing NOTIFY_CFG")?)?;
         let isr = isr_loc.and_then(|l| map_cap(l).ok());
-        let device_cfg = map_cap(dev_loc.ok_or("virtio missing DEVICE_CFG")?)?;
+        let device_cfg = dev_loc.map(map_cap).transpose()?;
 
         // Reset device and acknowledge.
         common.write8(COMMON_STATUS, 0).map_err(|_| "virtio reset")?;
@@ -251,8 +251,8 @@ impl VirtioPci {
         })
     }
 
-    pub(crate) fn device_cfg(&self) -> &KernelMmio {
-        &self.device_cfg
+    pub(crate) fn device_cfg(&self) -> Option<&KernelMmio> {
+        self.device_cfg.as_ref()
     }
 
     pub(crate) fn notify_mmio(&self) -> &KernelMmio {
