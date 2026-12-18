@@ -169,6 +169,13 @@ name = "logring"
 version = "0.1.0"
 
 [[package]]
+name = "memdraw"
+version = "0.1.0"
+dependencies = [
+ "flate",
+]
+
+[[package]]
 name = "mk"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,13 @@
+[package]
+name = "memdraw"
+description = "Pure-Rust Plan R memdraw, memlayer, #i draw wire protocol, and PNG/PPM codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+flate = { path = "../flate" }
+
+[lints]
+workspace = true
