@@ -132,6 +132,11 @@ pub(crate) fn write_gefs(
             let _ = gfs.create(&n_dir, sub, gefs::fs::DMDIR | 0o755, "eve");
         }
     }
+    if let Ok(mnt_dir) = gfs.walk(&main_root, "mnt") {
+        for sub in ["term", "factotum", "keys"] {
+            let _ = gfs.create(&mnt_dir, sub, gefs::fs::DMDIR | 0o755, "eve");
+        }
+    }
     if let Ok(usr_dir) = gfs.walk(&main_root, "usr") {
         let eve_dir = gfs
             .walk(&usr_dir, "eve")

@@ -731,6 +731,59 @@ where
     })
 }
 
+// ---------------------------------------------------------------------------
+// Plan R `rcpu` multiplexed TLS 1.3 framing (shared by `cpu` and `tools/rterm`)
+// ---------------------------------------------------------------------------
+
+/// Multiplexed channel tags for Plan R's `rcpu` session over TLS 1.3.
+pub mod rcpu {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use crate::AuthIo;
+
+    /// Client -> Server stdin bytes (empty payload signals stdin EOF).
+    pub const CHAN_STDIN: u8 = 1;
+    /// Server -> Client stdout/stderr bytes.
+    pub const CHAN_STDOUT: u8 = 2;
+    /// Server (9P client mounting `/mnt/term`) -> Client (9P exporter) `Tmsg`.
+    pub const CHAN_9P_C2S: u8 = 3;
+    /// Client (9P exporter) -> Server (`devmnt` `/mnt/term`) `Rmsg`.
+    pub const CHAN_9P_S2C: u8 = 4;
+    /// Server -> Client child exit status string.
+    pub const CHAN_EXIT: u8 = 5;
+
+    /// Writes one `[chan: u8, len: u32_be, payload]` frame.
+    pub fn write_frame<T: AuthIo>(io: &mut T, chan: u8, payload: &[u8]) -> Result<(), &'static str> {
+        let len = u32::try_from(payload.len()).map_err(|_| "rcpu: frame too large")?;
+        let mut hdr = [0u8; 5];
+        hdr[0] = chan;
+        hdr[1..5].copy_from_slice(&len.to_be_bytes());
+        io.write_all(&hdr)?;
+        if !payload.is_empty() {
+            io.write_all(payload)?;
+        }
+        Ok(())
+    }
+
+    /// Reads one `[chan: u8, len: u32_be, payload]` frame.
+    pub fn read_frame<T: AuthIo>(io: &mut T) -> Result<(u8, Vec<u8>), &'static str> {
+        let mut hdr = [0u8; 5];
+        io.read_exact(&mut hdr)?;
+        let chan = hdr[0];
+        let len = usize::try_from(u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]))
+            .map_err(|_| "rcpu: bad frame length")?;
+        if len > 256 * 1024 {
+            return Err("rcpu: frame overflow");
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            io.read_exact(&mut payload)?;
+        }
+        Ok((chan, payload))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

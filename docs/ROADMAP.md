@@ -227,7 +227,7 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
     `auth/secstore`/`secstored`.
 13. ✅ Distributed namespace tools: `exportfs` (multi-threaded 9P exporter),
     `import`, `srvfs`, and `listen`.
-14. `aan` (Always-Available Network reconnectable stream proxy) and `cpu`
+14. ✅ `aan` (Always-Available Network reconnectable stream proxy) and `cpu`
     (TLS 1.3 + `p9r1` PAKE client & server mounting `/mnt/term`).
 15. Host `drawterm`-equivalent client (`tools/rterm`, host-zone zero-dep
     Rust sharing `lib/sec`, `lib/9p`, `lib/auth`; text CPU+9P in P5, GUI

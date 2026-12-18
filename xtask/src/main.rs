@@ -206,6 +206,7 @@ const USER_PROGRAMS: &[(&str, &[&str])] = &[
     (
         "cmds",
         &[
+            "aan",
             "authsrv",
             "basename",
             "bind",
@@ -214,6 +215,7 @@ const USER_PROGRAMS: &[(&str, &[&str])] = &[
             "cleanname",
             "cmp",
             "cp",
+            "cpu",
             "date",
             "diskgpt",
             "diskparts",

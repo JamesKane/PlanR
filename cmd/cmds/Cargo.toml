@@ -363,3 +363,15 @@ name = "listen"
 path = "src/bin/listen.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "aan"
+path = "src/bin/aan.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "cpu"
+path = "src/bin/cpu.rs"
+test = false
+bench = false
