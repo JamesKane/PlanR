@@ -47,6 +47,7 @@ const P_CMD: usize = 0x18;
 const P_TFD: usize = 0x20;
 const P_SIG: usize = 0x24;
 const P_SSTS: usize = 0x28;
+const P_SCTL: usize = 0x2c;
 const P_SERR: usize = 0x30;
 const P_CI: usize = 0x38;
 
@@ -121,13 +122,62 @@ impl PortInner {
         self.pwrite(P_CMD, cmd | P_CMD_SUD | P_CMD_POD | P_CMD_FRE | P_CMD_ST)
     }
 
+    /// Brings the port back to a usable state after an error or a timeout:
+    /// stops the command engine, clears the error state, issues a COMRESET if
+    /// the device is still busy, and restarts. A command that was in flight is
+    /// dead afterwards, so its buffers are safe to reuse.
+    fn recover(&mut self) -> Result<()> {
+        let _ = self.stop_cmd();
+        self.pwrite(P_IS, 0xffff_ffff)?;
+        self.pwrite(P_SERR, 0xffff_ffff)?;
+        if self.pread(P_TFD)? & (P_TFD_BSY | P_TFD_DRQ) != 0 {
+            // COMRESET: hold DET=1 for over a millisecond, then release.
+            let sctl = self.pread(P_SCTL)?;
+            self.pwrite(P_SCTL, (sctl & !0xf) | 1)?;
+            for _ in 0..2_000_000u32 {
+                core::hint::spin_loop();
+            }
+            self.pwrite(P_SCTL, sctl & !0xf)?;
+            let mut up = false;
+            for _ in 0..50_000_000u32 {
+                if self.pread(P_SSTS)? & 0xf == 3 {
+                    up = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            self.pwrite(P_SERR, 0xffff_ffff)?;
+            if !up {
+                return Err("ahci device did not come back after COMRESET".into());
+            }
+        }
+        self.start_cmd()
+    }
+
     fn exec(&mut self, ata_cmd: u8, lba: u64, count: u16, data_len: usize, is_write: bool) -> Result<()> {
+        let res = self.exec_once(ata_cmd, lba, count, data_len, is_write);
+        if res.is_err() {
+            // Leave the port working for the next command (and say why this
+            // one failed rather than leaving every later command to time out).
+            if let Err(e) = self.recover() {
+                crate::println!("ahci: port {} recovery failed: {}", self.port, e.as_str());
+            }
+        }
+        res
+    }
+
+    fn exec_once(&mut self, ata_cmd: u8, lba: u64, count: u16, data_len: usize, is_write: bool) -> Result<()> {
         // Wait for port idle (BSY=0, DRQ=0).
+        let mut idle = false;
         for _ in 0..5_000_000u32 {
             if self.pread(P_TFD)? & (P_TFD_BSY | P_TFD_DRQ) == 0 {
+                idle = true;
                 break;
             }
             core::hint::spin_loop();
+        }
+        if !idle {
+            return Err("ahci port busy".into());
         }
 
         // Clear pending interrupt & error bits.
@@ -189,7 +239,8 @@ impl PortInner {
         for _ in 0..50_000_000u32 {
             let ci = self.pread(P_CI)?;
             let is = self.pread(P_IS)?;
-            if is & (1 << 30) != 0 {
+            // TFES (30), HBFS (29), HBDS (28), IFS (27): all fatal to the command.
+            if is & (0xf << 27) != 0 {
                 // Task file error status
                 let _ = self.pwrite(P_IS, is);
                 return Err("ahci task file error".into());
@@ -282,8 +333,17 @@ impl DriverBinding for AhciBinding {
     fn stop(&mut self, _cx: &mut StopCx) {
         for (name, dev) in self.units.drain(..) {
             devsd::unregister_unit(&name);
-            if let Some(inner) = dev.inner.lock().take() {
-                let _ = inner.stop_cmd();
+            if let Some(mut inner) = dev.inner.lock().take() {
+                // Empty the drive's write cache before the command engine stops
+                // and the DMA memory goes away.
+                if let Err(e) = inner.exec(ATA_CMD_FLUSH_EXT, 0, 0, 0, false) {
+                    crate::println!("ahci: flush at stop failed: {}", e.as_str());
+                }
+                if inner.stop_cmd().is_err() {
+                    // The controller may still be using the command list;
+                    // keeping the buffers is safer than freeing them.
+                    core::mem::forget(inner);
+                }
             }
         }
         self.hba = None;
@@ -317,6 +377,75 @@ fn parse_identify(id: &[u8]) -> (u64, String, String) {
     (sectors, model, serial)
 }
 
+/// Brings up one SATA port. `Ok(None)` is a port with no usable ATA disk.
+fn probe_port(cx: &AttachCx, hba: &Arc<HbaRegs<KernelMmio>>, port: usize) -> Result<Option<Arc<AhciDev>>> {
+    let mem = DmaBuf::alloc(Some(cx.id), 4096)?;
+    let io_buf = DmaBuf::alloc(Some(cx.id), MAX_XFER)?;
+    let mut inner = PortInner {
+        hba: Arc::clone(hba),
+        port,
+        mem,
+        io_buf,
+    };
+    inner.stop_cmd()?;
+    inner.pwrite(P_IE, 0)?;
+    let cl_phys = inner.mem.phys() + CL_OFF as u64;
+    let fb_phys = inner.mem.phys() + FB_OFF as u64;
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        inner.pwrite(P_CLB, cl_phys as u32)?;
+        inner.pwrite(P_CLBU, (cl_phys >> 32) as u32)?;
+        inner.pwrite(P_FB, fb_phys as u32)?;
+        inner.pwrite(P_FBU, (fb_phys >> 32) as u32)?;
+    }
+    inner.pwrite(P_SERR, 0xffff_ffff)?;
+    inner.pwrite(P_IS, 0xffff_ffff)?;
+    inner.start_cmd()?;
+
+    // A disk that is spinning up, or a port that firmware left uninitialised,
+    // shows its signature late: P_SIG stays 0xffff_ffff until FRE triggers the
+    // initial D2H Register FIS.
+    let mut sig = inner.pread(P_SIG).unwrap_or(0);
+    for _ in 0..20_000_000u32 {
+        if sig != 0xffff_ffff && sig != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+        sig = inner.pread(P_SIG).unwrap_or(0);
+    }
+    if sig != SATA_SIG_ATA {
+        let _ = inner.stop_cmd();
+        return Ok(None);
+    }
+
+    inner.exec(ATA_CMD_IDENTIFY, 0, 0, 512, false)?;
+    inner.io_buf.sync_for_cpu();
+    let id = &inner.io_buf.as_slice()[..512];
+    if !logical_sector_is_512(id) {
+        crate::println!("ahci: port {port}: logical sector size is not 512 bytes; not supported, skipped");
+        let _ = inner.stop_cmd();
+        return Ok(None);
+    }
+    let (sectors, model, serial) = parse_identify(id);
+    if sectors == 0 {
+        let _ = inner.stop_cmd();
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(AhciDev {
+        sectors,
+        model,
+        serial,
+        inner: SpinLock::new(Some(inner)),
+    })))
+}
+
+/// IDENTIFY word 106: bit 14 set and bit 15 clear means the word is valid;
+/// bit 12 then says the logical sector is longer than 256 words (4Kn).
+fn logical_sector_is_512(id: &[u8]) -> bool {
+    let w106 = u16::from_le_bytes([id[212], id[213]]);
+    !(w106 & 0xc000 == 0x4000 && w106 & (1 << 12) != 0)
+}
+
 fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let pdev = pci::device(cx.id)?;
     pci::enable_bus_master(pdev.addr, true);
@@ -347,58 +476,15 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
             continue;
         }
 
-        let mem = DmaBuf::alloc(Some(cx.id), 4096)?;
-        let io_buf = DmaBuf::alloc(Some(cx.id), MAX_XFER)?;
-        let mut inner = PortInner {
-            hba: Arc::clone(&hba),
-            port,
-            mem,
-            io_buf,
-        };
-        inner.stop_cmd()?;
-        inner.pwrite(P_IE, 0)?;
-        let cl_phys = inner.mem.phys() + CL_OFF as u64;
-        let fb_phys = inner.mem.phys() + FB_OFF as u64;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            inner.pwrite(P_CLB, cl_phys as u32)?;
-            inner.pwrite(P_CLBU, (cl_phys >> 32) as u32)?;
-            inner.pwrite(P_FB, fb_phys as u32)?;
-            inner.pwrite(P_FBU, (fb_phys >> 32) as u32)?;
-        }
-        inner.pwrite(P_SERR, 0xffff_ffff)?;
-        inner.pwrite(P_IS, 0xffff_ffff)?;
-        inner.start_cmd()?;
-
-        // On firmware that did not initialize AHCI (e.g. arm64 UEFI), P_SIG
-        // stays 0xffff_ffff until FRE triggers the initial D2H Register FIS.
-        let mut sig = inner.pread(P_SIG).unwrap_or(0);
-        for _ in 0..100_000u32 {
-            if sig != 0xffff_ffff && sig != 0 {
-                break;
+        let dev = match probe_port(cx, &hba, port) {
+            Ok(Some(dev)) => dev,
+            Ok(None) => continue,
+            Err(e) => {
+                // One bad port must not take the controller's other disks with it.
+                crate::println!("ahci: port {port}: {}", e.as_str());
+                continue;
             }
-            core::hint::spin_loop();
-            sig = inner.pread(P_SIG).unwrap_or(0);
-        }
-        if sig != SATA_SIG_ATA {
-            let _ = inner.stop_cmd();
-            continue;
-        }
-
-        inner.exec(ATA_CMD_IDENTIFY, 0, 0, 512, false)?;
-        inner.io_buf.sync_for_cpu();
-        let (sectors, model, serial) = parse_identify(&inner.io_buf.as_slice()[..512]);
-        if sectors == 0 {
-            let _ = inner.stop_cmd();
-            continue;
-        }
-
-        let dev = Arc::new(AhciDev {
-            sectors,
-            model,
-            serial,
-            inner: SpinLock::new(Some(inner)),
-        });
+        };
         let sd_name = format!("{}{}", cx.unit_name, units.len());
         let _gate = devsd::register_unit(&sd_name, dev.clone());
         units.push((sd_name, dev));

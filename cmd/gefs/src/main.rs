@@ -237,8 +237,12 @@ fn serve_store(
         let _ = r::close(pipe[0]);
         let mut srv = Srv::new(Gefs9p::new(gfs), 16384);
         let mut t = FdTransport { fd: pipe[1] };
-        let _ = srv.serve(&mut t);
-        let _ = srv.fs.sync_if_dirty();
+        if let Err(e) = srv.serve(&mut t) {
+            r::eprintln!("gefs: server stopped: {e}");
+        }
+        if let Err(e) = srv.fs.sync_if_dirty() {
+            r::eprintln!("gefs: final sync failed: {e}");
+        }
         r::exits(None);
     }
 

@@ -31,18 +31,32 @@ pub struct GefsFile {
 pub struct Gefs9p<B: BlockIo> {
     pub fs: GefsFs<B>,
     pub dirty: bool,
+    /// Bytes written since the last sync.
+    unsynced: u64,
+    /// A commit failed where it could not be reported (a clunk).
+    pub sync_failed: bool,
 }
+
+/// Most data left unsynced before a write forces a commit. It bounds both
+/// what a power cut can lose from a long-open file and the block cache.
+const SYNC_AFTER_BYTES: u64 = 1 << 20;
 
 impl<B: BlockIo> Gefs9p<B> {
     #[must_use]
     pub const fn new(fs: GefsFs<B>) -> Self {
-        Self { fs, dirty: false }
+        Self {
+            fs,
+            dirty: false,
+            unsynced: 0,
+            sync_failed: false,
+        }
     }
 
     pub fn sync_if_dirty(&mut self) -> Result<(), GefsError> {
         if self.dirty {
             self.fs.store.sync()?;
             self.dirty = false;
+            self.unsynced = 0;
         }
         Ok(())
     }
@@ -131,7 +145,7 @@ impl<B: BlockIo> Fs for Gefs9p<B> {
         let node = self.fs.create(&dir.node, name, perm, uname).map_err(map_err)?;
         self.dirty = true;
         if (perm & abi::DMDIR) != 0 {
-            let _ = self.sync_if_dirty();
+            self.sync_if_dirty().map_err(map_err)?;
         }
         let x = self.fs.stat_node(&node).map_err(map_err)?;
         Ok(GefsFile {
@@ -155,8 +169,18 @@ impl<B: BlockIo> Fs for Gefs9p<B> {
     }
 
     fn write(&mut self, f: &GefsFile, offset: u64, data: &[u8], uname: &str) -> SrvResult<usize> {
+        if self.sync_failed {
+            // An earlier clunk could not commit: tell the writer instead of
+            // piling more data on a disk that is not taking it.
+            self.sync_if_dirty().map_err(map_err)?;
+            self.sync_failed = false;
+        }
         let n = self.fs.write(&f.node, offset, data, uname).map_err(map_err)?;
         self.dirty = true;
+        self.unsynced = self.unsynced.saturating_add(n as u64);
+        if self.unsynced >= SYNC_AFTER_BYTES {
+            self.sync_if_dirty().map_err(map_err)?;
+        }
         Ok(n)
     }
 
@@ -176,22 +200,24 @@ impl<B: BlockIo> Fs for Gefs9p<B> {
             .wstat(&f.node, new_name, new_mode, new_len, access_time, mod_time, uname)
             .map_err(map_err)?;
         self.dirty = true;
-        let _ = self.sync_if_dirty();
+        self.sync_if_dirty().map_err(map_err)?;
         Ok(())
     }
 
     fn remove(&mut self, f: &GefsFile, _uname: &str) -> SrvResult<()> {
         self.fs.remove(&f.node).map_err(map_err)?;
         self.dirty = true;
-        let _ = self.sync_if_dirty();
+        self.sync_if_dirty().map_err(map_err)?;
         Ok(())
     }
 
     fn clunk(&mut self, _f: &GefsFile, mode: Option<u8>) {
         if let Some(m) = mode {
             let access = m & 3;
-            if access == OWRITE || access == ORDWR || (m & OTRUNC) != 0 {
-                let _ = self.sync_if_dirty();
+            if (access == OWRITE || access == ORDWR || (m & OTRUNC) != 0) && self.sync_if_dirty().is_err() {
+                // Clunk cannot fail. `dirty` stays set, so the next write,
+                // clunk or `sync` retries the commit and reports its error.
+                self.sync_failed = true;
             }
         }
     }

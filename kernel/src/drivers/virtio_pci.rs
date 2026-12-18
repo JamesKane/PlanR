@@ -56,6 +56,9 @@ pub(crate) struct Virtqueue {
     size: u16,
     avail_idx: u16,
     last_used: u16,
+    /// A request timed out: the device may still complete it and write
+    /// through its buffers, so nothing new is queued until it has.
+    stale: bool,
     notify_off: usize,
 }
 
@@ -75,6 +78,7 @@ impl Virtqueue {
             size,
             avail_idx: 0,
             last_used: 0,
+            stale: false,
             notify_off,
         })
     }
@@ -116,6 +120,14 @@ impl Virtqueue {
         if descs.is_empty() || descs.len() > usize::from(self.size) {
             return Err("virtio descriptor chain out of bounds".into());
         }
+        if self.stale {
+            // The timed-out request is the only one that can be outstanding.
+            let want = self.last_used.wrapping_add(1);
+            if !self.wait_used(want) {
+                return Err("virtio queue busy: an earlier request never completed".into());
+            }
+            self.stale = false;
+        }
         let n = descs.len();
         for (i, &(addr, len, mut flags)) in descs.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
@@ -144,14 +156,23 @@ impl Virtqueue {
             .map_err(|_| "virtio notify write failed")?;
 
         let want = self.last_used.wrapping_add(1);
+        if self.wait_used(want) {
+            return Ok(());
+        }
+        self.stale = true;
+        Err("virtio request timed out".into())
+    }
+
+    /// Spins until the used index reaches `want`; records it as consumed.
+    fn wait_used(&mut self, want: u16) -> bool {
         for _ in 0..50_000_000u32 {
             if self.used_idx() == want {
                 self.last_used = want;
-                return Ok(());
+                return true;
             }
             core::hint::spin_loop();
         }
-        Err("virtio request timed out".into())
+        false
     }
 
     /// Posts a single device-writable RX descriptor `desc_idx` into the

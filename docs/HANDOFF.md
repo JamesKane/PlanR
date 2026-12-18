@@ -1622,6 +1622,52 @@ P1 results, for reference:
   anything else.
 - **Shell quirk:** `ls` is aliased to eza; use `command ls` in scripts.
 
+## Audit group A: data-safety remediation (2026-12-18)
+
+Fixed after the Neon audit (storage and data-loss items). `cargo xtask ci`
+passes on both architectures; none of it has run on the boards yet.
+
+- **gefs reclaims blocks.** Tree blocks replaced by an update, and data blocks
+  overwritten, truncated or removed, are freed once the next superblock is
+  durable. A block is freed only if its tree was never cloned
+  (`nref == 0`) and the block belongs to that tree's own generation, so
+  snapshots are never touched. After a `snap`, the source tree stops
+  reclaiming (it leaks, as before): real deadlist reclamation, and freeing
+  blocks when a snapshot is deleted, still do not exist. A failed update
+  returns the blocks it allocated.
+- **gefs flushes the disk.** `sync` flushes after the data blocks, after the
+  arena logs, and between sb0 and sb1. `cmd/gefs` sends `flush` to the unit's
+  `ctl`. virtio-blk now negotiates `VIRTIO_BLK_F_FLUSH`.
+- **`compress_log` no longer overwrites the committed log**; old log blocks are
+  freed after the new superblock lands. `Arena::free_blk` now logs before it
+  frees (a log-chain step could take the block being freed and replay then
+  failed). Tests: a crash at every write of a compacting sync, and 400
+  rewrites on a 16 MiB image with a reload after each.
+- **gefs reports sync failures** to the client (mkdir, wstat, remove, and
+  the next write after a failed clunk). It also syncs after 1 MiB of unsynced
+  writes. There is still no timer.
+- **`halt` and `reboot`** (new, `root/rc/bin`) sync the gefs root through
+  `/srv/boot` before writing `/dev/reboot`, and refuse to stop if the sync
+  fails. `echo halt >/dev/reboot` still skips it.
+- **Partition identity.** `is_planr_fs` needs the Plan 9 type GUID **and** the
+  `Plan R gefs` / `planr-gefs` label or Plan R's partition GUID. Foreign Plan
+  9 partitions are no longer named `fs`, mounted as `/` by `boot`, or made
+  writable by `devsd`. `boot` says so when it finds no gefs root.
+- **`disk/gpt -w`** refuses to replace a partition table Plan R did not make
+  unless given `-f` (the kernel's read-only rule for foreign disks still
+  applies on top).
+- **acme `Put`** overwrites in place and then sets the length, and reports
+  failures in `+Errors`.
+- **Storage drivers.** NVMe and virtio no longer desynchronise after a timeout:
+  the late completion is reaped before the queue or its buffers are reused.
+  AHCI recovers the port (stop, clear errors, COMRESET, restart) after an
+  error, flushes the drive at stop, skips one bad port instead of the whole
+  controller, and skips 4Kn drives with a message.
+
+Not done from group A: the on-disk log tail is still rewritten in place (a
+torn write can damage committed history); gefs has no repair tool; the 512-byte
+sector assumption remains in FAT, GPT and AHCI.
+
 ## Open caveats
 
 - TSC calibration falls back to the PIT, but some recent Intel platforms

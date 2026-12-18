@@ -161,11 +161,21 @@ impl Partition {
         lower == "plan r esp" || lower == "planr-esp" || lower == "planresp"
     }
 
-    /// Returns `true` when this partition carries the Plan 9 / Plan R GPT type
-    /// GUID (`C91818F9-8025-47AF-89D2-F030D7000C2C`).
+    /// Returns `true` for a Plan R gefs partition: the Plan 9 type GUID
+    /// (`C91818F9-8025-47AF-89D2-F030D7000C2C`) **and** either Plan R's
+    /// deterministic partition GUID or the `Plan R gefs` / `planr-gefs` label.
+    /// The type GUID alone is not enough: 9front and other Plan 9 systems use
+    /// it too, and their partitions are not ours to mount or write.
     #[must_use]
     pub fn is_planr_fs(&self) -> bool {
-        self.type_guid == Guid::PLAN9
+        if self.type_guid != Guid::PLAN9 {
+            return false;
+        }
+        if self.guid == Guid::derived("planr-amd64-fs") || self.guid == Guid::derived("planr-arm64-fs") {
+            return true;
+        }
+        let lower = self.name.trim().to_ascii_lowercase();
+        lower == "plan r gefs" || lower == "planr-gefs"
     }
 
     /// Returns the Plan 9 short `#S` partition name for `disk/parts`
@@ -175,11 +185,8 @@ impl Partition {
         if self.type_guid == Guid::ESP {
             return String::from("esp");
         }
-        if self.type_guid == Guid::PLAN9 {
-            let lower = self.name.to_ascii_lowercase();
-            if lower.contains("gefs") || lower.contains("fs") || lower == "plan9" || lower.is_empty() {
-                return String::from("fs");
-            }
+        if self.is_planr_fs() {
+            return String::from("fs");
         }
         self.clean_label_or_index(index)
     }
@@ -192,7 +199,9 @@ impl Partition {
             .map(|c| c.to_ascii_lowercase())
             .take(16)
             .collect();
-        if !clean.is_empty() && clean != "data" && clean != "ctl" {
+        // `fs` and `esp` name Plan R's own partitions; `data` and `ctl` are the
+        // unit's files. A foreign partition must not take any of them.
+        if !clean.is_empty() && !matches!(clean.as_str(), "data" | "ctl" | "fs" | "esp") {
             clean
         } else {
             format!("p{}", index + 1)
@@ -594,5 +603,29 @@ mod tests {
         assert!(parts[2].is_planr_esp());
         assert!(parts[3].is_planr_fs());
         assert_eq!(assign_sd_names(&parts), vec!["abyssefi", "abyssroot", "esp", "fs"]);
+    }
+
+    #[test]
+    fn foreign_plan9_partitions_are_not_ours() {
+        let mk = |name: &str, guid: Guid| Partition {
+            type_guid: Guid::PLAN9,
+            guid,
+            first_lba: 2048,
+            last_lba: 4095,
+            attrs: 0,
+            name: String::from(name),
+        };
+        for label in ["", "plan9", "9front", "fs", "gefs", "myfs"] {
+            let p = mk(label, Guid::derived("someone-else"));
+            assert!(!p.is_planr_fs(), "label {label:?}");
+            assert_ne!(p.sd_name(0), "fs", "label {label:?}");
+        }
+        assert!(mk("Plan R gefs", Guid::derived("x")).is_planr_fs());
+        assert!(mk("planr-gefs", Guid::derived("x")).is_planr_fs());
+        assert!(mk("anything", Guid::derived("planr-arm64-fs")).is_planr_fs());
+        // The right label on the wrong type GUID is still not ours.
+        let mut p = mk("planr-gefs", Guid::derived("x"));
+        p.type_guid = Guid::ESP;
+        assert!(!p.is_planr_fs());
     }
 }

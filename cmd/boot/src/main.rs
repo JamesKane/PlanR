@@ -120,13 +120,22 @@ fn find_planr_fs_partition() -> Option<String> {
         .map(|d| d.name)
         .collect();
     names.sort();
-    for unit in names {
-        let candidate = format!("/dev/{unit}/fs");
-        if path_exists(&candidate) {
-            return Some(candidate);
-        }
+    // `fs` is only ever a partition with the Plan R gefs label or GUID (see
+    // `gpt::Partition::is_planr_fs`), never a foreign Plan 9 partition.
+    let found: Vec<String> = names
+        .into_iter()
+        .map(|unit| format!("/dev/{unit}/fs"))
+        .filter(|c| path_exists(c))
+        .collect();
+    if found.len() > 1 {
+        r::eprintln!(
+            "boot: {} Plan R gefs partitions found ({}); using {}. Set root=<path> to choose",
+            found.len(),
+            found.join(", "),
+            found[0]
+        );
     }
-    None
+    found.into_iter().next()
 }
 
 /// Discovers GPT partitions via `disk/parts`, starts `gefs` posting `#s/boot`,
@@ -146,6 +155,10 @@ fn try_mount_gefs_root(cputype: &str, root_spec: &str) -> bool {
         find_planr_fs_partition()
     };
     let Some(fs_dev) = dev else {
+        r::eprintln!(
+            "boot: no gefs root found (looked for a Plan R gefs partition, or {root_spec}); \
+             staying on the read-only archive root: nothing written to /usr or /tmp survives a reboot"
+        );
         return false;
     };
 

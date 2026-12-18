@@ -1,4 +1,4 @@
-//! `disk/gpt [-p] [-w spec ...] <disk_data>`: inspects or writes GPT partition
+//! `disk/gpt [-p] [-w [-f] spec ...] <disk_data>`: inspects or writes GPT partition
 //! tables on a `#S` disk (`data` file) or image file.
 
 #![no_std]
@@ -104,11 +104,28 @@ fn print_gpt(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_gpt(path: &str, specs: &[String]) -> Result<(), String> {
+fn write_gpt(path: &str, specs: &[String], force: bool) -> Result<(), String> {
     let c = r::cstr(path.as_bytes()).map_err(|_| String::from("bad path"))?;
     let fd = r::open(&c, rdwr()).map_err(|e| format!("{path}: {e}"))?;
     let dir = r::dirfstat(fd).map_err(|e| format!("{path}: stat: {e}"))?;
     let sectors = dir.length / SECTOR;
+    // Do not replace a partition table someone else made unless told to.
+    let mut hdr_sec = [0u8; 512];
+    if pread_exact(fd, SECTOR, &mut hdr_sec).is_ok()
+        && let Ok(hdr) = gpt::parse_header(&hdr_sec)
+    {
+        let ours = hdr.disk_guid == Guid::derived(path)
+            || hdr.disk_guid == Guid::derived("planr-amd64-disk")
+            || hdr.disk_guid == Guid::derived("planr-arm64-disk");
+        if !ours && !force {
+            let _ = r::close(fd);
+            return Err(format!(
+                "{path} already has a partition table (disk {}) that Plan R did not make; \
+                 `disk/gpt -w -f` replaces it",
+                hdr.disk_guid
+            ));
+        }
+    }
     let (first_usable, last_usable) = gpt::usable(sectors);
     let mut cur = first_usable.max(2048);
     let mut parts = Vec::new();
@@ -155,6 +172,7 @@ fn write_gpt(path: &str, specs: &[String]) -> Result<(), String> {
 
 fn run(args: r::Args) -> Result<(), &'static str> {
     let mut write_mode = false;
+    let mut force = false;
     let mut rest = Vec::new();
     for arg in args.iter().skip(1) {
         let Ok(s) = core::str::from_utf8(arg) else {
@@ -163,22 +181,23 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         match s {
             "-p" => write_mode = false,
             "-w" => write_mode = true,
+            "-f" => force = true,
             _ if s.starts_with('-') => {
-                r::eprintln!("usage: disk/gpt [-p] [-w spec ...] <disk_data>");
+                r::eprintln!("usage: disk/gpt [-p] [-w [-f] spec ...] <disk_data>");
                 r::exits(Some(b"usage"));
             }
             _ => rest.push(String::from(s)),
         }
     }
     if rest.is_empty() {
-        r::eprintln!("usage: disk/gpt [-p] [-w spec ...] <disk_data>");
+        r::eprintln!("usage: disk/gpt [-p] [-w [-f] spec ...] <disk_data>");
         r::exits(Some(b"usage"));
     }
     let res = if write_mode {
         if rest.len() < 2 {
             Err(String::from("disk/gpt -w requires <disk_data> and at least one spec"))
         } else {
-            write_gpt(&rest[0], &rest[1..])
+            write_gpt(&rest[0], &rest[1..], force)
         }
     } else {
         print_gpt(&rest[0])

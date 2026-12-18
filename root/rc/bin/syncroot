@@ -1,0 +1,13 @@
+# Sourced by halt and reboot: commit gefs's unwritten data to the disk.
+# Sets syncfailed=1 if the sync did not work. Does nothing when the root is not a gefs served as /srv/boot.
+syncfailed=()
+if(test -e /srv/boot){
+	mkdir -p /tmp/gadm
+	if(mount -c /srv/boot /tmp/gadm adm){
+		if(! echo sync >/tmp/gadm/ctl)
+			syncfailed=1
+		unmount /tmp/gadm
+	}
+	if not
+		syncfailed=1
+}

@@ -1,0 +1,8 @@
+#!/bin/rc
+# halt: flush the persistent root file system, then stop the machine.
+. /rc/bin/syncroot
+if(~ $syncfailed 1){
+	echo 'halt: the root file system did not sync; not stopping (echo halt >/dev/reboot to force)' >[1=2]
+	exit syncfailed
+}
+echo halt >/dev/reboot

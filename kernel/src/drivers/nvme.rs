@@ -66,6 +66,10 @@ struct QueuePair {
     cq_head: u16,
     cq_phase: u16,
     next_cid: u16,
+    /// Command id of a command that timed out. The controller may still
+    /// complete it, and may still DMA through its buffers, so the queue is
+    /// not used again until that completion has been reaped.
+    stale_cid: Option<u16>,
 }
 
 impl QueuePair {
@@ -80,6 +84,7 @@ impl QueuePair {
             cq_head: 0,
             cq_phase: 1,
             next_cid: 1,
+            stale_cid: None,
         })
     }
 
@@ -104,6 +109,11 @@ impl QueuePair {
         cdw11: u32,
         cdw12: u32,
     ) -> Result<u32> {
+        // A previous command timed out: wait for its completion before
+        // reusing the queue or its data buffers.
+        if self.stale_cid.is_some() {
+            self.reap_stale(mmio, stride)?;
+        }
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1).max(1);
 
@@ -125,8 +135,19 @@ impl QueuePair {
         mmio.write32(self.sq_doorbell_off(stride), u32::from(self.sq_tail))
             .map_err(|_| "nvme sq doorbell write failed")?;
 
-        let cq_off = usize::from(self.cq_head) * 16;
+        if let Some(dw0) = self.wait_completion(mmio, stride, cid)? {
+            Ok(dw0)
+        } else {
+            self.stale_cid = Some(cid);
+            Err("nvme command timed out".into())
+        }
+    }
+
+    /// Polls for the completion of command `cid`. `Ok(None)` is a timeout. A
+    /// completion of the earlier timed-out command is consumed on the way.
+    fn wait_completion(&mut self, mmio: &KernelMmio, stride: usize, cid: u16) -> Result<Option<u32>> {
         for _ in 0..50_000_000u32 {
+            let cq_off = usize::from(self.cq_head) * 16;
             self.cq.sync_for_cpu();
             let s = self.cq.as_slice();
             let status_phase = u16::from_le_bytes([s[cq_off + 14], s[cq_off + 15]]);
@@ -143,17 +164,38 @@ impl QueuePair {
                 mmio.write32(self.cq_doorbell_off(stride), u32::from(self.cq_head))
                     .map_err(|_| "nvme cq doorbell write failed")?;
 
+                if self.stale_cid == Some(cqe_cid) && cqe_cid != cid {
+                    self.stale_cid = None;
+                    continue;
+                }
                 if cqe_cid != cid {
                     return Err("nvme completion cid mismatch".into());
                 }
                 if sc != 0 {
                     return Err("nvme command failed".into());
                 }
-                return Ok(dw0);
+                return Ok(Some(dw0));
             }
             core::hint::spin_loop();
         }
-        Err("nvme command timed out".into())
+        Ok(None)
+    }
+
+    /// Waits for the completion of the command that timed out.
+    fn reap_stale(&mut self, mmio: &KernelMmio, stride: usize) -> Result<()> {
+        let Some(stale) = self.stale_cid else {
+            return Ok(());
+        };
+        // Wait for it as if it were the command being run; a timeout leaves
+        // the queue marked busy.
+        match self.wait_completion(mmio, stride, stale) {
+            Ok(Some(_)) | Err(_) => {
+                // Completed (with whatever status): the queue is clean.
+                self.stale_cid = None;
+                Ok(())
+            }
+            Ok(None) => Err("nvme queue busy: an earlier command never completed".into()),
+        }
     }
 }
 
@@ -171,7 +213,8 @@ impl Inner {
         let m = self.regs.mmio();
         if let Ok(cc) = self.regs.cc().read(m) {
             let _ = self.regs.cc().write(m, (cc & !(3 << 14)) | CC_SHN_NORMAL);
-            for _ in 0..1_000_000u32 {
+            // A normal shutdown can take the controller seconds (CAP.TO / RTD3).
+            for _ in 0..200_000_000u32 {
                 if self
                     .regs
                     .csts()

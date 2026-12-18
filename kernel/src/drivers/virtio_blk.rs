@@ -22,6 +22,8 @@ use crate::port::pci;
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
+/// Feature bit 9: the device has a write cache and takes FLUSH requests.
+const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 
 const VIRTIO_BLK_S_OK: u8 = 0;
 
@@ -37,6 +39,8 @@ struct Inner {
 
 struct VirtioBlkDev {
     sectors: u64,
+    /// `VIRTIO_BLK_F_FLUSH` was negotiated.
+    flush_ok: bool,
     inner: SpinLock<Option<Inner>>,
 }
 
@@ -134,9 +138,12 @@ impl SdDevice for VirtioBlkDev {
     }
 
     fn flush(&self) -> Result<()> {
-        // VIRTIO_BLK_F_FLUSH is not negotiated, so the device is write-through
-        // and a FLUSH request would be invalid. Nothing is cached to flush.
-        Ok(())
+        if self.flush_ok {
+            self.do_io(VIRTIO_BLK_T_FLUSH, 0, &mut [], false)
+        } else {
+            // Without the feature the device is write-through: nothing to flush.
+            Ok(())
+        }
     }
 }
 
@@ -156,7 +163,7 @@ impl DriverBinding for VirtioBlkBinding {
 
 fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let pdev = pci::device(cx.id)?;
-    let vpci = VirtioPci::init(cx.id, &pdev, 0)?;
+    let vpci = VirtioPci::init(cx.id, &pdev, VIRTIO_BLK_F_FLUSH)?;
     let vq = vpci.setup_queue(cx.id, 0)?;
     let dev_cfg = vpci.device_cfg().ok_or("virtio-blk missing device cfg")?;
     let cap_lo = dev_cfg.read32(0).map_err(|_| "virtio-blk cap")?;
@@ -165,8 +172,10 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     vpci.set_driver_ok()?;
 
     let io_buf = DmaBuf::alloc(Some(cx.id), DATA_OFF + MAX_XFER)?;
+    let flush_ok = vpci.features_lo() & VIRTIO_BLK_F_FLUSH != 0;
     let dev = Arc::new(VirtioBlkDev {
         sectors,
+        flush_ok,
         inner: SpinLock::new(Some(Inner { pci: vpci, vq, io_buf })),
     });
     let sd_name = format!("{}0", cx.unit_name);
