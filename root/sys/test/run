@@ -99,6 +99,7 @@ fn checkinput {
 	echo 'A 120 240 0' >/dev/mousein
 }
 check '#m+#c/kbd' checkinput
+check '#i/draw' tdraw
 check /net eval 'test -e /net/ipifc/0/status && test -e /net/tcp/clone && grep -s 127.0.0.1 /net/ipifc/0/status'
 fn checknetcmds {
 	if(! ~ `{ndb/query sys localhost ip} 127.0.0.1)

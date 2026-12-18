@@ -184,10 +184,16 @@ pub(crate) fn set_dpi(dpi: DpiInfo) {
 
 /// Transitions ownership of the display from early `fbtext` console to `#i`
 /// graphics mode. Safe to call repeatedly.
-#[allow(dead_code)]
 pub(crate) fn enter_graphics_mode() {
     if !GRAPHICS_ACTIVE.swap(true, Ordering::AcqRel) {
         console::suspend_screen();
+    }
+}
+
+/// Returns display ownership to `fbtext` once the last `#i` client disconnects.
+pub(crate) fn leave_graphics_mode() {
+    if GRAPHICS_ACTIVE.swap(false, Ordering::AcqRel) {
+        console::resume_screen();
     }
 }
 

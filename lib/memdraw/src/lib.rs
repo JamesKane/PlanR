@@ -14,6 +14,7 @@
 extern crate alloc;
 
 pub mod draw;
+pub mod engine;
 pub mod geom;
 pub mod image;
 pub mod layer;
@@ -25,6 +26,7 @@ pub use draw::{
     END_ARROW, END_DISC, END_SQUARE, memborder, memdraw, memdraw_self, memellipse, memfill_ellipse, memfill_poly,
     memline, mempoly,
 };
+pub use engine::DrawServer;
 pub use geom::{Point, Rectangle};
 pub use image::{Error, MemImage, premul};
 pub use layer::{LayerId, MemLayer, MemScreen, Refresh};
@@ -258,5 +260,139 @@ mod tests {
         let comp = [0x83u8, b'A', b'B', b'C', b'D', 0x04, 0x03];
         let raw = image::decompress_plan9_rle(&comp, 8).unwrap();
         assert_eq!(raw, b"ABCDABCD");
+    }
+
+    #[test]
+    fn draw_server_multi_client_named_layer_and_font() {
+        let mut srv = DrawServer::new(128, 128, DpiInfo::default());
+        let (rio, _) = srv.new_client();
+        let (acme, _) = srv.new_client();
+
+        // rio allocates desktop fill, public screen 1, and window layer 2 named "rio.win.1".
+        let mut batch = Vec::new();
+        encode_msg(
+            &DrawMsg::AllocImage {
+                id: 1,
+                screen_id: 0,
+                refresh: Refresh::Backup,
+                chan: Chan::RGBA32,
+                repl: true,
+                r: Rectangle::new(0, 0, 1, 1),
+                clipr: Rectangle::new(0, 0, 1, 1),
+                color: 0x7777_77ff,
+            },
+            &mut batch,
+        );
+        encode_msg(
+            &DrawMsg::AllocScreen {
+                id: 1,
+                image_id: 0,
+                fill_id: 1,
+                public: true,
+            },
+            &mut batch,
+        );
+        encode_msg(
+            &DrawMsg::AllocImage {
+                id: 2,
+                screen_id: 1,
+                refresh: Refresh::Backup,
+                chan: Chan::XRGB32,
+                repl: false,
+                r: Rectangle::new(10, 10, 90, 90),
+                clipr: Rectangle::new(10, 10, 90, 90),
+                color: 0xffff_eaff,
+            },
+            &mut batch,
+        );
+        encode_msg(
+            &DrawMsg::NameImage {
+                id: 2,
+                attach: true,
+                name: String::from("rio.win.1"),
+            },
+            &mut batch,
+        );
+        encode_msg(&DrawMsg::Flush, &mut batch);
+        let dirty = srv.exec_data(rio, &batch).unwrap();
+        assert!(dirty.is_some());
+        assert_eq!(srv.screen.get_pixel(5, 5), Rgba::new(0x77, 0x77, 0x77, 255));
+        assert_eq!(srv.screen.get_pixel(20, 20), Rgba::new(0xff, 0xff, 0xea, 255));
+
+        // acme attaches to "rio.win.1" as local id 10, loads a 4x4 solid glyph, and draws it.
+        let mut abatch = Vec::new();
+        encode_msg(
+            &DrawMsg::AttachNamed {
+                id: 10,
+                name: String::from("rio.win.1"),
+            },
+            &mut abatch,
+        );
+        encode_msg(
+            &DrawMsg::AllocImage {
+                id: 11,
+                screen_id: 0,
+                refresh: Refresh::Backup,
+                chan: Chan::RGBA32,
+                repl: true,
+                r: Rectangle::new(0, 0, 1, 1),
+                clipr: Rectangle::new(0, 0, 1, 1),
+                color: 0x0000_00ff,
+            },
+            &mut abatch,
+        );
+        encode_msg(
+            &DrawMsg::AllocImage {
+                id: 12,
+                screen_id: 0,
+                refresh: Refresh::Backup,
+                chan: Chan::GREY8,
+                repl: false,
+                r: Rectangle::new(0, 0, 4, 4),
+                clipr: Rectangle::new(0, 0, 4, 4),
+                color: 0xffff_ffff,
+            },
+            &mut abatch,
+        );
+        encode_msg(
+            &DrawMsg::InitFont {
+                id: 12,
+                n: 2,
+                ascent: 4,
+            },
+            &mut abatch,
+        );
+        encode_msg(
+            &DrawMsg::LoadGlyph {
+                cache_id: 12,
+                src_id: 12,
+                index: 1,
+                r: Rectangle::new(0, 0, 4, 4),
+                sp: Point::ZERO,
+                left: 0,
+                width: 5,
+            },
+            &mut abatch,
+        );
+        encode_msg(
+            &DrawMsg::String {
+                dst_id: 10,
+                src_id: 11,
+                font_id: 12,
+                dp: Point::new(20, 24),
+                clipr: Rectangle::new(10, 10, 90, 90),
+                sp: Point::ZERO,
+                bg: None,
+                indices: vec![1],
+            },
+            &mut abatch,
+        );
+        encode_msg(&DrawMsg::Flush, &mut abatch);
+        assert!(srv.exec_data(acme, &abatch).unwrap().is_some());
+        assert_eq!(srv.screen.get_pixel(21, 21), Rgba::BLACK);
+
+        // Close rio -> screen restored to background.
+        let _ = srv.close_client(acme);
+        let _ = srv.close_client(rio);
     }
 }

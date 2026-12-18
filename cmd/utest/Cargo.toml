@@ -91,9 +91,16 @@ path = "src/bin/toracle.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "tdraw"
+path = "src/bin/tdraw.rs"
+test = false
+bench = false
+
 [dependencies]
 abi = { path = "../../lib/abi" }
 auth = { path = "../../lib/auth" }
+memdraw = { path = "../../lib/memdraw" }
 ninep = { path = "../../lib/9p" }
 r = { path = "../../lib/r" }
 

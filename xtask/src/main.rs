@@ -271,7 +271,7 @@ const USER_PROGRAMS: &[(&str, &[&str])] = &[
         "utest",
         &[
             "tmem", "targs", "texec", "tfault", "tfile", "tproc", "tnote", "t9p", "tcons", "tlibr", "tsys", "tramfs",
-            "trc", "toracle",
+            "trc", "toracle", "tdraw",
         ],
     ),
 ];

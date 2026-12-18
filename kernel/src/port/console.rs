@@ -248,10 +248,14 @@ impl Write for Writer<'_> {
 static PANICKING: AtomicBool = AtomicBool::new(false);
 static SCREEN_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
-/// Suspends text-mode `fbtext` output once `#i` takes ownership of the screen.
-#[allow(dead_code)]
+/// Suspends text-mode `fbtext` output while `#i` owns the screen.
 pub(crate) fn suspend_screen() {
     SCREEN_SUSPENDED.store(true, Ordering::Release);
+}
+
+/// Resumes text-mode `fbtext` output once the last `#i` client closes.
+pub(crate) fn resume_screen() {
+    SCREEN_SUSPENDED.store(false, Ordering::Release);
 }
 
 /// Enters panic mode: from now on, output takes the console even if the

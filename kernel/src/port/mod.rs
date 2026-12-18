@@ -10,6 +10,7 @@ pub(crate) mod dev;
 pub(crate) mod devarch;
 pub(crate) mod devcap;
 pub(crate) mod devcons;
+pub(crate) mod devdraw;
 pub(crate) mod devdup;
 pub(crate) mod devenv;
 pub(crate) mod devether;
