@@ -18,13 +18,15 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::{DMDIR, OpenMode, QTDIR, QTFILE, Qid};
-use memdraw::{DpiInfo, DrawServer, Rectangle};
+use memdraw::{Chan as PixChan, DpiInfo, DrawServer, MemImage, Rectangle, Rgba};
 
 use crate::port::chan::{self, Chan, Walkqid};
 use crate::port::dev::{self, Dev, Entry};
-use crate::port::display;
+use crate::port::devmouse::{self, CursorSnapshot};
+use crate::port::display::{self, DisplayBackend};
 use crate::port::error::{EBADARG, EBADSPEC, ENONEXIST, EPERM, Result};
 use crate::port::proc;
 use crate::port::qlock::QLock;
@@ -63,10 +65,29 @@ fn qid_client(path: u64) -> u32 {
     ((path >> 8) as u32)
 }
 
+const CURSOR_DIM: i32 = 16;
+
+struct SwCursorState {
+    drawn_rect: Option<Rectangle>,
+    last_seq: u64,
+    patch: Option<MemImage>,
+}
+
+impl SwCursorState {
+    const fn new() -> Self {
+        Self {
+            drawn_rect: None,
+            last_seq: 0,
+            patch: None,
+        }
+    }
+}
+
 struct DrawState {
     server: Option<DrawServer>,
     /// Open `ctl` reference count per client slot; slot is freed when it drops to 0.
     ctl_refs: BTreeMap<u32, usize>,
+    sw_cursor: SwCursorState,
 }
 
 impl DrawState {
@@ -84,20 +105,191 @@ impl DrawState {
 static STATE: QLock<DrawState> = QLock::new(DrawState {
     server: None,
     ctl_refs: BTreeMap::new(),
+    sw_cursor: SwCursorState::new(),
 });
+
+/// Set when a pointer event arrives in non-sleepable (IRQ) context on a
+/// display without hardware cursors, so the next process-context draw or
+/// mouse read flushes the software cursor.
+static SW_CURSOR_DIRTY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct DrawDev;
 
 pub(crate) static DRAW: DrawDev = DrawDev;
 
-fn flush_hardware(srv: &DrawServer, dirty: Rectangle) {
+fn cursor_scale(dpi: DpiInfo) -> i32 {
+    if dpi.scale_num >= 2 && dpi.scale_den <= 1 { 2 } else { 1 }
+}
+
+fn cursor_rect(snap: &CursorSnapshot, scale: i32, bounds: Rectangle) -> Rectangle {
+    let dim = CURSOR_DIM * scale;
+    let left = snap.x.saturating_add(snap.hot_x.saturating_mul(scale));
+    let top = snap.y.saturating_add(snap.hot_y.saturating_mul(scale));
+    Rectangle::new(left, top, left.saturating_add(dim), top.saturating_add(dim)).clip(bounds)
+}
+
+/// Composites the Plan 9 16×16 cursor (scaled by `scale`) over canonical RAM
+/// pixels from `screen` inside `rect`, avoiding any WC framebuffer readback.
+fn composite_cursor<'a>(
+    screen: &MemImage,
+    snap: &CursorSnapshot,
+    scale: i32,
+    rect: Rectangle,
+    slot: &'a mut Option<MemImage>,
+) -> Option<&'a MemImage> {
+    let clip = rect.clip(screen.r);
+    if clip.is_empty() {
+        return None;
+    }
+    let w = (clip.max.x - clip.min.x).cast_unsigned() as usize;
+    let h = (clip.max.y - clip.min.y).cast_unsigned() as usize;
+    let total = w.checked_mul(h)?;
+
+    let patch = slot.get_or_insert_with(|| {
+        MemImage::new(
+            Rectangle::new(0, 0, CURSOR_DIM * 2, CURSOR_DIM * 2),
+            PixChan::XRGB32,
+            false,
+            0,
+        )
+        .expect("cursor patch alloc")
+    });
+    patch.r = clip;
+    patch.clipr = clip;
+    patch.width = w;
+    patch.height = h;
+    patch.pixels.resize(total, Rgba::BLACK);
+
+    let left = snap.x.saturating_add(snap.hot_x.saturating_mul(scale));
+    let top = snap.y.saturating_add(snap.hot_y.saturating_mul(scale));
+    let src_x0 = (clip.min.x - screen.r.min.x).cast_unsigned() as usize;
+
+    for row_i in 0..h {
+        let y = clip.min.y + i32::try_from(row_i).unwrap_or(0);
+        let sy = (y - screen.r.min.y).cast_unsigned() as usize;
+        let dst_row = &mut patch.pixels[row_i * w..row_i * w + w];
+        let src_row = &screen.pixels[sy * screen.width + src_x0..sy * screen.width + src_x0 + w];
+        dst_row.copy_from_slice(src_row);
+
+        let cy = (y - top) / scale;
+        if !(0..CURSOR_DIM).contains(&cy) {
+            continue;
+        }
+        let crow = cy.cast_unsigned() as usize;
+        let c_bits = u16::from_be_bytes([snap.clr[crow * 2], snap.clr[crow * 2 + 1]]);
+        let s_bits = u16::from_be_bytes([snap.set[crow * 2], snap.set[crow * 2 + 1]]);
+        if (c_bits | s_bits) == 0 {
+            continue;
+        }
+        for (col_i, px) in dst_row.iter_mut().enumerate() {
+            let x = clip.min.x + i32::try_from(col_i).unwrap_or(0);
+            let cx = (x - left) / scale;
+            if !(0..CURSOR_DIM).contains(&cx) {
+                continue;
+            }
+            let mask = 0x8000u16 >> (cx.cast_unsigned() as usize);
+            if s_bits & mask != 0 {
+                *px = Rgba::BLACK;
+            } else if c_bits & mask != 0 {
+                *px = Rgba::WHITE;
+            }
+        }
+    }
+    Some(patch)
+}
+
+fn repaint_software_cursor(
+    srv: &DrawServer,
+    sw: &mut SwCursorState,
+    backend: &dyn DisplayBackend,
+    dirty: Option<Rectangle>,
+) {
+    let snap = devmouse::cursor_snapshot();
+    if snap.hw_active {
+        if let Some(old) = sw.drawn_rect.take()
+            && !old.is_empty()
+        {
+            backend.blit_rect(&srv.screen, old);
+            backend.flush_rect(old);
+        }
+        return;
+    }
+
+    let scale = cursor_scale(srv.dpi);
+    let new_rect = cursor_rect(&snap, scale, srv.screen.r);
+    let moved = sw.drawn_rect != Some(new_rect);
+    let changed = moved || sw.last_seq != snap.seq || SW_CURSOR_DIRTY.swap(false, Ordering::AcqRel);
+    let overlapped = dirty.is_some_and(|d| !d.clip(new_rect).is_empty());
+
+    if moved
+        && let Some(old) = sw.drawn_rect
+        && !old.is_empty()
+    {
+        backend.blit_rect(&srv.screen, old);
+        backend.flush_rect(old);
+    }
+
+    if new_rect.is_empty() {
+        sw.drawn_rect = None;
+        sw.last_seq = snap.seq;
+        return;
+    }
+
+    if (changed || overlapped)
+        && let Some(patch) = composite_cursor(&srv.screen, &snap, scale, new_rect, &mut sw.patch)
+    {
+        backend.blit_rect(patch, new_rect);
+        backend.flush_rect(new_rect);
+        sw.drawn_rect = Some(new_rect);
+        sw.last_seq = snap.seq;
+    }
+}
+
+fn flush_hardware(st: &mut DrawState, dirty: Rectangle) {
     if dirty.is_empty() {
         return;
     }
-    if let Some(backend) = display::active() {
-        backend.blit_rect(&srv.screen, dirty);
-        backend.flush_rect(dirty);
+    let Some(backend) = display::active() else {
+        return;
+    };
+    let Some(ref srv) = st.server else {
+        return;
+    };
+    backend.blit_rect(&srv.screen, dirty);
+    backend.flush_rect(dirty);
+    repaint_software_cursor(srv, &mut st.sw_cursor, backend.as_ref(), Some(dirty));
+}
+
+/// Updates the GOP software cursor overlay when the pointer moves or the cursor
+/// bitmap changes. No-op when `#i` graphics mode is inactive or when the active
+/// display backend supports hardware cursors (e.g. `virtio-gpu`).
+pub(crate) fn sync_software_cursor() {
+    if !display::is_graphics_active() {
+        return;
     }
+    if devmouse::cursor_snapshot().hw_active {
+        return;
+    }
+    let Some(s) = proc::sleepable() else {
+        SW_CURSOR_DIRTY.store(true, Ordering::Release);
+        return;
+    };
+    let mut st = STATE.lock(&s);
+    if !display::is_graphics_active() {
+        return;
+    }
+    let Some(backend) = display::active() else {
+        return;
+    };
+    let DrawState {
+        server: Some(ref srv),
+        ref mut sw_cursor,
+        ..
+    } = *st
+    else {
+        return;
+    };
+    repaint_software_cursor(srv, sw_cursor, backend.as_ref(), None);
 }
 
 fn perm_for(kind: u64) -> u32 {
@@ -240,12 +432,12 @@ impl Dev for DrawDev {
         };
         if drop_client {
             st.ctl_refs.remove(&cid);
-            if let Some(ref mut srv) = st.server
-                && let Some(dirty) = srv.close_client(cid)
-            {
-                flush_hardware(srv, dirty);
+            let dirty = st.server.as_mut().and_then(|srv| srv.close_client(cid));
+            if let Some(d) = dirty {
+                flush_hardware(&mut st, d);
             }
             if st.ctl_refs.is_empty() {
+                st.sw_cursor.drawn_rect = None;
                 display::leave_graphics_mode();
             }
         }
@@ -375,15 +567,71 @@ impl Dev for DrawDev {
             QDATA => {
                 let cid = qid_client(c.qid.path);
                 let mut st = STATE.lock(&s);
-                let srv = st.server.as_mut().ok_or(ENONEXIST)?;
-                let dirty = srv.exec_data(cid, buf).map_err(|_| EBADARG)?;
+                let dirty = {
+                    let srv = st.server.as_mut().ok_or(ENONEXIST)?;
+                    srv.exec_data(cid, buf).map_err(|_| EBADARG)?
+                };
                 if let Some(d) = dirty {
-                    flush_hardware(srv, d);
+                    flush_hardware(&mut st, d);
                 }
                 Ok(buf.len())
             }
             QCOLORMAP => Ok(buf.len()),
             _ => Err(EPERM.into()),
         }
+    }
+}
+
+pub(crate) mod ktests {
+    use super::{composite_cursor, cursor_rect, cursor_scale};
+    use crate::port::devmouse::CursorSnapshot;
+    use crate::port::ktest::TestResult;
+    use memdraw::{Chan as PixChan, DpiInfo, MemImage, Rectangle, Rgba};
+
+    /// Verifies software cursor compositing preserves background pixels,
+    /// renders black/white cursor bits, scales for `HiDPI`, and clips at edges.
+    pub(crate) fn sw_cursor_composite() -> TestResult {
+        let bounds = Rectangle::new(0, 0, 32, 32);
+        let screen = MemImage::new(bounds, PixChan::XRGB32, false, 0x1122_33ff).map_err(|_| "screen alloc")?;
+        let bg = screen.pixels[0];
+
+        let mut clr = [0u8; 32];
+        let mut set = [0u8; 32];
+        // Row 0: bit 0 = set (black), bit 1 = clr (white), bit 2 = transparent.
+        set[0] = 0x80;
+        clr[0] = 0x40;
+        let snap = CursorSnapshot {
+            x: 28,
+            y: 28,
+            hot_x: 0,
+            hot_y: 0,
+            clr,
+            set,
+            hw_active: false,
+            seq: 1,
+        };
+
+        // 1× scale clipped to bottom-right 4×4 corner.
+        let r1 = cursor_rect(&snap, cursor_scale(DpiInfo::default()), bounds);
+        if r1 != Rectangle::new(28, 28, 32, 32) {
+            return Err("unexpected clipped 1x cursor rect".into());
+        }
+        let mut slot = None;
+        let patch = composite_cursor(&screen, &snap, 1, r1, &mut slot).ok_or("composite 1x failed")?;
+        if patch.pixels[0] != Rgba::BLACK || patch.pixels[1] != Rgba::WHITE || patch.pixels[2] != bg {
+            return Err("1x cursor pixels mismatch".into());
+        }
+
+        // 2× HiDPI scale expands each cursor bit to a 2×2 pixel block.
+        let r2 = cursor_rect(&snap, cursor_scale(DpiInfo::from_dpi(192)), bounds);
+        let patch2 = composite_cursor(&screen, &snap, 2, r2, &mut slot).ok_or("composite 2x failed")?;
+        if patch2.pixels[0] != Rgba::BLACK
+            || patch2.pixels[1] != Rgba::BLACK
+            || patch2.pixels[2] != Rgba::WHITE
+            || patch2.pixels[3] != Rgba::WHITE
+        {
+            return Err("2x HiDPI cursor scaling mismatch".into());
+        }
+        Ok(())
     }
 }

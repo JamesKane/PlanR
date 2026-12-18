@@ -16,7 +16,7 @@ use crate::port::dev::{self, Dev, Entry};
 use crate::port::error::{EBADARG, EBADCTL, EBADSPEC, ENONEXIST, EPERM, Result};
 use crate::port::lock::SpinLock;
 use crate::port::proc::{self, Rendez};
-use crate::port::{clock, display};
+use crate::port::{clock, devdraw, display};
 
 const QDIR: u64 = 0;
 const QMOUSE: u64 = 1;
@@ -56,7 +56,6 @@ fn default_cursor_bytes() -> [u8; 72] {
 
 /// Snapshot of the current software/hardware cursor state (used by `devdraw`
 /// when rendering a software cursor fallback on GOP displays).
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CursorSnapshot {
     pub(crate) x: i32,
@@ -66,6 +65,7 @@ pub(crate) struct CursorSnapshot {
     pub(crate) clr: [u8; 32],
     pub(crate) set: [u8; 32],
     pub(crate) hw_active: bool,
+    pub(crate) seq: u64,
 }
 
 struct MouseState {
@@ -74,6 +74,7 @@ struct MouseState {
     buttons: u32,
     msec: u64,
     seq: u64,
+    cursor_seq: u64,
     last_read_seq: u64,
     buttonmap: [u8; 3],
     scrollswap: bool,
@@ -88,6 +89,7 @@ static MOUSE: SpinLock<MouseState> = SpinLock::new(MouseState {
     buttons: 0,
     msec: 0,
     seq: 0,
+    cursor_seq: 0,
     last_read_seq: 0,
     buttonmap: [1, 2, 4],
     scrollswap: false,
@@ -116,7 +118,6 @@ pub(crate) fn init() {
     upload_cursor(&cur);
 }
 
-#[allow(dead_code)]
 pub(crate) fn cursor_snapshot() -> CursorSnapshot {
     let st = MOUSE.lock();
     let hot_x = i32::from_be_bytes([st.cursor[0], st.cursor[1], st.cursor[2], st.cursor[3]]);
@@ -133,6 +134,7 @@ pub(crate) fn cursor_snapshot() -> CursorSnapshot {
         clr,
         set,
         hw_active: st.hw_cursor_ok,
+        seq: st.seq.wrapping_add(st.cursor_seq),
     }
 }
 
@@ -185,8 +187,10 @@ pub(crate) fn inject_rel(dx: i32, dy: i32, raw_buttons: u32) {
         st.seq = st.seq.wrapping_add(1);
         (st.x, st.y)
     };
-    if let Some(b) = display::active() {
-        let _ = b.move_cursor(nx, ny);
+    if let Some(b) = display::active()
+        && !b.move_cursor(nx, ny)
+    {
+        devdraw::sync_software_cursor();
     }
     MOUSE_READY.wakeup();
 }
@@ -204,8 +208,10 @@ pub(crate) fn inject_abs(x: i32, y: i32, raw_buttons: u32) {
         st.seq = st.seq.wrapping_add(1);
         (st.x, st.y)
     };
-    if let Some(b) = display::active() {
-        let _ = b.move_cursor(nx, ny);
+    if let Some(b) = display::active()
+        && !b.move_cursor(nx, ny)
+    {
+        devdraw::sync_software_cursor();
     }
     MOUSE_READY.wakeup();
 }
@@ -221,8 +227,10 @@ fn warp(x: i32, y: i32) {
         st.seq = st.seq.wrapping_add(1);
         (st.x, st.y)
     };
-    if let Some(b) = display::active() {
-        let _ = b.move_cursor(nx, ny);
+    if let Some(b) = display::active()
+        && !b.move_cursor(nx, ny)
+    {
+        devdraw::sync_software_cursor();
     }
     MOUSE_READY.wakeup();
 }
@@ -263,7 +271,14 @@ fn upload_cursor(bytes: &[u8; 72]) {
     } else {
         false
     };
-    MOUSE.lock().hw_cursor_ok = ok;
+    {
+        let mut st = MOUSE.lock();
+        st.hw_cursor_ok = ok;
+        st.cursor_seq = st.cursor_seq.wrapping_add(1);
+    }
+    if !ok {
+        devdraw::sync_software_cursor();
+    }
 }
 
 fn format_mouse(x: i32, y: i32, buttons: u32, msec: u64) -> String {
@@ -335,11 +350,14 @@ impl Dev for MouseDev {
                     let st = MOUSE.lock();
                     st.seq != st.last_read_seq
                 });
-                let line = {
+                let (line, hw_ok) = {
                     let mut st = MOUSE.lock();
                     st.last_read_seq = st.seq;
-                    format_mouse(st.x, st.y, st.buttons, st.msec)
+                    (format_mouse(st.x, st.y, st.buttons, st.msec), st.hw_cursor_ok)
                 };
+                if !hw_ok {
+                    devdraw::sync_software_cursor();
+                }
                 let bytes = line.as_bytes();
                 let n = bytes.len().min(buf.len());
                 buf[..n].copy_from_slice(&bytes[..n]);

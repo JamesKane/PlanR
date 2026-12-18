@@ -7,8 +7,8 @@
 use crate::arch;
 use crate::drivers::{ahci, nvme, virtio_blk, virtio_gpu, virtio_input, virtio_net, virtio_rng, xhci};
 use crate::port::{
-    acpi, chan, clock, console, cpu, devip, devmgr, display, dma, exec, heap, intr, mm, mmu, pci, proc, qlock, syscall,
-    trap, uaccess,
+    acpi, chan, clock, console, cpu, devdraw, devip, devmgr, display, dma, exec, heap, intr, mm, mmu, pci, proc, qlock,
+    syscall, trap, uaccess,
 };
 use crate::println;
 
@@ -125,6 +125,10 @@ const TESTS: &[(&str, TestFn)] = &[
     (
         "display: active backend renders scanout",
         display::ktests::display_backend_active,
+    ),
+    (
+        "draw: software cursor composites and clips",
+        devdraw::ktests::sw_cursor_composite,
     ),
     (
         "gpu: virtio-gpu scanout and reset rebind",

@@ -363,24 +363,25 @@ const KILL: u8 = 0x15; // ^U
 const EOT: u8 = 0x04; // ^D
 const DEL: u8 = 0x7f;
 
-/// Starts console input, if the UART's interrupt is known: the `kbd`
-/// process, then the interrupt.
+/// Starts console input: always spawns the `kbd` line-editing process so USB
+/// HID (`#c/kbdin`), `kbin`, and `virtio-input` work even on serial-less
+/// boards, and additionally attaches the UART interrupt when known.
 pub(crate) fn start_input() {
-    let Some(irq) = console::input_irq() else {
-        crate::println!("cons: no input (the console's interrupt is unknown)");
-        return;
-    };
     if proc::spawn(Spawn::kproc("kbd"), kbd).is_none() {
         crate::println!("cons: no input (no memory for kbd)");
         return;
     }
+    HAVE_INPUT.store(true, Ordering::Release);
+    let Some(irq) = console::input_irq() else {
+        crate::println!("cons: no UART IRQ (input via #c/kbdin / USB HID)");
+        return;
+    };
     match crate::arch::enable_irq(irq, "cons", uart_interrupt) {
         Ok(v) => {
             console::enable_input();
-            HAVE_INPUT.store(true, Ordering::Release);
             crate::println!("cons: input on {irq:?}, vector {v:#x}");
         }
-        Err(e) => crate::println!("cons: no input ({e})"),
+        Err(e) => crate::println!("cons: UART IRQ failed ({e}); #c/kbdin still active"),
     }
 }
 

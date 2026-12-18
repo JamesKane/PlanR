@@ -5,6 +5,8 @@ case terminal
 	prompt=('term% ' '	')
 	fn term%{ $* }
 	fn desktop{ plumber; rio -i /rc/bin/riostart }
+	if(~ $desktop 1)
+		desktop
 	exec rc -i
 case cpu
 	prompt=('cpu% ' '	')

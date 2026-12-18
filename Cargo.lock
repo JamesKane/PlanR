@@ -183,6 +183,7 @@ dependencies = [
  "net",
  "ninep",
  "regs",
+ "rge",
  "sec",
 ]
 
@@ -285,6 +286,10 @@ dependencies = [
 
 [[package]]
 name = "regs"
+version = "0.1.0"
+
+[[package]]
+name = "rge"
 version = "0.1.0"
 
 [[package]]

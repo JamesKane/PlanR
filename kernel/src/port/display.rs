@@ -198,7 +198,6 @@ pub(crate) fn leave_graphics_mode() {
 }
 
 /// True if `#i` graphics mode has taken over the display.
-#[allow(dead_code)]
 pub(crate) fn is_graphics_active() -> bool {
     GRAPHICS_ACTIVE.load(Ordering::Acquire)
 }

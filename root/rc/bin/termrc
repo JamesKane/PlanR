@@ -5,6 +5,18 @@
 for(i in r)
 	/bin/bind -a '#'^$i /dev >/dev/null >[2=1]
 
+# start USB HID input (keyboard + mouse) when requested or in desktop mode
+if(~ $desktop 1 || ~ $usb 1)
+	usb/usbd >/dev/null >[2=1]
+
+# bring up DHCP networking when configured in plan9.ini (net=dhcp)
+if(~ $net dhcp){
+	if(test -e '#l0/ether0/addr'){
+		ndb/cs >/dev/null >[2=1]
+		ip/ipconfig >/dev/null >[2=1] &
+	}
+}
+
 # we do this before we have a name.  we may need to do network
 # setup so that we can get a name.
 if(test -e /rc/bin/termrc.local)
