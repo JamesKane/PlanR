@@ -94,6 +94,13 @@ impl IpState {
 
 static STATE: SpinLock<Option<IpState>> = SpinLock::new(None);
 static IP_EVENT: Rendez = Rendez::new();
+static RX_WAKE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Wakes `ipkproc` immediately from a NIC interrupt handler (lock-free).
+pub(crate) fn wake_rx() {
+    RX_WAKE.store(true, core::sync::atomic::Ordering::Release);
+    IP_EVENT.wakeup_all();
+}
 
 fn now_ms() -> u64 {
     clock::now_ns() / 1_000_000
@@ -126,7 +133,12 @@ pub(crate) fn start_kproc() {
             pump_once();
             let s = proc::sleepable().expect("ipkproc sleepable");
             let wake_at = clock::now_ns().saturating_add(5_000_000);
-            let _ = IP_EVENT.tsleep(&s, || false, wake_at, false);
+            let _ = IP_EVENT.tsleep(
+                &s,
+                || RX_WAKE.swap(false, core::sync::atomic::Ordering::AcqRel),
+                wake_at,
+                false,
+            );
         }
     });
 }

@@ -29,6 +29,7 @@ memdraw = { path = "../lib/memdraw" }
 net = { path = "../lib/net" }
 ninep = { path = "../lib/9p" }
 regs = { path = "../lib/regs" }
+rge = { path = "../lib/rge" }
 sec = { path = "../lib/sec" }
 
 [lints]
