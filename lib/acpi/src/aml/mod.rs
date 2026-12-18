@@ -532,7 +532,7 @@ mod tests {
         let com2 = opi_devs
             .iter()
             .find(|d| {
-                d.path.ends_with(".COM2")
+                d.path.rsplit('.').next() == Some("COM2")
                     || d.crs
                         .iter()
                         .any(|r| matches!(r, CrsResource::Mmio { base: 0x040d_0000, .. }))

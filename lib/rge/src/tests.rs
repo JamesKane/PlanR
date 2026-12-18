@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-//! Host unit tests modeling RTL8125D_1 (X870E) and RTL8126_2 (Orange Pi 6 Plus)
+//! Host unit tests modeling `RTL8125D_1` (X870E) and `RTL8126_2` (Orange Pi 6 Plus)
 //! register protocols and TX/RX descriptor rings.
 
 #![allow(clippy::cast_possible_truncation)]

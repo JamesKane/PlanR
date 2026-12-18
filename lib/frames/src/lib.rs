@@ -536,7 +536,7 @@ mod tests {
             assert!(p + (PAGE << 2) <= mid, "block {p:#x} exceeded limit {mid:#x}");
             low_blocks.push(p);
         }
-        assert!(!low_blocks.is_empty());
+        assert_ne!(low_blocks, [] as [u64; 0]);
         // Remaining free pages in the high arena are still allocatable with no limit.
         let hi = f.alloc(2).unwrap();
         assert!(hi >= mid);
