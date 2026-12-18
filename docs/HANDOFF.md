@@ -1354,6 +1354,14 @@ image with `--release`):
         keyboard's (endpoints `ep<dev>.0` don't name their controller). It
         resets every xHCI controller and waits up to 5 s for a device to
         come back. Passed on the X870E; not yet checked on the Orange Pi.
+   - **Orange Pi 6 Plus: passed on 2026-12-18** with the same commit's
+     arm64 `--release` image (`hwcheck.ini`, USB stick): all tests passed.
+     `net: ether0: link up` prints after `kernel: halted` there: the `rge`
+     driver's 1 Hz link poller reports the link when negotiation ends,
+     which on this board is after the tests. Not a failure. Whether the
+     board's network checks ran or skipped with the link still down was not
+     checked. The xHCI ktest finds controllers by PCI class only, and the
+     board's xHCI hosts are ACPI `PNP0D10`, so it probably skips there.
    - `ktest` now repeats each failed test with its reason just before the
      `N passed, M failed` line, since the screen scrolls the first ones
      away.
