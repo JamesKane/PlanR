@@ -9,7 +9,12 @@
 //! so Plan R mounts it at `/mnt/term`, and bridges terminal I/O.
 //!
 //! Usage:
-//!   `rterm [-h host[:port]] [-u user] [-p pass] [-D dom] [-e export_dir] [-c cmd]`
+//!   `rterm [-h host[:port]] [-u user] [-p pass] [-D dom] [-e export_dir] [--gui | --headless-gui out.png] [--size WxH] [-c cmd]`
+
+#![forbid(unsafe_code)]
+
+mod devgui;
+mod x11;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -22,6 +27,7 @@ use std::time::UNIX_EPOCH;
 use abi::{DMDIR, QTDIR, QTFILE, Qid};
 use auth::rcpu::{self, CHAN_9P_C2S, CHAN_9P_S2C, CHAN_EXIT, CHAN_STDIN, CHAN_STDOUT};
 use auth::{AuthIo, derive_user_key, p9r1_direct_client};
+use devgui::{GuiNode, GuiState};
 use ninep::srv::{Fs, Result as SrvResult, Srv, Stat};
 use sec::tls::{ClientConfig, TlsIo, TlsStream};
 
@@ -83,6 +89,7 @@ impl<T: TlsIo> AuthIo for TlsAuthIo<'_, T> {
 #[derive(Clone, Debug)]
 struct HostFile {
     rel: PathBuf,
+    gui_node: Option<GuiNode>,
     qid: Qid,
     handle: std::cell::Cell<u64>,
 }
@@ -93,7 +100,8 @@ struct HostOpen {
 }
 
 struct HostFs {
-    root: PathBuf,
+    root: Option<PathBuf>,
+    gui: Option<Arc<Mutex<GuiState>>>,
     next_qid: u64,
     qid_map: BTreeMap<PathBuf, u64>,
     next_handle: u64,
@@ -101,11 +109,12 @@ struct HostFs {
 }
 
 impl HostFs {
-    fn new(root: PathBuf) -> Self {
+    fn new(root: Option<PathBuf>, gui: Option<Arc<Mutex<GuiState>>>) -> Self {
         let mut qid_map = BTreeMap::new();
         qid_map.insert(PathBuf::new(), 1);
         Self {
             root,
+            gui,
             next_qid: 2,
             qid_map,
             next_handle: 1,
@@ -113,11 +122,12 @@ impl HostFs {
         }
     }
 
-    fn full_path(&self, rel: &Path) -> PathBuf {
+    fn full_path(&self, rel: &Path) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
         if rel.as_os_str().is_empty() {
-            self.root.clone()
+            Some(root.clone())
         } else {
-            self.root.join(rel)
+            Some(root.join(rel))
         }
     }
 
@@ -138,7 +148,23 @@ impl HostFs {
     }
 
     fn stat_rel(&mut self, rel: &Path) -> SrvResult<Stat> {
-        let full = self.full_path(rel);
+        let Some(full) = self.full_path(rel) else {
+            if rel.as_os_str().is_empty() {
+                let qid = self.qid_for(rel, true);
+                return Ok(Stat {
+                    qid,
+                    mode: DMDIR | 0o555,
+                    atime: 0,
+                    mtime: 0,
+                    length: 0,
+                    name: String::from("/"),
+                    uid: String::from("host"),
+                    gid: String::from("host"),
+                    muid: String::from("host"),
+                });
+            }
+            return Err("file does not exist".into());
+        };
         let meta = fs::metadata(&full).map_err(|_| "file does not exist")?;
         let is_dir = meta.is_dir();
         let qid = self.qid_for(rel, is_dir);
@@ -171,6 +197,7 @@ impl Fs for HostFs {
         let st = self.stat_rel(Path::new(""))?;
         Ok(HostFile {
             rel: PathBuf::new(),
+            gui_node: None,
             qid: st.qid,
             handle: std::cell::Cell::new(0),
         })
@@ -184,6 +211,35 @@ impl Fs for HostFs {
         if name.contains('/') || name.contains('\\') {
             return Err("illegal name".into());
         }
+        if let Some(gnode) = dir.gui_node {
+            let gui = self.gui.as_ref().ok_or("no gui")?;
+            let next_opt = gui.lock().unwrap().walk(gnode, name)?;
+            return if let Some(next_node) = next_opt {
+                Ok(HostFile {
+                    rel: PathBuf::new(),
+                    gui_node: Some(next_node),
+                    qid: next_node.qid(),
+                    handle: std::cell::Cell::new(0),
+                })
+            } else {
+                let st = self.stat_rel(Path::new(""))?;
+                Ok(HostFile {
+                    rel: PathBuf::new(),
+                    gui_node: None,
+                    qid: st.qid,
+                    handle: std::cell::Cell::new(0),
+                })
+            };
+        }
+        // Overlay virtual `dev` at the root when GUI/headless mode is enabled.
+        if dir.rel.as_os_str().is_empty() && name == "dev" && self.gui.is_some() {
+            return Ok(HostFile {
+                rel: PathBuf::new(),
+                gui_node: Some(GuiNode::DevDir),
+                qid: GuiNode::DevDir.qid(),
+                handle: std::cell::Cell::new(0),
+            });
+        }
         let next = if name == ".." {
             dir.rel.parent().map_or_else(PathBuf::new, Path::to_path_buf)
         } else if name == "." {
@@ -194,16 +250,28 @@ impl Fs for HostFs {
         let st = self.stat_rel(&next)?;
         Ok(HostFile {
             rel: next,
+            gui_node: None,
             qid: st.qid,
             handle: std::cell::Cell::new(0),
         })
     }
 
     fn open(&mut self, f: &Self::File, mode: u8, _uname: &str) -> SrvResult<()> {
-        let full = self.full_path(&f.rel);
         let h = self.next_handle;
         self.next_handle += 1;
         f.handle.set(h);
+        if let Some(gnode) = f.gui_node {
+            let gui = self.gui.as_ref().ok_or("no gui")?;
+            gui.lock().unwrap().open(gnode, h)?;
+            self.opens.insert(
+                h,
+                HostOpen {
+                    file: None,
+                    entries: None,
+                },
+            );
+            return Ok(());
+        }
         if f.qid.is_dir() {
             self.opens.insert(
                 h,
@@ -214,6 +282,7 @@ impl Fs for HostFs {
             );
             return Ok(());
         }
+        let full = self.full_path(&f.rel).ok_or("file does not exist")?;
         let mut oo = OpenOptions::new();
         match mode & 3 {
             1 => {
@@ -241,11 +310,14 @@ impl Fs for HostFs {
     }
 
     fn create(&mut self, dir: &Self::File, name: &str, perm: u32, mode: u8, _uname: &str) -> SrvResult<Self::File> {
+        if dir.gui_node.is_some() {
+            return Err("cannot create in virtual /dev".into());
+        }
         if name.contains('/') || name == "." || name == ".." {
             return Err("illegal name".into());
         }
         let next = dir.rel.join(name);
-        let full = self.full_path(&next);
+        let full = self.full_path(&next).ok_or("read-only root")?;
         let h = self.next_handle;
         self.next_handle += 1;
         if perm & DMDIR != 0 {
@@ -260,6 +332,7 @@ impl Fs for HostFs {
             );
             return Ok(HostFile {
                 rel: next,
+                gui_node: None,
                 qid: st.qid,
                 handle: std::cell::Cell::new(h),
             });
@@ -280,12 +353,17 @@ impl Fs for HostFs {
         );
         Ok(HostFile {
             rel: next,
+            gui_node: None,
             qid: st.qid,
             handle: std::cell::Cell::new(h),
         })
     }
 
     fn read(&mut self, f: &Self::File, offset: u64, buf: &mut [u8]) -> SrvResult<usize> {
+        if let Some(gnode) = f.gui_node {
+            let gui = self.gui.as_ref().ok_or("no gui")?;
+            return gui.lock().unwrap().read(gnode, f.handle.get(), offset, buf);
+        }
         let Some(open) = self.opens.get_mut(&f.handle.get()) else {
             return Err("fid not open".into());
         };
@@ -300,18 +378,29 @@ impl Fs for HostFs {
         let h = dir.handle.get();
         let need_load = self.opens.get(&h)?.entries.is_none() || index == 0;
         if need_load {
-            let full = self.full_path(&dir.rel);
-            let mut names: Vec<String> = fs::read_dir(&full)
-                .ok()?
-                .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .collect();
-            names.sort();
-            let mut stats = Vec::with_capacity(names.len());
-            for n in names {
-                if let Ok(st) = self.stat_rel(&dir.rel.join(&n)) {
-                    stats.push(st);
+            let stats = if let Some(gnode) = dir.gui_node {
+                self.gui.as_ref()?.lock().unwrap().dirents(gnode)
+            } else {
+                let mut stats = Vec::new();
+                if let Some(full) = self.full_path(&dir.rel)
+                    && let Ok(rd) = fs::read_dir(&full)
+                {
+                    let mut names: Vec<String> = rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+                    names.sort();
+                    for n in names {
+                        if dir.rel.as_os_str().is_empty() && n == "dev" && self.gui.is_some() {
+                            continue;
+                        }
+                        if let Ok(st) = self.stat_rel(&dir.rel.join(&n)) {
+                            stats.push(st);
+                        }
+                    }
                 }
-            }
+                if dir.rel.as_os_str().is_empty() && self.gui.is_some() {
+                    stats.push(GuiNode::DevDir.stat());
+                }
+                stats
+            };
             if let Some(open) = self.opens.get_mut(&h) {
                 open.entries = Some(stats);
             }
@@ -320,6 +409,10 @@ impl Fs for HostFs {
     }
 
     fn write(&mut self, f: &Self::File, offset: u64, data: &[u8], _uname: &str) -> SrvResult<usize> {
+        if let Some(gnode) = f.gui_node {
+            let gui = self.gui.as_ref().ok_or("no gui")?;
+            return gui.lock().unwrap().write(gnode, data);
+        }
         let Some(open) = self.opens.get_mut(&f.handle.get()) else {
             return Err("fid not open".into());
         };
@@ -331,11 +424,17 @@ impl Fs for HostFs {
     }
 
     fn stat(&mut self, f: &Self::File) -> SrvResult<Stat> {
+        if let Some(gnode) = f.gui_node {
+            return Ok(gnode.stat());
+        }
         self.stat_rel(&f.rel)
     }
 
     fn remove(&mut self, f: &Self::File, _uname: &str) -> SrvResult<()> {
-        let full = self.full_path(&f.rel);
+        if f.gui_node.is_some() {
+            return Err("permission denied".into());
+        }
+        let full = self.full_path(&f.rel).ok_or("permission denied")?;
         if f.qid.is_dir() {
             fs::remove_dir(&full).map_err(|_| "rmdir failed".into())
         } else {
@@ -345,6 +444,11 @@ impl Fs for HostFs {
 
     fn clunk(&mut self, f: &Self::File, _mode: Option<u8>) {
         let h = f.handle.get();
+        if let Some(gnode) = f.gui_node
+            && let Some(gui) = self.gui.as_ref()
+        {
+            gui.lock().unwrap().clunk(gnode, h);
+        }
         if h != 0 {
             self.opens.remove(&h);
         }
@@ -362,6 +466,10 @@ struct Config {
     dom: String,
     export_dir: Option<PathBuf>,
     cmd: Option<String>,
+    gui: bool,
+    headless_png: Option<PathBuf>,
+    width: i32,
+    height: i32,
 }
 
 fn read_tls_line<T: TlsIo>(tls: &mut TlsStream<T>) -> Result<String, &'static str> {
@@ -377,6 +485,7 @@ fn read_tls_line<T: TlsIo>(tls: &mut TlsStream<T>) -> Result<String, &'static st
     String::from_utf8(out).map_err(|_| "rterm: non-utf8 server line")
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_session(cfg: &Config, stdout: &mut dyn Write) -> Result<Vec<u8>, String> {
     let addr = if cfg.host.contains(':') {
         cfg.host.clone()
@@ -402,7 +511,14 @@ fn run_session(cfg: &Config, stdout: &mut dyn Write) -> Result<Vec<u8>, String> 
     let mut tls =
         TlsStream::connect(net_io, &tls_cfg, &ent_tls).map_err(|e| format!("rterm: TLS 1.3 handshake failed: {e}"))?;
 
-    let export_flag = u8::from(cfg.export_dir.is_some());
+    let gui_enabled = cfg.gui || cfg.headless_png.is_some();
+    let gui_state = if gui_enabled {
+        Some(Arc::new(Mutex::new(GuiState::new(cfg.width, cfg.height, cfg.gui)?)))
+    } else {
+        None
+    };
+
+    let export_flag = u8::from(cfg.export_dir.is_some() || gui_enabled);
     let cmd_s = cfg.cmd.as_deref().unwrap_or("");
     let hdr = format!("RCPU1 {export_flag} {cmd_s}\n");
     tls.write_all(hdr.as_bytes())
@@ -443,10 +559,11 @@ fn run_session(cfg: &Config, stdout: &mut dyn Write) -> Result<Vec<u8>, String> 
         });
     }
 
-    let mut srv = cfg
-        .export_dir
-        .as_ref()
-        .map(|dir| Srv::new(HostFs::new(dir.clone()), 32_768));
+    let mut srv = if cfg.export_dir.is_some() || gui_state.is_some() {
+        Some(Srv::new(HostFs::new(cfg.export_dir.clone(), gui_state.clone()), 32_768))
+    } else {
+        None
+    };
     let mut reply_buf = vec![0u8; 32_768];
     let mut exit_status = Vec::new();
 
@@ -481,9 +598,26 @@ fn run_session(cfg: &Config, stdout: &mut dyn Write) -> Result<Vec<u8>, String> 
         }
     }
 
+    if let (Some(png_path), Some(gs)) = (cfg.headless_png.as_ref(), gui_state.as_ref()) {
+        gs.lock().unwrap().save_png(png_path)?;
+    }
+
     let mut g = tls_arc.lock().unwrap();
     let _ = g.close_notify();
     Ok(exit_status)
+}
+
+fn parse_size(s: &str) -> Result<(i32, i32), String> {
+    let (w, h) = s
+        .split_once('x')
+        .or_else(|| s.split_once('X'))
+        .ok_or_else(|| format!("bad --size {s:?} (expected WxH)"))?;
+    let w: i32 = w.parse().map_err(|_| format!("bad width in {s:?}"))?;
+    let h: i32 = h.parse().map_err(|_| format!("bad height in {s:?}"))?;
+    if w < 64 || h < 64 || w > 8192 || h > 8192 {
+        return Err(format!("size {w}x{h} out of range"));
+    }
+    Ok((w, h))
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -495,6 +629,10 @@ fn parse_args() -> Result<Config, String> {
         dom: String::from("planr.local"),
         export_dir: None,
         cmd: None,
+        gui: false,
+        headless_png: None,
+        width: 1024,
+        height: 768,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -504,8 +642,20 @@ fn parse_args() -> Result<Config, String> {
             "-D" | "--dom" => cfg.dom = args.next().ok_or("-D requires authdom")?,
             "-e" | "--export" => cfg.export_dir = Some(PathBuf::from(args.next().ok_or("-e requires dir")?)),
             "-c" | "--cmd" => cfg.cmd = Some(args.next().ok_or("-c requires command")?),
+            "--gui" => cfg.gui = true,
+            "--headless-gui" => {
+                cfg.headless_png = Some(PathBuf::from(args.next().ok_or("--headless-gui requires out.png")?));
+            }
+            "--size" => {
+                let s = args.next().ok_or("--size requires WxH")?;
+                let (w, h) = parse_size(&s)?;
+                cfg.width = w;
+                cfg.height = h;
+            }
             "--help" => {
-                println!("usage: rterm [-h host[:port]] [-u user] [-p pass] [-D dom] [-e export_dir] [-c cmd]");
+                println!(
+                    "usage: rterm [-h host[:port]] [-u user] [-p pass] [-D dom] [-e export_dir] [--gui | --headless-gui out.png] [--size WxH] [-c cmd]"
+                );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown option {other:?}")),
@@ -637,6 +787,10 @@ mod tests {
             dom: String::from("planr.local"),
             export_dir: Some(tmp.clone()),
             cmd: Some(String::from("read-host")),
+            gui: false,
+            headless_png: None,
+            width: 1024,
+            height: 768,
         };
         let mut captured = Vec::new();
         let exit = run_session(&cfg, &mut captured).expect("rterm run_session");
@@ -644,5 +798,165 @@ mod tests {
         assert_eq!(exit, b"");
         assert_eq!(captured, b"from-linux-host\n");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rterm_headless_gui_remote_draw_png() {
+        use memdraw::{Chan, DrawMsg, Point, Rectangle, Refresh, decode_png, encode_msg};
+        use ninep::ORDWR;
+
+        let png_out = std::env::temp_dir().join(format!("planr-rterm-gui-{}.png", std::process::id()));
+        let _ = fs::remove_file(&png_out);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let k_u = derive_user_key(b"testpass", "planr.local", "alice");
+
+        let srv_thread = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut io = StdNetIo(sock);
+            let ent_a = [0x33u8; 60];
+            let ent_t = [0x44u8; 64];
+            let ai = p9r1_direct_server(&mut io, "rcpu", &ent_a, |_d, _u| Ok(k_u)).unwrap();
+            let scfg = ServerConfig {
+                cert_chain_der: Vec::new(),
+                signing_key: None,
+                psk: Some((b"p9r1-rcpu".to_vec(), ai.secret.to_vec())),
+                alpn: Vec::new(),
+            };
+            let mut tls = TlsStream::accept(io, &scfg, &ent_t).unwrap();
+            let hdr = read_tls_line(&mut tls).unwrap();
+            assert_eq!(hdr, "RCPU1 1 draw-test");
+            tls.write_all(b"OK\n").unwrap();
+
+            let mut tbuf = vec![0u8; 8192];
+            let mut rpc = |tls: &mut TlsStream<StdNetIo>, msg: &Tmsg<'_>| -> Vec<u8> {
+                let n = msg.encode(1, &mut tbuf).unwrap();
+                rcpu::write_frame(&mut TlsAuthIo(tls), CHAN_9P_C2S, &tbuf[..n]).unwrap();
+                loop {
+                    let (c, p) = rcpu::read_frame(&mut TlsAuthIo(tls)).unwrap();
+                    if c == CHAN_9P_S2C {
+                        return p;
+                    }
+                }
+            };
+
+            let _ = rpc(
+                &mut tls,
+                &Tmsg::Version {
+                    msize: 8192,
+                    version: ninep::VERSION,
+                },
+            );
+            let _ = rpc(
+                &mut tls,
+                &Tmsg::Attach {
+                    fid: 1,
+                    afid: NOFID,
+                    uname: "alice",
+                    aname: "",
+                },
+            );
+            // Open /dev/draw/new to create client 1.
+            let _ = rpc(
+                &mut tls,
+                &Tmsg::Walk {
+                    fid: 1,
+                    newfid: 2,
+                    wnames: ninep::Elems::new(&["dev", "draw", "new"]).unwrap(),
+                },
+            );
+            let _ = rpc(&mut tls, &Tmsg::Open { fid: 2, mode: OREAD });
+            let r_ctl = rpc(
+                &mut tls,
+                &Tmsg::Read {
+                    fid: 2,
+                    offset: 0,
+                    count: 256,
+                },
+            );
+            let (_, Rmsg::Read { data }) = Rmsg::decode(&r_ctl).unwrap() else {
+                panic!("expected Rread on draw/new");
+            };
+            let ctl_str = std::str::from_utf8(data).unwrap();
+            let cid = ctl_str.split_ascii_whitespace().next().unwrap();
+
+            // Open /dev/draw/<cid>/data and draw a solid red rectangle at (10,10)-(50,40).
+            let _ = rpc(
+                &mut tls,
+                &Tmsg::Walk {
+                    fid: 1,
+                    newfid: 3,
+                    wnames: ninep::Elems::new(&["dev", "draw", cid, "data"]).unwrap(),
+                },
+            );
+            let _ = rpc(&mut tls, &Tmsg::Open { fid: 3, mode: ORDWR });
+
+            let mut batch = Vec::new();
+            encode_msg(
+                &DrawMsg::AllocImage {
+                    id: 1,
+                    screen_id: 0,
+                    refresh: Refresh::None,
+                    chan: Chan::RGBA32,
+                    repl: true,
+                    r: Rectangle::new(0, 0, 1, 1),
+                    clipr: Rectangle::new(0, 0, 1, 1),
+                    color: 0xFF22_33FF,
+                },
+                &mut batch,
+            );
+            encode_msg(
+                &DrawMsg::Draw {
+                    dst_id: 0,
+                    src_id: 1,
+                    mask_id: 0,
+                    dstr: Rectangle::new(10, 10, 50, 40),
+                    srcp: Point::ZERO,
+                    maskp: Point::ZERO,
+                },
+                &mut batch,
+            );
+            encode_msg(&DrawMsg::Flush, &mut batch);
+
+            let _ = rpc(
+                &mut tls,
+                &Tmsg::Write {
+                    fid: 3,
+                    offset: 0,
+                    data: &batch,
+                },
+            );
+
+            rcpu::write_frame(&mut TlsAuthIo(&mut tls), CHAN_EXIT, &[]).unwrap();
+            let _ = tls.close_notify();
+        });
+
+        let cfg = Config {
+            host: addr.to_string(),
+            user: String::from("alice"),
+            pass: String::from("testpass"),
+            dom: String::from("planr.local"),
+            export_dir: None,
+            cmd: Some(String::from("draw-test")),
+            gui: false,
+            headless_png: Some(png_out.clone()),
+            width: 128,
+            height: 96,
+        };
+        let mut captured = Vec::new();
+        let exit = run_session(&cfg, &mut captured).expect("rterm headless gui session");
+        srv_thread.join().unwrap();
+        assert_eq!(exit, b"");
+
+        let png_bytes = fs::read(&png_out).expect("headless PNG written");
+        let img = decode_png(&png_bytes).expect("valid PNG");
+        assert_eq!(img.r, Rectangle::new(0, 0, 128, 96));
+        let inside = img.get_pixel(25, 25);
+        assert_eq!((inside.r, inside.g, inside.b), (0xFF, 0x22, 0x33));
+        let outside = img.get_pixel(2, 2);
+        assert_eq!((outside.r, outside.g, outside.b), (0xCC, 0xCC, 0xCC));
+        let _ = fs::remove_file(&png_out);
     }
 }

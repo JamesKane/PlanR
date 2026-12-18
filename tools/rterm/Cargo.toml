@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 abi = { path = "../../lib/abi" }
 auth = { path = "../../lib/auth" }
+memdraw = { path = "../../lib/memdraw" }
 ninep = { path = "../../lib/9p", features = ["server"] }
 sec = { path = "../../lib/sec" }
 
