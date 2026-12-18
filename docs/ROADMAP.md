@@ -13,10 +13,10 @@ P0 Foundations ✅
  └─ P1 Boot & bring-up (amd64 + arm64) ✅
      └─ P2 Kernel core (procs, namespaces, Chan/Dev, syscalls) ✅
          ├─ P3 Userland bootstrap (libr, rc, core cmds, lib9p) ✅
-         │   ├─ P5 Network & distribution (/net, auth, cpu, TLS)
+         │   ├─ P5 Network & distribution (/net, auth, cpu, TLS)  ◀ next
          │   │   └─ P6 Graphics & interactive (draw, rio, acme, sam)
          │   └─ P8 Toolchain (APE2, Rust std port, self-host)
-         └─ P4 Devices & storage (PCIe, virtio, NVMe, xHCI, fs)  ◀ next
+         └─ P4 Devices & storage (PCIe, virtio, NVMe, xHCI, gefs) ✅
              └─ P7 Real hardware (Ryzen, Orange Pi 6 Plus)
                  └─ P9 Accelerators & SoC (IOMMU, GPU, NPU, DPU, power)
                      └─ P10 Hardening → 1.0
@@ -30,10 +30,10 @@ P0 Foundations ✅
 | **P1** Boot & bring-up | ✅ Done | `9boot` UEFI loader, amd64 & arm64 (EL2/EL1) bring-up, ACPI table parser + corpus, traps/backtraces, APIC/GICv3, timers, SMP, GOP console & log ring, SMEP/SMAP/UMIP/PAN. Passed on both reference boards. Deferred: arm64 BTI (needs stable Rust support). |
 | **P2** Kernel core | ✅ Done | Buddy frames, slab heap, `trait Mmu`, preemptive SMP scheduler, syscall ABI (`lib/abi`), segments/CoW `rfork`/ELF `exec`, `Chan`/`Dev` & namespaces (`#/ #c #d #e #p #r #s #| #M #P`), `qio`, notes, timers, semaphores. Audited against 9front; passed on both reference boards. |
 | **P3** Userland bootstrap | ✅ Done (QEMU/CI) | `lib/r`, `lib/regexp`, `lib/9p` (codec, server, client), `ramfs`, `rc`, full core file/namespace/text commands (`awk`, `diff`, `mk`, `grep`, `sed`, …), `boot`/`init`/`termrc`/`cpurc`, interactive serial `cons` test, 94-script 9front oracle suite on amd64 & arm64. Pending: manual `test=1` confirmation on physical Ryzen & Orange Pi 6 Plus. |
-| **P4** Devices & storage | **Next** | `flate`/`gzip`/`tar`, driver framework (`#$`), AML interpreter, PCIe/ECAM, MSI-X/ITS, DMA, `virtio-blk`, NVMe, AHCI, `#S`/`#u` + xHCI/USB HID, FAT32 (`dossrv`), Rust `gefs` ([ADR 0011](adr/0011-gefs-disk-fs.md)). |
-| **P5** Network & distribution | Ready to start (libs) | `virtio-net`, `virtio-rng`, `/net` IPv4/IPv6 + TCP, `cs`/`dns`/`ndb`/`srv`/`9fs`, `lib/sec` crypto, TLS 1.3, PAKE auth (`factotum`), `cpu`/`import`/`exportfs`. |
+| **P4** Devices & storage | ✅ Done (QEMU/CI) | `flate`/`gzip`/`tar`, driver framework (`#$`), AML interpreter (`_S5` power-off), PCIe/ECAM, MSI-X/ITS, DMA, `virtio-blk` (`sdF`), NVMe (`sdN`), AHCI (`sdE`), `#S`/`#u` + xHCI/USB HID, `lib/gpt` + `disk/{parts,gpt}`, `lib/fat` + `dossrv`, Rust `gefs` ([ADR 0011](adr/0011-gefs-disk-fs.md)), persistent `gefs` root across reboot (`gefs-real`). |
+| **P5** Network & distribution | **Next** | `virtio-net`, `virtio-rng`, `/net` IPv4/IPv6 + TCP, `cs`/`dns`/`ndb`/`srv`/`9fs`, `lib/sec` crypto, TLS 1.3, PAKE auth (`factotum`), `cpu`/`import`/`exportfs`. |
 | **P6** Graphics & interactive | Ready to start (libs) | `virtio-gpu`, `virtio-input`, `#i` draw + `memdraw`/`memlayer`, vector font rasterizer, `rio`, `acme`, `sam`, `plumber`. |
-| **P7** Real hardware | Blocked on P4 | Ryzen 9 7900X / X870E first, then Orange Pi 6 Plus (NVMe, RTL8125/8126, netboot, `rio`). |
+| **P7** Real hardware | Unblocked | Ryzen 9 7900X / X870E first, then Orange Pi 6 Plus (NVMe, RTL8125/8126, netboot, `rio`). |
 | **P8** Toolchain & self-hosting | Unblocked (parallel) | Custom Rust targets, APE2, Rust `std` port, cross-built LLVM/`rustc`/`cargo`, native reproducible rebuild. |
 | **P9** Accelerators & SoC | Blocked on P7 | IOMMU, `#H` user-space driver framework, `/dev/accel`, GPU/NPU/DPU, ACPI power & heterogeneous scheduler. |
 | **P10** Hardening → 1.0 | Blocked on P7–P9 | Fuzzing, crypto & `unsafe` audits, KASLR, MTE, man pages, installer & update tooling. |
@@ -157,10 +157,12 @@ I/O, and `qemu-xhci` USB HID keyboard input.
 14. ✅ Persistent root boot (`cmd/boot` discovering Plan R partitions via
     `disk/parts` and mounting `gefs` as `/`), `xtask` host `gefs` disk
     image builder, and `/dev/reboot` power-off through AML `_S5`.
-15. P4 exit test & CI gate (`*-real` QEMU profile on amd64 & arm64):
-    persistent `gefs` root across reboot + snapshot + `gefs -c` (and
-    9front cross-check), `dossrv`, `ls /dev/sd*`, detach stress, and
-    USB HID.
+15. ✅ P4 exit test & CI gate (`gefs-real` multi-boot test on amd64 &
+    arm64): persistent `gefs` root across clean ACPI `_S5`/PSCI
+    power-off & reboot, `adm` snapshot + `dump` tree verification,
+    host + in-guest `gefs -c`, `dossrv` ESP mount, `ls /dev/sd*`,
+    `#$` detach/rebind stress (in `boot`), and `qemu-xhci` USB HID
+    enumeration.
 
 ## P5: Network & distribution
 

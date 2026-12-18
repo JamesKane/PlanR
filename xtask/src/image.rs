@@ -163,3 +163,60 @@ pub(crate) fn write_gefs(
     }
     std::fs::write(out, &disk).map_err(|e| format!("{}: {e}", out.display()))
 }
+
+/// Host-side consistency and content check on a persistent `gefs` root disk
+/// image after a guest boot has written files, taken a snapshot, and halted.
+pub(crate) fn verify_gefs_after_boot(img: &Path) -> Result<(), String> {
+    let disk = std::fs::read(img).map_err(|e| format!("{}: {e}", img.display()))?;
+    let hdr_start = usize::try_from(SECTOR).expect("fits");
+    let entries_start = usize::try_from(2 * SECTOR).expect("fits");
+    let entries_end = usize::try_from((2 + gpt::ENTRY_SECTORS) * SECTOR).expect("fits");
+    let tbl = gpt::parse(&disk[hdr_start..entries_start], &disk[entries_start..entries_end])
+        .map_err(|e| format!("{}: gpt: {e}", img.display()))?;
+    let part = tbl
+        .partitions
+        .iter()
+        .find(|p| p.type_guid == Guid::PLAN9)
+        .ok_or_else(|| format!("{}: missing Plan 9 gefs partition", img.display()))?;
+    let start = usize::try_from(part.first_lba * SECTOR).expect("fits");
+    let end = usize::try_from((part.last_lba + 1) * SECTOR).expect("fits");
+    let io = gefs::MemBlockIo {
+        data: disk[start..end].to_vec(),
+    };
+    let store = gefs::GefsStore::load(io).map_err(|e| format!("host gefs load: {e}"))?;
+    let mut gfs = gefs::GefsFs::new(store).map_err(|e| format!("host gefs fs: {e}"))?;
+    let rep = gfs.store.check().map_err(|e| format!("host gefs check: {e}"))?;
+    if rep.snapshots < 3 {
+        return Err(format!(
+            "host gefs check: expected >=3 snapshots, got {}",
+            rep.snapshots
+        ));
+    }
+
+    let read_path = |gfs: &mut gefs::GefsFs<gefs::MemBlockIo>, snap: &str, elems: &[&str]| -> Result<Vec<u8>, String> {
+        let mut node = gfs.attach(snap).map_err(|e| format!("attach {snap}: {e}"))?;
+        for &el in elems {
+            node = gfs.walk(&node, el).map_err(|e| format!("walk {snap}/{el}: {e}"))?;
+        }
+        let mut buf = vec![0u8; 256];
+        let n = gfs.read(&node, 0, &mut buf).map_err(|e| format!("read {snap}: {e}"))?;
+        buf.truncate(n);
+        Ok(buf)
+    };
+
+    let main_txt = read_path(&mut gfs, "main", &["usr", "eve", "persist.txt"])?;
+    if main_txt != b"after-snap\n" {
+        return Err(format!(
+            "host gefs main:/usr/eve/persist.txt mismatch: {:?}",
+            String::from_utf8_lossy(&main_txt)
+        ));
+    }
+    let snap_txt = read_path(&mut gfs, "p4snap", &["usr", "eve", "persist.txt"])?;
+    if snap_txt != b"survived-reboot\n" {
+        return Err(format!(
+            "host gefs p4snap:/usr/eve/persist.txt mismatch: {:?}",
+            String::from_utf8_lossy(&snap_txt)
+        ));
+    }
+    Ok(())
+}

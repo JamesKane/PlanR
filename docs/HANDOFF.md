@@ -1,15 +1,34 @@
 # Handoff
 
 Where work stands, for picking it up in a new session. Last updated
-2026-12-17: P3 (userland bootstrap, slices 1–13) is complete in QEMU and
-CI (console input, libr base & system layer, 9P server & client
-frameworks, `ramfs`, `rc`, the 94-script oracle harness, file/namespace/
-text commands, `awk`, `diff`, `mk`, `boot`/`init`/`termrc`/`cpurc`, and
-the interactive serial `cons` exit test), all four parts of the kernel
-audit (`chan.c`, `sysfile.c`, `dev*.c`, and `sysproc.c`/`proc.c`) are
-done, and `rc` and the oracle are aligned to 9front (`../9front`).
-Physical Ryzen & Orange Pi 6 Plus `test=1` board runs remain a manual
-hardware check; P4 (Devices & storage) is next.
+2026-12-18: **P4 (Devices & storage, slices 1–15) is complete in QEMU and
+CI** across both `amd64` and `arm64` (zero crates.io dependencies across
+all 36 workspace packages):
+- Archiving & compression (`lib/flate`, `gzip`/`gunzip`, `tar`) tested
+  against 9front / host plan9port (96 oracle scripts).
+- Driver framework (`lib/regs`, `lib/devtree`, kernel `devmgr` with
+  `DeviceRef`/`Binding`/`Gate`/grant verifier/`quiesce_all`, `#$`
+  `devpnp`), IRQ domains (MSI/MSI-X, IOAPIC `_PRT`, GICv3 ITS), DMA
+  broker, AML interpreter (`lib/acpi::aml` including `_S5` power-off,
+  fuzzed on `oracle/acpi-corpus`), ACPI platform bus, and PCIe ECAM bus.
+- Storage & USB drivers (all `#![forbid(unsafe_code)]`): `#S` `devsd`
+  (with Plan R disk GUID read-only-by-default foreign-disk safety rule),
+  `virtio-pci` 1.x + `virtio-blk` (`sdF`), NVMe (`sdN`), AHCI (`sdE`),
+  xHCI (`#u` `devusb`, PCIe + ACPI `PNP0D10`) + `#c/kbin` + user-space
+  `usb/usbd` & `usb/kb`.
+- File systems & disk tools: shared `lib/gpt` + `disk/{parts,gpt}`,
+  shared read/write FAT32 `lib/fat` (verified with `fsck.vfat`) +
+  `cmd/dossrv`, and clean-room Rust `gefs` (`lib/gefs` + `cmd/gefs`,
+  ADR 0011, 9front `"gefs9.00"` big-endian on-disk format with
+  MetroHash64-1, arenas, allocation logs, CoW B-epsilon tree, O(1)
+  snapshots `adm`/`main`/`empty`/`dump`, `gefs -r`/`-c`).
+- Persistent root boot (`cmd/boot` + `/lib/namespace` `mount -c #s/boot /`),
+  `xtask image --gefs`, real AML `_S5` power-off on amd64 + PSCI on arm64,
+  and the `gefs-real` two-boot persistence + snapshot + host/guest
+  `gefs -c` + `dossrv` + `#S` + `xhci` exit test in `xtask ci`.
+- Physical Ryzen & Orange Pi 6 Plus board runs remain a manual hardware
+  check; **P5 (Network & distribution)** and **P7 (Real hardware)** are
+  now unblocked.
 
 ## State
 

@@ -738,6 +738,131 @@ fn host_tests() -> Result<(), String> {
     sh(c)
 }
 
+/// Boot 1 input for the persistent `gefs` root exit test (`gefs-real`):
+/// writes `/usr/eve/persist.txt`, takes a `p4snap` snapshot, overwrites the
+/// file, mounts the FAT32 ESP with `dossrv`, verifies `#S` storage units and
+/// `qemu-xhci` USB HID keyboard, and halts cleanly via ACPI `_S5` / PSCI.
+const GEFS_REAL_BOOT1_INPUT: &[qemu::Typed] = &[
+    qemu::Typed {
+        after: "init: starting /bin/rc",
+        send: b"echo survived-reboot >/usr/eve/persist.txt && echo p4-wrote-^1\r",
+    },
+    qemu::Typed {
+        after: "p4-wrote-1",
+        send: b"mount -c /srv/boot /n/adm adm && echo snap main p4snap >/n/adm/ctl && echo after-snap >/usr/eve/persist.txt && echo sync >/n/adm/ctl && unmount /n/adm && echo p4-snap-^ok\r",
+    },
+    qemu::Typed {
+        after: "p4-snap-ok",
+        send: b"dossrv -f /dev/sdF0/esp -m /n/esp && grep -s 'root=gefs' /n/esp/planr/plan9.ini && unmount /n/esp && echo p4-esp-^ok\r",
+    },
+    qemu::Typed {
+        after: "p4-esp-ok",
+        send: b"ls /dev/sdF0/fs /dev/sdN0/data /dev/sdE0/data >/dev/null && usb/usbd -l && echo p4-hw-^ok\r",
+    },
+    qemu::Typed {
+        after: "p4-hw-ok",
+        send: b"echo halt >/dev/reboot\r",
+    },
+];
+
+/// Boot 2 input for `gefs-real` (same persistent disk image after reboot):
+/// verifies the persisted file, verifies the `dump` snapshot tree retains the
+/// pre-overwrite contents, runs `gefs -c` live inside Plan R, and halts.
+const GEFS_REAL_BOOT2_INPUT: &[qemu::Typed] = &[
+    qemu::Typed {
+        after: "init: starting /bin/rc",
+        send: b"echo persist-^`{cat /usr/eve/persist.txt}\r",
+    },
+    qemu::Typed {
+        after: "persist-after-snap",
+        send:
+            b"mount /srv/boot /n/dump dump && echo dump-^`{cat /n/dump/p4snap/usr/eve/persist.txt} && unmount /n/dump\r",
+    },
+    qemu::Typed {
+        after: "dump-survived-reboot",
+        send: b"gefs -c -f /dev/sdF0/fs && echo p4-check-^ok\r",
+    },
+    qemu::Typed {
+        after: "p4-check-ok",
+        send: b"echo halt >/dev/reboot\r",
+    },
+];
+
+fn run_gefs_real_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) -> Result<(), String> {
+    const CONFIG_GEFS: &str = "# Plan R persistent gefs root exit test\nroot=gefs\n";
+    let imgs = write_gefs_images(built, "planr-gefs-real.img", CONFIG_GEFS)?;
+    for (b, img) in built.iter().zip(&imgs) {
+        let arch = b.arch;
+        let profile = &arch.profiles()[0];
+        let name = format!("{arch}/{} gefs-real", profile.name);
+        let boot1_expect: Expect = match arch {
+            Arch::Amd64 => Expect::Halt(&[
+                "boot: mounted gefs root from /dev/sdF0/fs",
+                "p4-wrote-1",
+                "p4-snap-ok",
+                "p4-esp-ok",
+                "p4-hw-ok",
+                "acpi: S5 power-off",
+            ]),
+            Arch::Arm64 => Expect::Halt(&[
+                "boot: mounted gefs root from /dev/sdF0/fs",
+                "p4-wrote-1",
+                "p4-snap-ok",
+                "p4-esp-ok",
+                "p4-hw-ok",
+            ]),
+        };
+        let boot2_expect: Expect = match arch {
+            Arch::Amd64 => Expect::Halt(&[
+                "boot: mounted gefs root from /dev/sdF0/fs",
+                "persist-after-snap",
+                "dump-survived-reboot",
+                "gefs: /dev/sdF0/fs: ok",
+                "p4-check-ok",
+                "acpi: S5 power-off",
+            ]),
+            Arch::Arm64 => Expect::Halt(&[
+                "boot: mounted gefs root from /dev/sdF0/fs",
+                "persist-after-snap",
+                "dump-survived-reboot",
+                "gefs: /dev/sdF0/fs: ok",
+                "p4-check-ok",
+            ]),
+        };
+        let step = qemu::run_test(
+            arch,
+            profile,
+            "gefs-real-boot1",
+            img,
+            FOUR_CPUS_STORAGE,
+            &boot1_expect,
+            GEFS_REAL_BOOT1_INPUT,
+            timeout,
+        )
+        .and_then(|()| image::verify_gefs_after_boot(img))
+        .and_then(|()| {
+            qemu::run_test(
+                arch,
+                profile,
+                "gefs-real-boot2",
+                img,
+                FOUR_CPUS_STORAGE,
+                &boot2_expect,
+                GEFS_REAL_BOOT2_INPUT,
+                timeout,
+            )
+        });
+        match step {
+            Ok(()) => println!("xtask: {name} test: PASS"),
+            Err(e) => {
+                println!("xtask: {name} test: FAIL: {e}");
+                failed.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn test(opts: &Opts) -> Result<(), String> {
     host_tests()?;
     let built = build(opts)?;
@@ -769,6 +894,9 @@ fn test(opts: &Opts) -> Result<(), String> {
                 }
             }
         }
+    }
+    if opts.only.as_deref().is_none_or(|n| n == "gefs-real") {
+        run_gefs_real_test(&built, opts.timeout, &mut failed)?;
     }
     if failed.is_empty() {
         Ok(())
