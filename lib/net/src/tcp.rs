@@ -353,6 +353,8 @@ pub struct TcpSocket {
     pub rtt_sample_seq: Option<(u32, u64)>,
     pub time_wait_deadline_ms: Option<u64>,
     pub cubic: CubicState,
+    /// Set by the host/kernel when no open file descriptors reference this slot.
+    pub reusable: bool,
 }
 
 impl TcpSocket {
@@ -389,7 +391,17 @@ impl TcpSocket {
             rtt_sample_seq: None,
             time_wait_deadline_ms: None,
             cubic: CubicState::new(DEFAULT_MSS),
+            reusable: false,
         }
+    }
+
+    /// Drops heap allocations held by this socket once it is no longer needed.
+    pub fn release_buffers(&mut self) {
+        self.accept_queue = VecDeque::new();
+        self.tx_buf = VecDeque::new();
+        self.tx_sacked = Vec::new();
+        self.rx_buf = VecDeque::new();
+        self.rx_ooo = BTreeMap::new();
     }
 
     #[must_use]

@@ -30,6 +30,7 @@ extern crate alloc;
 
 pub mod arg;
 pub mod bio;
+pub mod dial;
 pub mod dir;
 pub mod env;
 pub mod heap;
@@ -40,6 +41,7 @@ pub mod print;
 pub mod proc;
 pub mod runetype;
 pub mod text;
+pub mod thread;
 pub mod time;
 pub mod utf;
 

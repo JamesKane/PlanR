@@ -178,22 +178,47 @@ impl NetStack {
     // ---- Socket management ----
 
     pub fn open_udp(&mut self) -> usize {
+        if let Some(idx) = self.udp.iter().position(|s| s.reusable) {
+            self.udp[idx] = UdpSocket::new();
+            return idx;
+        }
         let idx = self.udp.len();
         self.udp.push(UdpSocket::new());
         idx
     }
 
     pub fn open_icmp(&mut self, is_v6: bool) -> usize {
+        if let Some(idx) = self.icmp.iter().position(|s| s.reusable) {
+            self.icmp[idx] = IcmpSocket::new(is_v6);
+            return idx;
+        }
         let idx = self.icmp.len();
         self.icmp.push(IcmpSocket::new(is_v6));
         idx
     }
 
+    fn alloc_tcp_slot(&mut self, sock: TcpSocket) -> usize {
+        if let Some(idx) = self
+            .tcp
+            .iter()
+            .position(|s| s.reusable && s.state == TcpState::Closed)
+            .or_else(|| {
+                self.tcp
+                    .iter()
+                    .position(|s| s.reusable && s.state == TcpState::TimeWait)
+            })
+        {
+            self.tcp[idx] = sock;
+            return idx;
+        }
+        let idx = self.tcp.len();
+        self.tcp.push(sock);
+        idx
+    }
+
     pub fn open_tcp(&mut self) -> usize {
         let iss = self.alloc_iss();
-        let idx = self.tcp.len();
-        self.tcp.push(TcpSocket::new(iss));
-        idx
+        self.alloc_tcp_slot(TcpSocket::new(iss))
     }
 
     fn alloc_iss(&mut self) -> u32 {
@@ -860,7 +885,7 @@ impl NetStack {
                 child.snd_nxt = iss.wrapping_add(1);
                 child.rto_deadline_ms = Some(now_ms.saturating_add(child.rto_ms));
                 let synack = child.build_segment(TCP_SYN | TCP_ACK, iss, &[]);
-                self.tcp.push(child);
+                let _ = self.alloc_tcp_slot(child);
                 if let Some(s) = synack {
                     self.emit_tcp(&s, now_ms);
                 }

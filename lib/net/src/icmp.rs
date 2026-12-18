@@ -84,6 +84,7 @@ pub struct IcmpSocket {
     pub local_port: u16,
     pub remote: Option<IpAddr>,
     pub rx: VecDeque<(IpAddr, Vec<u8>)>,
+    pub reusable: bool,
 }
 
 impl IcmpSocket {
@@ -94,6 +95,14 @@ impl IcmpSocket {
             local_port: 0,
             remote: None,
             rx: VecDeque::new(),
+            reusable: false,
         }
+    }
+
+    pub fn release(&mut self) {
+        self.local_port = 0;
+        self.remote = None;
+        self.rx = VecDeque::new();
+        self.reusable = true;
     }
 }

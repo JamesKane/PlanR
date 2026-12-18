@@ -164,6 +164,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndb"
+version = "0.1.0"
+
+[[package]]
 name = "net"
 version = "0.1.0"
 

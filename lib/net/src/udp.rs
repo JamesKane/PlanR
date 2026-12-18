@@ -80,6 +80,7 @@ pub struct UdpSocket {
     /// Plan 9 `headers` mode: prefixes each read/write with a 52-byte `Udphdr`.
     pub headers: bool,
     pub rx: VecDeque<UdpDatagram>,
+    pub reusable: bool,
 }
 
 impl UdpSocket {
@@ -91,7 +92,17 @@ impl UdpSocket {
             remote: None,
             headers: false,
             rx: VecDeque::new(),
+            reusable: false,
         }
+    }
+
+    pub fn release(&mut self) {
+        self.local_ip = None;
+        self.local_port = 0;
+        self.remote = None;
+        self.headers = false;
+        self.rx = VecDeque::new();
+        self.reusable = true;
     }
 
     #[must_use]

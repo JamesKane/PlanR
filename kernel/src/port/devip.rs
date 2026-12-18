@@ -30,6 +30,63 @@ struct IpState {
     stack: NetStack,
     /// Maps `iface_id` -> `#l` unit name (e.g. `"ether0"`).
     ether_binds: Vec<(usize, String)>,
+    tcp_refs: Vec<usize>,
+    udp_refs: Vec<usize>,
+    icmp_refs: Vec<usize>,
+}
+
+impl IpState {
+    fn inc_ref(&mut self, proto: u64, idx: usize) {
+        let refs = match proto {
+            P_TCP => &mut self.tcp_refs,
+            P_UDP => &mut self.udp_refs,
+            P_ICMP | P_ICMPV6 => &mut self.icmp_refs,
+            _ => return,
+        };
+        if refs.len() <= idx {
+            refs.resize(idx + 1, 0);
+        }
+        refs[idx] += 1;
+    }
+
+    fn dec_ref(&mut self, proto: u64, idx: usize, now: u64) -> bool {
+        let refs = match proto {
+            P_TCP => &mut self.tcp_refs,
+            P_UDP => &mut self.udp_refs,
+            P_ICMP | P_ICMPV6 => &mut self.icmp_refs,
+            _ => return false,
+        };
+        let Some(r) = refs.get_mut(idx) else {
+            return false;
+        };
+        *r = r.saturating_sub(1);
+        if *r > 0 {
+            return false;
+        }
+        match proto {
+            P_TCP => {
+                self.stack.tcp_close(idx, now);
+                if let Some(s) = self.stack.tcp.get_mut(idx) {
+                    s.release_buffers();
+                    s.reusable = true;
+                }
+                true
+            }
+            P_UDP => {
+                if let Some(s) = self.stack.udp.get_mut(idx) {
+                    s.release();
+                }
+                false
+            }
+            P_ICMP | P_ICMPV6 => {
+                if let Some(s) = self.stack.icmp.get_mut(idx) {
+                    s.release();
+                }
+                false
+            }
+            _ => false,
+        }
+    }
 }
 
 static STATE: SpinLock<Option<IpState>> = SpinLock::new(None);
@@ -45,6 +102,9 @@ fn ensure_init() {
         *g = Some(IpState {
             stack: NetStack::new(),
             ether_binds: Vec::new(),
+            tcp_refs: Vec::new(),
+            udp_refs: Vec::new(),
+            icmp_refs: Vec::new(),
         });
     }
 }
@@ -874,6 +934,7 @@ impl Dev for Ip {
                 P_ICMPV6 => st.stack.open_icmp(true),
                 _ => return Err(ENONEXIST.into()),
             };
+            st.inc_ref(proto, idx);
             c.qid = mk_qid(proto, idx + 1, F_CTL);
         } else if file == F_LISTEN && proto == P_TCP {
             let listener_idx = conv1.saturating_sub(1);
@@ -893,20 +954,50 @@ impl Dev for Ip {
                 }
                 wait_event_ms(10)?;
             };
+            {
+                let mut g = STATE.lock();
+                if let Some(st) = g.as_mut() {
+                    st.inc_ref(P_TCP, child_idx);
+                }
+            }
             c.qid = mk_qid(P_TCP, child_idx + 1, F_CTL);
+        } else if matches!(file, F_CTL | F_DATA) && conv1 > 0 {
+            let mut g = STATE.lock();
+            if let Some(st) = g.as_mut() {
+                st.inc_ref(proto, conv1 - 1);
+            }
         }
-        dev::open_checked(c, mode, perm)
+        let tracked = matches!(file, F_CLONE | F_LISTEN | F_CTL | F_DATA);
+        let tracked_conv1 = decode_qid(c.qid.path).1;
+        let opened = dev::open_checked(c, mode, perm);
+        if opened.is_err() && tracked && tracked_conv1 > 0 {
+            let mut g = STATE.lock();
+            if let Some(st) = g.as_mut() {
+                let _ = st.dec_ref(proto, tracked_conv1 - 1, now_ms());
+            }
+        }
+        opened
     }
 
     fn close(&self, c: &Chan) {
         let (proto, conv1, file) = decode_qid(c.qid.path);
-        if proto == P_TCP && file == F_DATA && conv1 > 0 {
-            {
-                let mut g = STATE.lock();
-                if let Some(st) = g.as_mut() {
+        if !matches!(file, F_CTL | F_DATA) || conv1 == 0 {
+            return;
+        }
+        let mut need_flush = false;
+        {
+            let mut g = STATE.lock();
+            if let Some(st) = g.as_mut() {
+                if proto == P_TCP && file == F_DATA {
                     st.stack.tcp_close(conv1 - 1, now_ms());
+                    need_flush = true;
+                }
+                if st.dec_ref(proto, conv1 - 1, now_ms()) {
+                    need_flush = true;
                 }
             }
+        }
+        if need_flush {
             flush_tx_now();
         }
     }

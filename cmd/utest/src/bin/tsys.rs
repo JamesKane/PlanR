@@ -26,7 +26,8 @@ fn run(_: r::Args) -> Result<(), &'static str> {
     exec_path()?;
     notes()?;
     time()?;
-    random()
+    random()?;
+    threads_and_dial()
 }
 
 fn dirs() -> Check {
@@ -164,4 +165,77 @@ fn random() -> Check {
     let n = r::read(fd, &mut c).map_err(|_| "read /dev/random failed")?;
     let _ = r::close(fd);
     ensure(n == 32 && c != [0u8; 32] && c != a && c != b, "/dev/random invalid")
+}
+
+fn threads_and_dial() -> Check {
+    use alloc::format;
+    use alloc::sync::Arc;
+    use r::thread::{Channel, Mutex, select_recv, spawn};
+
+    // 1. Shared-memory RFMEM threads + Mutex + bounded Channel + select_recv.
+    let counter = Arc::new(Mutex::new(0u64));
+    let ch1: Channel<u32> = Channel::bounded(2);
+    let ch2: Channel<u32> = Channel::unbounded();
+
+    let c_clone = Arc::clone(&counter);
+    let ch1_tx = ch1.clone();
+    let t1 = spawn(move || {
+        for i in 0..25u32 {
+            *c_clone.lock() += 1;
+            let _ = ch1_tx.send(i);
+        }
+        ch1_tx.close();
+        111u64
+    })
+    .map_err(|_| "thread spawn t1 failed")?;
+
+    let c_clone2 = Arc::clone(&counter);
+    let ch2_tx = ch2.clone();
+    let t2 = spawn(move || {
+        for i in 0..25u32 {
+            *c_clone2.lock() += 1;
+            let _ = ch2_tx.send(100 + i);
+        }
+        ch2_tx.close();
+        222u64
+    })
+    .map_err(|_| "thread spawn t2 failed")?;
+
+    let mut received = 0usize;
+    let mut sum = 0u32;
+    while let Some((_, v)) = select_recv(&[&ch1, &ch2]) {
+        received += 1;
+        sum += v;
+    }
+    ensure(t1.join() == 111 && t2.join() == 222, "thread join values")?;
+    ensure(*counter.lock() == 50, "mutex counter across RFMEM threads")?;
+    // sum(0..25) = 300, sum(100..125) = 2800 -> 3100
+    ensure(received == 50 && sum == 3100, "select_recv channel sum")?;
+
+    // 2. Loopback TCP announce / listen / accept / dial across RFMEM threads.
+    let listener = r::dial::announce("tcp!127.0.0.1!0").map_err(|_| "announce failed")?;
+    let local = listener.local().map_err(|_| "listener local failed")?;
+    let port = local.rsplit('!').next().ok_or("listener port parse")?;
+    let dial_addr = format!("tcp!127.0.0.1!{port}");
+
+    let client = spawn(move || -> Result<Vec<u8>, &'static str> {
+        let conn = r::dial::dial(&dial_addr, None).map_err(|_| "dial failed")?;
+        conn.write_all(b"hello plan r dial")
+            .map_err(|_| "client write failed")?;
+        let mut buf = [0u8; 64];
+        let n = conn.read(&mut buf).map_err(|_| "client read failed")?;
+        Ok(buf[..n].to_vec())
+    })
+    .map_err(|_| "spawn dial client failed")?;
+
+    let srv_conn = listener.accept().map_err(|_| "listener accept failed")?;
+    let mut buf = [0u8; 64];
+    let n = srv_conn.read(&mut buf).map_err(|_| "server read failed")?;
+    ensure(&buf[..n] == b"hello plan r dial", "server recv payload")?;
+    srv_conn.write_all(b"echo ok").map_err(|_| "server write failed")?;
+    drop(srv_conn);
+    drop(listener);
+
+    let reply = client.join()?;
+    ensure(reply == b"echo ok", "client recv payload")
 }

@@ -212,7 +212,7 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
    tested on deterministic lossy/reordering virtual wire.
 7. ✅ Kernel `#I` (`devip`) exposing `/net/{ipifc,iproute,arp,ndp,tcp,udp,icmp,icmpv6}`,
    loopback auto-bind, `ipkproc`, and `/lib/namespace` binds.
-8. `libr` user threads/channels (`r::thread` on `rfork(RFPROC|RFMEM)`),
+8. ✅ `libr` user threads/channels (`r::thread` on `rfork(RFPROC|RFMEM)`),
    `r::dial`/`announce`/`listen`/`accept`, and `lib/ndb` (`ndb(6)` parser &
    queries).
 9. Core network commands: `ndb/{cs,dns,query}`, `ip/{ipconfig,ping}`
