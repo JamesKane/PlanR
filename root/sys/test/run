@@ -40,22 +40,32 @@ check /bin test -x /bin/rc
 check '#r' test -e '#r/rtc'
 ramfs
 check /tmp eval '>/tmp/test-run echo started && ~ `{cat /tmp/test-run} started && rm /tmp/test-run'
-check /dev/sd eval 'disk/parts /dev/sdF0 && test -e /dev/sdF0/esp && disk/gpt /dev/sdF0/data | grep -s esp'
+fn checksd {
+	if(test -e /dev/sdF0/data)
+		disk/parts /dev/sdF0 && test -e /dev/sdF0/esp && disk/gpt /dev/sdF0/data | grep -s esp
+	if not
+		disk/parts
+}
+check /dev/sd checksd
 fn checkdos {
-	mkdir -p /tmp/esp
-	if(! dossrv -f /dev/sdF0/esp -m /tmp/esp)
-		status=dossrv
+	if(! test -e /dev/sdF0/esp)
+		status=''
 	if not {
-		ok=()
-		if(grep -s test /tmp/esp/planr/plan9.ini && echo hello-dossrv >/tmp/esp/planr/dostest.txt && ~ `{cat /tmp/esp/planr/dostest.txt} hello-dossrv && rm /tmp/esp/planr/dostest.txt)
-			ok=1
-		unmount /tmp/esp
-		~ $#ok 1
+		mkdir -p /tmp/esp
+		if(! dossrv -f /dev/sdF0/esp -m /tmp/esp)
+			status=dossrv
+		if not {
+			ok=()
+			if(grep -s test /tmp/esp/planr/plan9.ini && echo hello-dossrv >/tmp/esp/planr/dostest.txt && ~ `{cat /tmp/esp/planr/dostest.txt} hello-dossrv && rm /tmp/esp/planr/dostest.txt)
+				ok=1
+			unmount /tmp/esp
+			~ $#ok 1
+		}
 	}
 }
 check dossrv checkdos
 fn checkgefs {
-	if(! test -e /dev/sdN0/data)
+	if(! test -e /dev/sdN0/data || ! grep -s QEMU /dev/sdN0/ctl)
 		status=''
 	if not {
 		echo rw >/dev/sdN0/ctl
@@ -124,10 +134,15 @@ fn checknetcmds {
 	if not if(test -e '#l0/ether0/addr'){
 		if(! ip/ipconfig)
 			status=ipconfig
-		if not if(! ip/ping -q -n 2 -i 10 10.0.2.2 >/dev/null)
-			status=pinggw
-		if not
-			status=''
+		if not {
+			gw=`{awk '$1 == "0.0.0.0/0" { print $2; exit }' /net/iproute}
+			if(~ $#gw 0)
+				gw=10.0.2.2
+			if(! ip/ping -q -n 2 -i 10 $gw >/dev/null)
+				status=pinggw
+			if not
+				status=''
+		}
 	}
 	if not
 		status=''
