@@ -1,0 +1,6 @@
+#!/bin/rc
+# Default Plan R rio desktop layout (launch with: plumber; rio -i /rc/bin/riostart)
+window -r 16 16 336 160 stats -lm
+window -r 16 172 336 420 winwatch
+window -r 16 432 336 752 rc
+window -r 348 16 1008 752 acme

@@ -172,6 +172,7 @@ bench = false
 [dependencies]
 abi = { path = "../../lib/abi" }
 auth = { path = "../../lib/auth" }
+draw = { path = "../../lib/draw" }
 flate = { path = "../../lib/flate" }
 gpt = { path = "../../lib/gpt" }
 ndb = { path = "../../lib/ndb" }
@@ -380,5 +381,17 @@ bench = false
 [[bin]]
 name = "plumb"
 path = "src/bin/plumb.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "stats"
+path = "src/bin/stats.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "winwatch"
+path = "src/bin/winwatch.rs"
 test = false
 bench = false
