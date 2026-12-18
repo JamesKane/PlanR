@@ -146,6 +146,28 @@ pub struct Partition {
 }
 
 impl Partition {
+    /// Returns `true` when this partition is a designated Plan R EFI System
+    /// Partition (matched by deterministic Plan R partition GUID or explicit
+    /// `Plan R ESP` / `planr-esp` label, never a foreign OS's ESP).
+    #[must_use]
+    pub fn is_planr_esp(&self) -> bool {
+        if self.type_guid != Guid::ESP {
+            return false;
+        }
+        if self.guid == Guid::derived("planr-amd64-esp") || self.guid == Guid::derived("planr-arm64-esp") {
+            return true;
+        }
+        let lower = self.name.trim().to_ascii_lowercase();
+        lower == "plan r esp" || lower == "planr-esp" || lower == "planresp"
+    }
+
+    /// Returns `true` when this partition carries the Plan 9 / Plan R GPT type
+    /// GUID (`C91818F9-8025-47AF-89D2-F030D7000C2C`).
+    #[must_use]
+    pub fn is_planr_fs(&self) -> bool {
+        self.type_guid == Guid::PLAN9
+    }
+
     /// Returns the Plan 9 short `#S` partition name for `disk/parts`
     /// (`esp`, `fs`, or a sanitized label / fallback `pN`).
     #[must_use]
@@ -159,6 +181,10 @@ impl Partition {
                 return String::from("fs");
             }
         }
+        self.clean_label_or_index(index)
+    }
+
+    fn clean_label_or_index(&self, index: usize) -> String {
         let clean: String = self
             .name
             .chars()
@@ -172,6 +198,31 @@ impl Partition {
             format!("p{}", index + 1)
         }
     }
+}
+
+/// Assigns collision-free `#S` partition names across all partitions on a disk.
+///
+/// On dual-OS disks carrying both a foreign ESP (e.g. `abyssefi`) and a Plan R
+/// ESP (`planr-esp`), Plan R's ESP receives the canonical name `"esp"` while
+/// foreign ESPs keep their sanitized GPT labels so they never shadow Plan R's
+/// ESP or collide with each other.
+#[must_use]
+pub fn assign_sd_names(parts: &[Partition]) -> Vec<String> {
+    let has_planr_esp = parts.iter().any(Partition::is_planr_esp);
+    let mut used: Vec<String> = Vec::with_capacity(parts.len());
+    for (i, p) in parts.iter().enumerate() {
+        let mut name = if p.type_guid == Guid::ESP && has_planr_esp && !p.is_planr_esp() {
+            let lbl = p.clean_label_or_index(i);
+            if lbl == "esp" { format!("esp{}", i + 1) } else { lbl }
+        } else {
+            p.sd_name(i)
+        };
+        if used.contains(&name) {
+            name = format!("p{}", i + 1);
+        }
+        used.push(name);
+    }
+    used
 }
 
 /// Decoded GPT header.
@@ -500,5 +551,48 @@ mod tests {
         disk[512] ^= 0xff;
         let tbl2 = parse_disk(&disk).unwrap();
         assert_eq!(tbl2.partitions, parts);
+    }
+
+    #[test]
+    fn dual_os_nvme_assigns_non_colliding_esp_names() {
+        let parts = vec![
+            Partition {
+                type_guid: Guid::ESP,
+                guid: Guid::derived("abyssefi"),
+                first_lba: 2048,
+                last_lba: 100_000,
+                attrs: 0,
+                name: String::from("abyssefi"),
+            },
+            Partition {
+                type_guid: Guid::derived("freebsd-ufs"),
+                guid: Guid::derived("abyssroot"),
+                first_lba: 100_001,
+                last_lba: 500_000,
+                attrs: 0,
+                name: String::from("abyssroot"),
+            },
+            Partition {
+                type_guid: Guid::ESP,
+                guid: Guid::derived("planr-amd64-esp"),
+                first_lba: 500_001,
+                last_lba: 600_000,
+                attrs: 0,
+                name: String::from("planr-esp"),
+            },
+            Partition {
+                type_guid: Guid::PLAN9,
+                guid: Guid::derived("planr-amd64-fs"),
+                first_lba: 600_001,
+                last_lba: 900_000,
+                attrs: 0,
+                name: String::from("planr-gefs"),
+            },
+        ];
+        assert!(!parts[0].is_planr_esp());
+        assert!(!parts[1].is_planr_fs());
+        assert!(parts[2].is_planr_esp());
+        assert!(parts[3].is_planr_fs());
+        assert_eq!(assign_sd_names(&parts), vec!["abyssefi", "abyssroot", "esp", "fs"]);
     }
 }

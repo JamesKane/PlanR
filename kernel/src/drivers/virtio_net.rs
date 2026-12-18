@@ -221,6 +221,9 @@ pub(crate) mod ktests {
         };
         {
             let unit = gate.enter().map_err(|_| "ether0 gate closed")?;
+            if unit.model() != "virtio-net" {
+                return Err(Fail::Skipped("ether0 is not virtio-net"));
+            }
             exchange_arp_with_slirp(&unit)?;
         }
 

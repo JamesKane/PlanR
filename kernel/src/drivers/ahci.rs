@@ -210,6 +210,7 @@ impl PortInner {
 struct AhciDev {
     sectors: u64,
     model: String,
+    serial: String,
     inner: SpinLock<Option<PortInner>>,
 }
 
@@ -220,6 +221,10 @@ impl SdDevice for AhciDev {
 
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn serial(&self) -> &str {
+        &self.serial
     }
 
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> Result<()> {
@@ -285,7 +290,7 @@ impl DriverBinding for AhciBinding {
     }
 }
 
-fn parse_identify(id: &[u8]) -> (u64, String) {
+fn parse_identify(id: &[u8]) -> (u64, String, String) {
     let word = |w: usize| u16::from_le_bytes([id[w * 2], id[w * 2 + 1]]);
     let lba48 = u64::from(word(100))
         | (u64::from(word(101)) << 16)
@@ -296,20 +301,20 @@ fn parse_identify(id: &[u8]) -> (u64, String) {
     } else {
         u64::from(word(60)) | (u64::from(word(61)) << 16)
     };
-    let mut model = Vec::with_capacity(40);
-    for w in 27..47 {
-        let v = word(w);
-        model.push((v >> 8) as u8);
-        #[allow(clippy::cast_possible_truncation)]
-        model.push(v as u8);
-    }
-    let s = core::str::from_utf8(&model).unwrap_or("sata").trim();
-    let model = if s.is_empty() {
-        String::from("sata")
-    } else {
-        String::from(s)
+    let extract_str = |start: usize, end: usize| {
+        let mut bytes = Vec::with_capacity((end - start) * 2);
+        for w in start..end {
+            let v = word(w);
+            bytes.push((v >> 8) as u8);
+            #[allow(clippy::cast_possible_truncation)]
+            bytes.push(v as u8);
+        }
+        String::from(core::str::from_utf8(&bytes).unwrap_or("").trim())
     };
-    (sectors, model)
+    let serial = extract_str(10, 20);
+    let model = extract_str(27, 47);
+    let model = if model.is_empty() { String::from("sata") } else { model };
+    (sectors, model, serial)
 }
 
 fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
@@ -382,7 +387,7 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
 
         inner.exec(ATA_CMD_IDENTIFY, 0, 0, 512, false)?;
         inner.io_buf.sync_for_cpu();
-        let (sectors, model) = parse_identify(&inner.io_buf.as_slice()[..512]);
+        let (sectors, model, serial) = parse_identify(&inner.io_buf.as_slice()[..512]);
         if sectors == 0 {
             let _ = inner.stop_cmd();
             continue;
@@ -391,6 +396,7 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         let dev = Arc::new(AhciDev {
             sectors,
             model,
+            serial,
             inner: SpinLock::new(Some(inner)),
         });
         let sd_name = format!("{}{}", cx.unit_name, units.len());
@@ -435,23 +441,40 @@ pub(crate) mod ktests {
             }
         }
         let mut readback = vec![0u8; 4096];
-        {
+        let is_qemu_scratch = {
             let unit = gate.enter().map_err(|_| "sdE0 gate closed")?;
             let off = 32 * 512;
             unit.read_range(0, unit.sectors, off, &mut orig)
                 .map_err(|_| "sdE0 read failed")?;
-            let _ = unit.write_ctl("rw");
-            unit.write_range(0, unit.sectors, off, &pattern)
-                .map_err(|_| "sdE0 write failed")?;
-            unit.dev.flush().map_err(|_| "sdE0 flush failed")?;
-            unit.read_range(0, unit.sectors, off, &mut readback)
-                .map_err(|_| "sdE0 readback failed")?;
-            if readback != pattern {
-                return Err("sdE0 readback mismatch".into());
+            if unit.is_qemu_virtual() {
+                let _ = unit.write_ctl("rw");
+                unit.write_range(0, unit.sectors, off, &pattern)
+                    .map_err(|_| "sdE0 write failed")?;
+                unit.dev.flush().map_err(|_| "sdE0 flush failed")?;
+                unit.read_range(0, unit.sectors, off, &mut readback)
+                    .map_err(|_| "sdE0 readback failed")?;
+                if readback != pattern {
+                    return Err("sdE0 readback mismatch".into());
+                }
+                unit.write_range(0, unit.sectors, off, &orig)
+                    .map_err(|_| "sdE0 restore failed")?;
+                unit.dev.flush().map_err(|_| "sdE0 restore flush failed")?;
+                true
+            } else {
+                // Storage safety rule: NEVER write to physical SATA drives (e.g. RAID data disks).
+                if !unit.is_range_writable(0, unit.sectors) {
+                    if unit.write_range(0, unit.sectors, off, &pattern).is_ok() {
+                        return Err("storage safety violation: foreign physical SATA disk accepted write".into());
+                    }
+                    if unit.write_ctl("rw").is_ok() {
+                        return Err("storage safety violation: foreign physical SATA disk accepted ctl rw".into());
+                    }
+                }
+                false
             }
-            unit.write_range(0, unit.sectors, off, &orig)
-                .map_err(|_| "sdE0 restore failed")?;
-            unit.dev.flush().map_err(|_| "sdE0 restore flush failed")?;
+        };
+        if !is_qemu_scratch {
+            return Ok(());
         }
 
         let ahci_id = pci::all_devices()

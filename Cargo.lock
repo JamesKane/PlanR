@@ -175,6 +175,7 @@ dependencies = [
  "elf",
  "fbtext",
  "frames",
+ "gpt",
  "heap",
  "ksyms",
  "logring",

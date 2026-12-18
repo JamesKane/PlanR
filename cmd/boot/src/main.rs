@@ -108,6 +108,27 @@ fn path_exists(path: &str) -> bool {
     }
 }
 
+/// Scans all `#S/sd*` storage units for a Plan R `fs` partition (handling
+/// virtio-blk `sdF0`, primary/secondary `NVMe` `sdN0`/`sdO0`, and AHCI `sdE0`).
+fn find_planr_fs_partition() -> Option<String> {
+    let fd = r::open(c"#S", mode(Access::Read)).ok()?;
+    let dirs = r::dirreadall(fd).unwrap_or_default();
+    let _ = r::close(fd);
+    let mut names: Vec<String> = dirs
+        .into_iter()
+        .filter(|d| d.is_dir() && d.name.starts_with("sd"))
+        .map(|d| d.name)
+        .collect();
+    names.sort();
+    for unit in names {
+        let candidate = format!("/dev/{unit}/fs");
+        if path_exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Discovers GPT partitions via `disk/parts`, starts `gefs` posting `#s/boot`,
 /// and mounts the persistent `gefs` root on `/`.
 fn try_mount_gefs_root(cputype: &str, root_spec: &str) -> bool {
@@ -122,10 +143,7 @@ fn try_mount_gefs_root(cputype: &str, root_spec: &str) -> bool {
             None
         }
     } else {
-        ["/dev/sdF0/fs", "/dev/sdN0/fs", "/dev/sdE0/fs"]
-            .into_iter()
-            .find(|p| path_exists(p))
-            .map(String::from)
+        find_planr_fs_partition()
     };
     let Some(fs_dev) = dev else {
         return false;

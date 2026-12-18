@@ -188,10 +188,16 @@ pub(crate) fn register() {
 }
 
 pub(crate) mod ktests {
-    use crate::port::{devmgr, devsd, ktest::TestResult, pci};
+    use crate::port::{
+        devmgr, devsd,
+        ktest::{Fail, TestResult},
+        pci,
+    };
 
     pub(crate) fn virtio_blk_reads_gpt_and_resets() -> TestResult {
-        let gate = devsd::get_unit("sdF0").ok_or("sdF0 not registered")?;
+        let Some(gate) = devsd::get_unit("sdF0") else {
+            return Err(Fail::Skipped("no virtio-blk device"));
+        };
         let mut sec = [0u8; 512];
         {
             let unit = gate.enter().map_err(|_| "sdF0 gate closed")?;

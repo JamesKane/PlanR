@@ -87,6 +87,11 @@ pub(crate) struct NetUnit {
 }
 
 impl NetUnit {
+    /// Driver/controller model string (e.g. `"virtio-net"`, `"rge"`).
+    pub(crate) fn model(&self) -> &'static str {
+        self.dev.model()
+    }
+
     /// Transmits a frame, filling in this interface's source MAC when zeroed.
     pub(crate) fn transmit(&self, frame: &[u8]) -> Result<()> {
         if frame.len() < 14 || frame.len() > 1518 {

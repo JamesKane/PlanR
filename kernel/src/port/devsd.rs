@@ -1,9 +1,14 @@
 //! `#S`, the storage class device (`devsd`), following Plan 9 / 9front's
 //! file tree (`#S/sdctl`, `#S/sdF0/{ctl,data,<part>}`, `sdN0`, `sdE0`).
 //!
-//! Enforces Plan R's storage safety rule ([HARDWARE.md §5]): foreign disks
-//! attach **read-only** by default; only disks carrying a Plan R GPT disk GUID
-//! (or explicitly unlocked via `ctl` `"rw"`) allow writes.
+//! Enforces Plan R's storage safety rule ([HARDWARE.md §5]):
+//! - Whole-disk writes are enabled only on disks carrying a Plan R GPT disk GUID.
+//! - On shared foreign disks (such as a second `NVMe` shared with `AbyssBSD`),
+//!   whole-disk `data` and all foreign partitions remain unconditionally
+//!   read-only; only partitions carrying Plan R's GPT type GUID (`Guid::PLAN9`)
+//!   or Plan R's designated ESP GUID/label are writable.
+//! - `ctl "rw"` refuses to unlock foreign physical disks (permitted only on
+//!   Plan R media or QEMU virtual scratch disks).
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -13,6 +18,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use abi::{DMDIR, OpenMode, QTDIR, QTFILE, Qid};
+use gpt::Guid;
 
 use crate::port::chan::{self, Chan, Walkqid};
 use crate::port::dev::{self, Dev, Entry};
@@ -30,6 +36,11 @@ pub(crate) trait SdDevice: Send + Sync {
         512
     }
     fn model(&self) -> &str;
+    /// Hardware serial number (used by `xtask deploy` preflight checks).
+    #[allow(clippy::unnecessary_literal_bound)]
+    fn serial(&self) -> &str {
+        ""
+    }
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> Result<()>;
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> Result<()>;
     fn flush(&self) -> Result<()> {
@@ -52,74 +63,100 @@ pub(crate) struct SdUnit {
 }
 
 struct UnitState {
-    writable: bool,
+    /// Whole-disk writes allowed (Plan R disk GUID, or unlocked QEMU virtual disk).
+    disk_writable: bool,
+    /// True if the whole disk carries a Plan R GPT disk GUID.
+    planr_disk: bool,
+    /// Explicitly writable LBA ranges `[start, end)` from Plan R GPT partitions
+    /// on a shared disk (foreign partitions and whole-disk `data` stay RO).
+    writable_ranges: Vec<(u64, u64)>,
     parts: Vec<SdPart>,
 }
 
 static UNITS: SpinLock<BTreeMap<String, Arc<Gate<SdUnit>>>> = SpinLock::new(BTreeMap::new());
 
-/// Deterministic FNV-1a GUID matching `xtask/src/gpt.rs::Guid::derived`.
-fn derived_guid_bytes(name: &str) -> [u8; 16] {
-    let h = |seed: u64| {
-        name.bytes()
-            .fold(seed, |acc, b| (acc ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
-    };
-    let (a, b) = (h(0xcbf2_9ce4_8422_2325), h(0x6c62_272e_07bb_0142));
-    let mut d4 = b.to_be_bytes();
-    d4[0] = (d4[0] & 0x3f) | 0x80;
-    #[allow(clippy::cast_possible_truncation)]
-    let (p0, p1, p2) = ((a >> 32) as u32, (a >> 16) as u16, ((a as u16) & 0x0fff) | 0x4000);
-    let mut out = [0u8; 16];
-    out[..4].copy_from_slice(&p0.to_le_bytes());
-    out[4..6].copy_from_slice(&p1.to_le_bytes());
-    out[6..8].copy_from_slice(&p2.to_le_bytes());
-    out[8..].copy_from_slice(&d4);
-    out
+fn is_planr_disk_guid(g: Guid) -> bool {
+    g == Guid::derived("planr-amd64-disk")
+        || g == Guid::derived("planr-arm64-disk")
+        || g == Guid::derived("planr-amd64-gefs")
+        || g == Guid::derived("planr-arm64-gefs")
 }
 
-/// Checks LBA 1 for a Plan R GPT disk GUID so only designated Plan R media
-/// attach writable by default ([HARDWARE.md §5]).
-fn is_planr_disk(dev: &dyn SdDevice) -> bool {
+/// Inspects the disk's GPT (if present) to determine whether the whole disk is
+/// Plan R media and which individual partitions belong to Plan R.
+fn probe_planr_safety(dev: &dyn SdDevice) -> (bool, Vec<(u64, u64)>) {
     let ss = dev.sector_size() as usize;
-    if ss < 512 || dev.sectors() < 2 {
-        return false;
+    if ss < 512 || dev.sectors() < 34 {
+        return (false, Vec::new());
     }
-    let mut sec = vec![0u8; ss];
-    if dev.read_blocks(1, &mut sec).is_err() {
-        return false;
+    let mut hdr_sec = vec![0u8; ss];
+    if dev.read_blocks(1, &mut hdr_sec).is_err() {
+        return (false, Vec::new());
     }
-    if &sec[0..8] != b"EFI PART" {
-        return false;
+    let Ok(hdr) = gpt::parse_header(&hdr_sec[..512]) else {
+        return (false, Vec::new());
+    };
+    let planr_disk = is_planr_disk_guid(hdr.disk_guid);
+    let elen = (hdr.num_entries as usize).saturating_mul(hdr.entry_size as usize);
+    if elen == 0 || elen > 128 * 1024 {
+        return (planr_disk, Vec::new());
     }
-    let disk_guid = &sec[56..72];
-    disk_guid == derived_guid_bytes("planr-amd64-disk")
-        || disk_guid == derived_guid_bytes("planr-arm64-disk")
-        || disk_guid == derived_guid_bytes("planr-amd64-gefs")
-        || disk_guid == derived_guid_bytes("planr-arm64-gefs")
+    let esecs = elen.div_ceil(ss);
+    let mut entries_buf = vec![0u8; esecs * ss];
+    if dev.read_blocks(hdr.entries_lba, &mut entries_buf).is_err() {
+        return (planr_disk, Vec::new());
+    }
+    let Ok(tbl) = gpt::parse(&hdr_sec[..512], &entries_buf[..elen]) else {
+        return (planr_disk, Vec::new());
+    };
+    let mut ranges = Vec::new();
+    for p in &tbl.partitions {
+        if p.is_planr_fs() || p.is_planr_esp() {
+            ranges.push((p.first_lba, p.last_lba.saturating_add(1)));
+        }
+    }
+    (planr_disk, ranges)
 }
 
 /// Publishes a storage unit (e.g. `sdF0`, `sdN0`, `sdE0`) under `#S`.
 pub(crate) fn register_unit(name: &str, dev: Arc<dyn SdDevice>) -> Arc<Gate<SdUnit>> {
     let sectors = dev.sectors();
     let secsize = dev.sector_size();
-    let writable = is_planr_disk(dev.as_ref());
+    let (planr_disk, writable_ranges) = probe_planr_safety(dev.as_ref());
+    let mode_str = if planr_disk {
+        "rw"
+    } else if !writable_ranges.is_empty() {
+        "part-rw"
+    } else {
+        "ro"
+    };
+    let serial = String::from(dev.serial());
     let unit = SdUnit {
         dev,
         sectors,
         secsize,
         state: SpinLock::new(UnitState {
-            writable,
+            disk_writable: planr_disk,
+            planr_disk,
+            writable_ranges,
             parts: Vec::new(),
         }),
     };
     let gate = Arc::new(Gate::new(unit));
     UNITS.lock().insert(String::from(name), Arc::clone(&gate));
-    crate::println!(
-        "sd: {name}: {} sectors ({} MiB, {})",
-        sectors,
-        (sectors * u64::from(secsize)) >> 20,
-        if writable { "rw" } else { "ro" }
-    );
+    if serial.is_empty() {
+        crate::println!(
+            "sd: {name}: {} sectors ({} MiB, {mode_str})",
+            sectors,
+            (sectors * u64::from(secsize)) >> 20,
+        );
+    } else {
+        crate::println!(
+            "sd: {name}: {} sectors ({} MiB, {mode_str}, serial {serial})",
+            sectors,
+            (sectors * u64::from(secsize)) >> 20,
+        );
+    }
     gate
 }
 
@@ -178,9 +215,25 @@ impl SdUnit {
         Ok(done)
     }
 
+    /// Returns `true` if whole-disk writes or writes inside `[start_lba, end_lba)`
+    /// are permitted by Plan R's storage safety rule.
+    pub(crate) fn is_range_writable(&self, start_lba: u64, end_lba: u64) -> bool {
+        let st = self.state.lock();
+        if st.disk_writable {
+            return true;
+        }
+        start_lba < end_lba && st.writable_ranges.iter().any(|&(s, e)| start_lba >= s && end_lba <= e)
+    }
+
+    /// True if this device is a QEMU virtual scratch disk (used by CI ktests).
+    pub(crate) fn is_qemu_virtual(&self) -> bool {
+        let m = self.dev.model();
+        m.starts_with("QEMU") || m == "virtio-blk"
+    }
+
     /// Writes `buf` at byte offset `offset` within `[start_lba, end_lba)`.
     pub(crate) fn write_range(&self, start_lba: u64, end_lba: u64, offset: u64, buf: &[u8]) -> Result<usize> {
-        if !self.state.lock().writable {
+        if !self.is_range_writable(start_lba, end_lba) {
             return Err(EPERM.into());
         }
         let ss = u64::from(self.secsize);
@@ -218,10 +271,20 @@ impl SdUnit {
 
     fn format_ctl(&self) -> String {
         let st = self.state.lock();
+        let mode = if st.disk_writable {
+            "rw"
+        } else if !st.writable_ranges.is_empty() {
+            "part-rw"
+        } else {
+            "ro"
+        };
         let mut out = String::new();
         let _ = writeln!(out, "inquiry {}", self.dev.model());
+        if !self.dev.serial().is_empty() {
+            let _ = writeln!(out, "serial {}", self.dev.serial());
+        }
         let _ = writeln!(out, "geometry {} {}", self.sectors, self.secsize);
-        let _ = writeln!(out, "mode {}", if st.writable { "rw" } else { "ro" });
+        let _ = writeln!(out, "mode {mode}");
         let _ = writeln!(out, "part data 0 {}", self.sectors);
         for p in &st.parts {
             let _ = writeln!(out, "part {} {} {}", p.name, p.start, p.end);
@@ -233,11 +296,16 @@ impl SdUnit {
         let words: Vec<&str> = cmd.split_ascii_whitespace().collect();
         match words.as_slice() {
             ["rw"] => {
-                self.state.lock().writable = true;
-                Ok(())
+                let mut st = self.state.lock();
+                if st.planr_disk || self.is_qemu_virtual() {
+                    st.disk_writable = true;
+                    Ok(())
+                } else {
+                    Err(EPERM.into())
+                }
             }
             ["ro"] => {
-                self.state.lock().writable = false;
+                self.state.lock().disk_writable = false;
                 Ok(())
             }
             ["flush"] => self.dev.flush(),

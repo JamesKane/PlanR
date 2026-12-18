@@ -278,11 +278,17 @@ pub(crate) fn all_devices() -> Vec<PciDevice> {
     PCI.lock().devices.values().cloned().collect()
 }
 
-fn probe_bars(addr: PciAddr, max_bars: u8) -> Vec<PciBar> {
+fn probe_bars(addr: PciAddr, max_bars: u8, vendor: u16, class: u32) -> Vec<PciBar> {
     let mut bars = Vec::new();
+    // Never disable MEM/IO decoding or write 0xffff_ffff to BARs on physical
+    // display controllers (class 0x03xxxx, excluding virtio-gpu-pci which is
+    // not the firmware linear GOP): disabling decode on an active boot GOP GPU
+    // (e.g. RTX 4070) can blank or hang the live framebuffer console.
+    let is_display = (class >> 16) == 0x03 && vendor != 0x1af4;
     let saved_cmd = read16(addr, 0x04);
-    // Disable MEM/IO decoding briefly while sizing BARs.
-    write16(addr, 0x04, saved_cmd & !0x0003);
+    if !is_display {
+        write16(addr, 0x04, saved_cmd & !0x0003);
+    }
 
     let mut i = 0u8;
     while i < max_bars {
@@ -294,6 +300,18 @@ fn probe_bars(addr: PciAddr, max_bars: u8) -> Vec<PciBar> {
         }
         let is_io = orig & 1 != 0;
         if is_io {
+            if is_display {
+                bars.push(PciBar {
+                    index: i,
+                    base: u64::from(orig & !0x3),
+                    size: 0,
+                    is_io: true,
+                    is_64: false,
+                    prefetchable: false,
+                });
+                i += 1;
+                continue;
+            }
             write32(addr, off, 0xffff_ffff);
             let mask = read32(addr, off);
             write32(addr, off, orig);
@@ -314,6 +332,21 @@ fn probe_bars(addr: PciAddr, max_bars: u8) -> Vec<PciBar> {
             let prefetchable = orig & (1 << 3) != 0;
             let is_64 = mem_type == 2 && i + 1 < max_bars;
             let orig_hi = if is_64 { read32(addr, off + 4) } else { 0 };
+            let base = (u64::from(orig_hi) << 32) | u64::from(orig & !0xf);
+            if is_display {
+                if base != 0 {
+                    bars.push(PciBar {
+                        index: i,
+                        base,
+                        size: 0,
+                        is_io: false,
+                        is_64,
+                        prefetchable,
+                    });
+                }
+                i += if is_64 { 2 } else { 1 };
+                continue;
+            }
             write32(addr, off, 0xffff_ffff);
             if is_64 {
                 write32(addr, off + 4, 0xffff_ffff);
@@ -326,7 +359,6 @@ fn probe_bars(addr: PciAddr, max_bars: u8) -> Vec<PciBar> {
             }
             let mask = (u64::from(mask_hi) << 32) | u64::from(mask_lo & !0xf);
             let size = (!mask).wrapping_add(1);
-            let base = (u64::from(orig_hi) << 32) | u64::from(orig & !0xf);
             if size > 0 && base != 0 {
                 bars.push(PciBar {
                     index: i,
@@ -341,7 +373,9 @@ fn probe_bars(addr: PciAddr, max_bars: u8) -> Vec<PciBar> {
         }
     }
 
-    write16(addr, 0x04, saved_cmd);
+    if !is_display {
+        write16(addr, 0x04, saved_cmd);
+    }
     bars
 }
 
@@ -381,7 +415,7 @@ fn scan_bus(parent: Option<DeviceId>, seg: u16, bus: u8, bus_end: u8, visited: &
                 1 => 2,
                 _ => 0,
             };
-            let bars = probe_bars(addr, max_bars);
+            let bars = probe_bars(addr, max_bars, vendor, class);
             let mut resources = Vec::new();
             for b in &bars {
                 if b.is_io {
@@ -485,10 +519,6 @@ pub(crate) mod ktests {
         let devs = super::all_devices();
         if devs.is_empty() {
             return Err("no PCIe devices discovered".into());
-        }
-        // QEMU always attaches virtio-blk-pci (vendor 0x1af4) on both q35 and virt.
-        if !devs.iter().any(|d| d.vendor == 0x1af4) {
-            return Err("expected virtio PCI device (vendor 0x1af4)".into());
         }
         Ok(())
     }

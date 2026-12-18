@@ -73,9 +73,9 @@ fn process_unit(unit: &str, print_only: bool) -> Result<(), String> {
         return Ok(());
     };
 
+    let names = gpt::assign_sd_names(&tbl.partitions);
     if print_only {
-        for (i, p) in tbl.partitions.iter().enumerate() {
-            let name = p.sd_name(i);
+        for (p, name) in tbl.partitions.iter().zip(names.iter()) {
             r::println!("part {name} {} {}", p.first_lba, p.last_lba + 1);
         }
         return Ok(());
@@ -84,8 +84,7 @@ fn process_unit(unit: &str, print_only: bool) -> Result<(), String> {
     let ctl_path = format!("{unit}/ctl");
     let ctl_c = r::cstr(ctl_path.as_bytes()).map_err(|_| String::from("bad ctl path"))?;
     let cfd = r::open(&ctl_c, wronly()).map_err(|e| format!("{ctl_path}: {e}"))?;
-    for (i, p) in tbl.partitions.iter().enumerate() {
-        let name = p.sd_name(i);
+    for (p, name) in tbl.partitions.iter().zip(names.iter()) {
         let cmd = format!("part {name} {} {}\n", p.first_lba, p.last_lba + 1);
         let _ = r::write(cfd, cmd.as_bytes());
     }

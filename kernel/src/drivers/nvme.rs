@@ -12,6 +12,7 @@ use core::sync::atomic::{Ordering, fence};
 use devtree::{DriverSpec, MatchEntry, Naming, PciMatch, Rank};
 use regs::{MmioSpace as _, reg_block};
 
+use crate::port::clock;
 use crate::port::devmgr::{self, AttachCx, DriverBinding, StopCx};
 use crate::port::devsd::{self, SdDevice};
 use crate::port::dma::{DmaBuf, KernelMmio};
@@ -191,6 +192,7 @@ struct NvmeDev {
     sectors: u64,
     secsize: u32,
     model: String,
+    serial: String,
     inner: SpinLock<Option<Inner>>,
 }
 
@@ -265,6 +267,10 @@ impl SdDevice for NvmeDev {
         &self.model
     }
 
+    fn serial(&self) -> &str {
+        &self.serial
+    }
+
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> Result<()> {
         let ss = self.secsize as usize;
         if !buf.len().is_multiple_of(ss) {
@@ -321,9 +327,10 @@ impl DriverBinding for NvmeBinding {
     }
 }
 
-fn wait_rdy(regs: &NvmeRegs<KernelMmio>, want: bool) -> Result<()> {
+fn wait_rdy(regs: &NvmeRegs<KernelMmio>, want: bool, timeout_ms: u64) -> Result<()> {
     let m = regs.mmio();
-    for _ in 0..50_000_000u32 {
+    let deadline = clock::now_ns().saturating_add(timeout_ms.max(500).saturating_mul(1_000_000));
+    loop {
         let st = regs.csts().read(m).map_err(|_| "nvme csts read failed")?;
         if st & CSTS_CFS != 0 {
             return Err("nvme controller fatal status".into());
@@ -331,9 +338,11 @@ fn wait_rdy(regs: &NvmeRegs<KernelMmio>, want: bool) -> Result<()> {
         if ((st & CSTS_RDY) != 0) == want {
             return Ok(());
         }
+        if clock::now_ns() >= deadline {
+            return Err("nvme controller ready timeout".into());
+        }
         core::hint::spin_loop();
     }
-    Err("nvme controller ready timeout".into())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -352,6 +361,8 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let cap = regs.cap().read(regs.mmio()).map_err(|_| "nvme cap read")?;
     let dstrd = ((cap >> 32) & 0xf) as usize;
     let stride = 4usize << dstrd;
+    // CAP.TO is in 500 ms units (NVMe 1.4 §3.1.1).
+    let timeout_ms = (((cap >> 24) & 0xff).max(4)) * 500;
 
     // Mask all interrupts (polling mode) and disable controller.
     let _ = regs.intms().write(regs.mmio(), 0xffff_ffff);
@@ -360,7 +371,7 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         regs.cc()
             .write(regs.mmio(), cc & !CC_EN)
             .map_err(|_| "nvme cc disable")?;
-        wait_rdy(&regs, false)?;
+        wait_rdy(&regs, false, timeout_ms)?;
     }
 
     let mut admin = QueuePair::alloc(cx.id, 0)?;
@@ -375,9 +386,9 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     regs.cc()
         .write(regs.mmio(), CC_IOCQES_16B | CC_IOSQES_64B | CC_EN)
         .map_err(|_| "nvme cc enable")?;
-    wait_rdy(&regs, true)?;
+    wait_rdy(&regs, true, timeout_ms)?;
 
-    // Identify Controller (CNS=1) to read model string.
+    // Identify Controller (CNS=1) to read serial and model strings.
     let ident_buf = DmaBuf::alloc(Some(cx.id), PAGE_SIZE)?;
     admin.submit_and_wait(
         regs.mmio(),
@@ -391,6 +402,10 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         0,
     )?;
     ident_buf.sync_for_cpu();
+    let serial = core::str::from_utf8(&ident_buf.as_slice()[4..24])
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let model = core::str::from_utf8(&ident_buf.as_slice()[24..64])
         .unwrap_or("nvme")
         .trim()
@@ -456,6 +471,7 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         sectors,
         secsize,
         model: if model.is_empty() { String::from("nvme") } else { model },
+        serial,
         inner: SpinLock::new(Some(Inner {
             regs,
             stride,
@@ -497,8 +513,6 @@ pub(crate) mod ktests {
         let Some(gate) = devsd::get_unit("sdN0") else {
             return Err(Fail::Skipped("no NVMe device"));
         };
-        // Exercise multi-page PRP list (16 KiB = 4 pages > 8 KiB) write, flush,
-        // and read-back on LBA 64..96 of the NVMe scratch disk.
         let mut orig = vec![0u8; 16384];
         let mut pattern = vec![0u8; 16384];
         for (i, b) in pattern.iter_mut().enumerate() {
@@ -508,24 +522,42 @@ pub(crate) mod ktests {
             }
         }
         let mut readback = vec![0u8; 16384];
-        {
+        let is_qemu_scratch = {
             let unit = gate.enter().map_err(|_| "sdN0 gate closed")?;
             let off = 64 * u64::from(unit.secsize);
             unit.read_range(0, unit.sectors, off, &mut orig)
                 .map_err(|_| "sdN0 read failed")?;
-            // Unlock scratch NVMe unit if it isn't a Plan R GPT disk yet.
-            let _ = unit.write_ctl("rw");
-            unit.write_range(0, unit.sectors, off, &pattern)
-                .map_err(|_| "sdN0 write failed")?;
-            unit.dev.flush().map_err(|_| "sdN0 flush failed")?;
-            unit.read_range(0, unit.sectors, off, &mut readback)
-                .map_err(|_| "sdN0 readback failed")?;
-            if readback != pattern {
-                return Err("sdN0 16 KiB PRP-list readback mismatch".into());
+            if unit.is_qemu_virtual() {
+                // QEMU virtual scratch NVMe: exercise 16 KiB PRP-list write, flush & restore.
+                let _ = unit.write_ctl("rw");
+                unit.write_range(0, unit.sectors, off, &pattern)
+                    .map_err(|_| "sdN0 write failed")?;
+                unit.dev.flush().map_err(|_| "sdN0 flush failed")?;
+                unit.read_range(0, unit.sectors, off, &mut readback)
+                    .map_err(|_| "sdN0 readback failed")?;
+                if readback != pattern {
+                    return Err("sdN0 16 KiB PRP-list readback mismatch".into());
+                }
+                unit.write_range(0, unit.sectors, off, &orig)
+                    .map_err(|_| "sdN0 restore failed")?;
+                unit.dev.flush().map_err(|_| "sdN0 restore flush failed")?;
+                true
+            } else {
+                // Storage safety rule: NEVER write to a physical NVMe in ktests!
+                // On foreign/shared disks, actively verify whole-disk writes are refused.
+                if !unit.is_range_writable(0, unit.sectors) {
+                    if unit.write_range(0, unit.sectors, off, &pattern).is_ok() {
+                        return Err("storage safety violation: foreign physical NVMe accepted write".into());
+                    }
+                    if unit.write_ctl("rw").is_ok() {
+                        return Err("storage safety violation: foreign physical NVMe accepted ctl rw".into());
+                    }
+                }
+                false
             }
-            unit.write_range(0, unit.sectors, off, &orig)
-                .map_err(|_| "sdN0 restore failed")?;
-            unit.dev.flush().map_err(|_| "sdN0 restore flush failed")?;
+        };
+        if !is_qemu_scratch {
+            return Ok(());
         }
 
         // Detach/reattach stress (2x reset) + verify old gate revoked & zero leaks.
