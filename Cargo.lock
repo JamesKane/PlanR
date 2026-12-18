@@ -267,6 +267,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ttf"
+version = "0.1.0"
+dependencies = [
+ "memdraw",
+]
+
+[[package]]
 name = "uefi"
 version = "0.1.0"
 

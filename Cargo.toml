@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["boot/9boot", "cmd/awk", "cmd/boot", "cmd/cmds", "cmd/diff", "cmd/dossrv", "cmd/gefs", "cmd/grep", "cmd/init", "cmd/mk", "cmd/ramfs", "cmd/rc", "cmd/tar", "cmd/utest", "kernel", "lib/9p", "lib/abi", "lib/acpi", "lib/auth", "lib/bootarc", "lib/bootinfo", "lib/devtree", "lib/elf", "lib/fat", "lib/fbtext", "lib/flate", "lib/frames", "lib/gefs", "lib/gpt", "lib/heap", "lib/ksyms", "lib/logring", "lib/memdraw", "lib/ndb", "lib/net", "lib/r", "lib/regexp", "lib/regs", "lib/sec", "lib/uefi", "tools/rterm", "xtask"]
+members = ["boot/9boot", "cmd/awk", "cmd/boot", "cmd/cmds", "cmd/diff", "cmd/dossrv", "cmd/gefs", "cmd/grep", "cmd/init", "cmd/mk", "cmd/ramfs", "cmd/rc", "cmd/tar", "cmd/utest", "kernel", "lib/9p", "lib/abi", "lib/acpi", "lib/auth", "lib/bootarc", "lib/bootinfo", "lib/devtree", "lib/elf", "lib/fat", "lib/fbtext", "lib/flate", "lib/frames", "lib/gefs", "lib/gpt", "lib/heap", "lib/ksyms", "lib/logring", "lib/memdraw", "lib/ndb", "lib/net", "lib/r", "lib/regexp", "lib/regs", "lib/sec", "lib/ttf", "lib/uefi", "tools/rterm", "xtask"]
 # Plan R crates build for their own targets via `cargo xtask`; a bare
 # `cargo build` at the root builds only the host tool.
 default-members = ["xtask"]
@@ -36,6 +36,9 @@ panic = "abort"
 opt-level = 3
 
 [profile.dev.package.memdraw]
+opt-level = 3
+
+[profile.dev.package.ttf]
 opt-level = 3
 
 [profile.release]

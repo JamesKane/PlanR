@@ -1,0 +1,13 @@
+[package]
+name = "ttf"
+description = "Pure-Rust no_std TrueType outline parser and analytic antialiased subfont rasterizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+memdraw = { path = "../memdraw" }
+
+[lints]
+workspace = true
