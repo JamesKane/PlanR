@@ -203,6 +203,7 @@ const USER_PROGRAMS: &[(&str, &[&str])] = &[
     ("plumber", &["plumber"]),
     ("ramfs", &["ramfs"]),
     ("rc", &["rc"]),
+    ("rio", &["rio"]),
     ("tar", &["tar"]),
     (
         "cmds",

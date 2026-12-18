@@ -1,0 +1,5 @@
+#!/bin/rc
+# Plan R window(1) helper: open a new rio window via /mnt/wsys/wctl
+if(! test -e /mnt/wsys/wctl && ! ~ $#wsys 0)
+	mount $wsys /mnt/wsys >/dev/null >[2=1]
+echo new $* >/mnt/wsys/wctl

@@ -273,6 +273,18 @@ name = "regs"
 version = "0.1.0"
 
 [[package]]
+name = "rio"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "draw",
+ "memdraw",
+ "ninep",
+ "plumb",
+ "r",
+]
+
+[[package]]
 name = "rterm"
 version = "0.1.0"
 dependencies = [
