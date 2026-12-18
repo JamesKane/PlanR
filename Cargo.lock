@@ -308,6 +308,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sam"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "draw",
+ "memdraw",
+ "plumb",
+ "r",
+ "regexp",
+]
+
+[[package]]
 name = "sec"
 version = "0.1.0"
 

@@ -205,6 +205,7 @@ const USER_PROGRAMS: &[(&str, &[&str])] = &[
     ("ramfs", &["ramfs"]),
     ("rc", &["rc"]),
     ("rio", &["rio"]),
+    ("sam", &["sam", "samterm"]),
     ("tar", &["tar"]),
     (
         "cmds",
@@ -777,7 +778,7 @@ fn write_images(built: &[Built], name: &str, config: &str) -> Result<Vec<PathBuf
 const HOST_TESTED: &[&str] = &[
     "ninep", "abi", "acpi", "auth", "awk", "bootarc", "bootinfo", "devtree", "diff", "dossrv", "draw", "elf", "fat",
     "fbtext", "flate", "frames", "gefs", "gefs_cmd", "gpt", "grep", "heap", "ksyms", "logring", "memdraw", "mk", "ndb",
-    "net", "plumb", "r", "rc", "regexp", "regs", "rterm", "sec", "tar", "ttf", "uefi", "xtask",
+    "net", "plumb", "r", "rc", "regexp", "regs", "rterm", "sam", "sec", "tar", "ttf", "uefi", "xtask",
 ];
 
 fn with_packages(c: &mut Command, packages: &[&str]) {
