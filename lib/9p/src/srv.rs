@@ -46,6 +46,32 @@ pub const ENOWRITE: &str = "write prohibited";
 pub const ENOREMOVE: &str = "remove prohibited";
 pub const ENOWSTAT: &str = "wstat prohibited";
 
+/// Outcome of [`Fs::read_async`]: either `n` bytes are ready immediately or
+/// the reply will be emitted later via [`Fs::drain_replies`] / [`encode_read_reply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadStatus {
+    Ready(usize),
+    Pending,
+}
+
+/// Encodes a deferred `Rread` response frame for `tag` with `data`.
+#[must_use]
+pub fn encode_read_reply(tag: u16, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; data.len() + 32];
+    let n = Rmsg::Read { data }.encode(tag, &mut out).unwrap_or(0);
+    out.truncate(n);
+    out
+}
+
+/// Encodes a deferred `Rerror` response frame for `tag` with `ename`.
+#[must_use]
+pub fn encode_error_reply(tag: u16, ename: &str) -> Vec<u8> {
+    let mut out = vec![0u8; ename.len() + 32];
+    let n = Rmsg::Error { ename }.encode(tag, &mut out).unwrap_or(0);
+    out.truncate(n);
+    out
+}
+
 /// A file system [`Srv`] serves. `File` is what a fid holds: a handle on
 /// one file, cloned when a fid is, and dropped when the last fid holding
 /// it is clunked. `uname` is the user the fid was attached as.
@@ -95,6 +121,24 @@ pub trait Fs {
 
     /// Reads at most `buf.len()` bytes from `offset`.
     fn read(&mut self, f: &Self::File, offset: u64, buf: &mut [u8]) -> Result<usize>;
+
+    /// Async-capable read hook. Servers with blocking files (`plumber`, `rio`,
+    /// `acme`) may record `(tag, f, buf.len())` and return `ReadStatus::Pending`.
+    fn read_async(&mut self, tag: u16, f: &Self::File, offset: u64, buf: &mut [u8]) -> Result<ReadStatus> {
+        let _ = tag;
+        Ok(ReadStatus::Ready(self.read(f, offset, buf)?))
+    }
+
+    /// Cancels a pending async request named by `Tflush(oldtag)`.
+    fn flush_tag(&mut self, oldtag: u16) {
+        let _ = oldtag;
+    }
+
+    /// Returns any deferred `(tag, result_bytes)` replies completed during the
+    /// most recent operation so [`Srv::serve`] can transmit them immediately.
+    fn drain_replies(&mut self) -> Vec<(u16, Result<Vec<u8>>)> {
+        Vec::new()
+    }
 
     /// Entry `index` of directory `dir`, if there are that many. A read
     /// from offset 0 starts again from index 0.
@@ -193,8 +237,21 @@ impl<F: Fs> Srv<F> {
             match read_msg(t, &mut msg) {
                 Ok(Some(n)) => match self.handle(&msg[..n], &mut out) {
                     Ok(k) => {
-                        if let Err(e) = write_all(t, &out[..k]) {
+                        if k > 0
+                            && let Err(e) = write_all(t, &out[..k])
+                        {
                             break Err(e);
+                        }
+                        for (rtag, res) in self.fs.drain_replies() {
+                            let frame = match res {
+                                Ok(bytes) => encode_read_reply(rtag, &bytes),
+                                Err(err) => encode_error_reply(rtag, &err),
+                            };
+                            if !frame.is_empty()
+                                && let Err(e) = write_all(t, &frame)
+                            {
+                                return Err(e);
+                            }
                         }
                     }
                     Err(e) => break Err(e.as_str().into()),
@@ -216,15 +273,23 @@ impl<F: Fs> Srv<F> {
             trace(format_args!("<- {tag} {t:?}"));
         }
         let mut data = core::mem::take(&mut self.data);
-        let answer = self.answer(&t, &mut data);
-        let reply = match &answer {
-            Ok(m) => *m,
-            Err(e) => Rmsg::Error { ename: e },
+        let answer = self.answer(tag, &t, &mut data);
+        let n = match &answer {
+            Ok(Some(m)) => {
+                if let Some(trace) = &mut self.chatty {
+                    trace(format_args!("-> {tag} {m:?}"));
+                }
+                m.encode(tag, out)
+            }
+            Ok(None) => Ok(0),
+            Err(e) => {
+                let reply = Rmsg::Error { ename: e };
+                if let Some(trace) = &mut self.chatty {
+                    trace(format_args!("-> {tag} {reply:?}"));
+                }
+                reply.encode(tag, out)
+            }
         };
-        if let Some(trace) = &mut self.chatty {
-            trace(format_args!("-> {tag} {reply:?}"));
-        }
-        let n = reply.encode(tag, out);
         drop(answer);
         self.data = data;
         n
@@ -247,7 +312,7 @@ impl<F: Fs> Srv<F> {
     }
 
     #[allow(clippy::too_many_lines)] // one arm per message
-    fn answer<'d>(&mut self, t: &Tmsg<'_>, data: &'d mut Vec<u8>) -> Result<Rmsg<'d>> {
+    fn answer<'d>(&mut self, tag: u16, t: &Tmsg<'_>, data: &'d mut Vec<u8>) -> Result<Option<Rmsg<'d>>> {
         match *t {
             Tmsg::Version { msize, version } => {
                 // A new session: whatever the old one had is gone.
@@ -261,10 +326,10 @@ impl<F: Fs> Srv<F> {
                 } else {
                     "unknown"
                 };
-                Ok(Rmsg::Version {
+                Ok(Some(Rmsg::Version {
                     msize: self.msize,
                     version,
-                })
+                }))
             }
             Tmsg::Auth { afid, uname, aname } => {
                 if self.fids.contains_key(&afid) {
@@ -283,7 +348,7 @@ impl<F: Fs> Srv<F> {
                         dir_index: 0,
                     },
                 );
-                Ok(Rmsg::Auth { aqid })
+                Ok(Some(Rmsg::Auth { aqid }))
             }
             Tmsg::Attach {
                 fid,
@@ -316,10 +381,13 @@ impl<F: Fs> Srv<F> {
                         dir_index: 0,
                     },
                 );
-                Ok(Rmsg::Attach { qid })
+                Ok(Some(Rmsg::Attach { qid }))
             }
-            Tmsg::Flush { .. } => Ok(Rmsg::Flush),
-            Tmsg::Walk { fid, newfid, wnames } => self.walk(fid, newfid, wnames.as_slice()),
+            Tmsg::Flush { oldtag } => {
+                self.fs.flush_tag(oldtag);
+                Ok(Some(Rmsg::Flush))
+            }
+            Tmsg::Walk { fid, newfid, wnames } => self.walk(fid, newfid, wnames.as_slice()).map(Some),
             Tmsg::Open { fid, mode } => {
                 let iounit = self.iounit();
                 let f = self.fids.get_mut(&fid).ok_or(Cow::Borrowed(EUNKNOWNFID))?;
@@ -332,10 +400,10 @@ impl<F: Fs> Srv<F> {
                 self.fs.open(&f.file, mode, &f.uname)?;
                 f.mode = Some(mode);
                 (f.dir_offset, f.dir_index) = (0, 0);
-                Ok(Rmsg::Open {
+                Ok(Some(Rmsg::Open {
                     qid: self.fs.qid(&f.file),
                     iounit,
-                })
+                }))
             }
             Tmsg::Create { fid, name, perm, mode } => {
                 let iounit = self.iounit();
@@ -356,10 +424,10 @@ impl<F: Fs> Srv<F> {
                 f.file = new;
                 f.mode = Some(mode);
                 (f.dir_offset, f.dir_index) = (0, 0);
-                Ok(Rmsg::Create {
+                Ok(Some(Rmsg::Create {
                     qid: self.fs.qid(&f.file),
                     iounit,
-                })
+                }))
             }
             Tmsg::Read { fid, offset, count } => {
                 let count = count.min(self.iounit()) as usize;
@@ -370,10 +438,12 @@ impl<F: Fs> Srv<F> {
                 }
                 data.resize(count, 0);
                 if self.fs.qid(&f.file).ty & QTDIR == 0 {
-                    let n = self.fs.read(&f.file, offset, &mut data[..count])?;
-                    return Ok(Rmsg::Read {
-                        data: &data[..n.min(count)],
-                    });
+                    return match self.fs.read_async(tag, &f.file, offset, &mut data[..count])? {
+                        ReadStatus::Ready(n) => Ok(Some(Rmsg::Read {
+                            data: &data[..n.min(count)],
+                        })),
+                        ReadStatus::Pending => Ok(None),
+                    };
                 }
                 if offset == 0 {
                     (f.dir_offset, f.dir_index) = (0, 0);
@@ -389,7 +459,7 @@ impl<F: Fs> Srv<F> {
                     f.dir_index += 1;
                 }
                 f.dir_offset += n as u64;
-                Ok(Rmsg::Read { data: &data[..n] })
+                Ok(Some(Rmsg::Read { data: &data[..n] }))
             }
             Tmsg::Write { fid, offset, data: d } => {
                 let f = self.fids.get_mut(&fid).ok_or(Cow::Borrowed(EUNKNOWNFID))?;
@@ -399,9 +469,9 @@ impl<F: Fs> Srv<F> {
                 }
                 let d = &d[..d.len().min(self.msize as usize - IOHDRSZ)];
                 let n = self.fs.write(&f.file, offset, d, &f.uname)?;
-                Ok(Rmsg::Write {
+                Ok(Some(Rmsg::Write {
                     count: u32::try_from(n.min(d.len())).unwrap_or(0),
-                })
+                }))
             }
             Tmsg::Clunk { fid } => {
                 let f = self.fids.remove(&fid).ok_or(Cow::Borrowed(EUNKNOWNFID))?;
@@ -409,14 +479,14 @@ impl<F: Fs> Srv<F> {
                     let _ = self.fs.remove(&f.file, &f.uname);
                 }
                 self.fs.clunk(&f.file, f.mode);
-                Ok(Rmsg::Clunk)
+                Ok(Some(Rmsg::Clunk))
             }
             Tmsg::Remove { fid } => {
                 // The fid goes whether or not the file does.
                 let f = self.fids.remove(&fid).ok_or(Cow::Borrowed(EUNKNOWNFID))?;
                 let r = self.fs.remove(&f.file, &f.uname);
                 self.fs.clunk(&f.file, f.mode);
-                r.map(|()| Rmsg::Remove)
+                r.map(|()| Some(Rmsg::Remove))
             }
             Tmsg::Stat { fid } => {
                 let f = self.fid(fid)?.file.clone();
@@ -424,7 +494,7 @@ impl<F: Fs> Srv<F> {
                 let d = s.as_dir();
                 data.resize(d.size(), 0);
                 d.encode(data).ok_or(Cow::Borrowed(EBADSTAT))?;
-                Ok(Rmsg::Stat { stat: data })
+                Ok(Some(Rmsg::Stat { stat: data }))
             }
             Tmsg::Wstat { fid, stat } => {
                 let d = match Dir::decode(stat) {
@@ -433,7 +503,7 @@ impl<F: Fs> Srv<F> {
                 };
                 let f = self.fids.get(&fid).ok_or(Cow::Borrowed(EUNKNOWNFID))?;
                 self.fs.wstat(&f.file, &d, &f.uname)?;
-                Ok(Rmsg::Wstat)
+                Ok(Some(Rmsg::Wstat))
             }
         }
     }

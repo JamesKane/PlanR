@@ -1,0 +1,7 @@
+# Standard Plan R plumbing rules
+include fileaddr
+
+# Declare default ports
+plumb to edit
+plumb to web
+plumb to image

@@ -1,0 +1,21 @@
+# Standard Plan R file-and-address plumbing rules (plumb(6))
+addr=([0-9]+|#[0-9]+|/[a-zA-Z0-9_.\-]+/)
+
+type is text
+data matches ([a-zA-Z0-9_./+\-]+):($addr)
+arg isfile $1
+data set $file
+attr add addr=$2
+plumb to edit
+
+type is text
+data matches ([a-zA-Z0-9_./+\-]+)
+arg isfile $1
+data set $file
+plumb to edit
+
+type is text
+data matches ([a-zA-Z0-9_./+\-]+)
+arg isdir $1
+data set $dir
+plumb to edit

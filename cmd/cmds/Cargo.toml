@@ -177,6 +177,7 @@ gpt = { path = "../../lib/gpt" }
 ndb = { path = "../../lib/ndb" }
 net = { path = "../../lib/net" }
 ninep = { path = "../../lib/9p", features = ["server"] }
+plumb = { path = "../../lib/plumb" }
 r = { path = "../../lib/r" }
 regexp = { path = "../../lib/regexp" }
 sec = { path = "../../lib/sec" }
@@ -373,5 +374,11 @@ bench = false
 [[bin]]
 name = "cpu"
 path = "src/bin/cpu.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "plumb"
+path = "src/bin/plumb.rs"
 test = false
 bench = false

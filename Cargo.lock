@@ -51,6 +51,7 @@ dependencies = [
  "ndb",
  "net",
  "ninep",
+ "plumb",
  "r",
  "regexp",
  "sec",
@@ -216,6 +217,24 @@ name = "ninep"
 version = "0.1.0"
 dependencies = [
  "abi",
+]
+
+[[package]]
+name = "plumb"
+version = "0.1.0"
+dependencies = [
+ "r",
+ "regexp",
+]
+
+[[package]]
+name = "plumber"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "ninep",
+ "plumb",
+ "r",
 ]
 
 [[package]]

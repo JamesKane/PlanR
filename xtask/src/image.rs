@@ -133,7 +133,7 @@ pub(crate) fn write_gefs(
         }
     }
     if let Ok(mnt_dir) = gfs.walk(&main_root, "mnt") {
-        for sub in ["term", "factotum", "keys"] {
+        for sub in ["term", "factotum", "keys", "plumb", "acme"] {
             let _ = gfs.create(&mnt_dir, sub, gefs::fs::DMDIR | 0o755, "eve");
         }
     }

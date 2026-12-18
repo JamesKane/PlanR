@@ -100,6 +100,21 @@ fn checkinput {
 }
 check '#m+#c/kbd' checkinput
 check '#i/draw' tdraw
+fn checkplumb {
+	@{
+		rfork n
+		echo 'line1' >/tmp/pfile.txt
+		echo 'line2' >>/tmp/pfile.txt
+		if(! plumber)
+			exit plumber
+		plumb -w /tmp pfile.txt:2
+		got=`{plumb -r edit}
+		unmount /mnt/plumb
+		rm -f /tmp/pfile.txt
+		~ $"got 'dst=edit addr=2 data=/tmp/pfile.txt'
+	}
+}
+check plumber checkplumb
 check /net eval 'test -e /net/ipifc/0/status && test -e /net/tcp/clone && grep -s 127.0.0.1 /net/ipifc/0/status'
 fn checknetcmds {
 	if(! ~ `{ndb/query sys localhost ip} 127.0.0.1)

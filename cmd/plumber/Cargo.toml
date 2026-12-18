@@ -1,0 +1,22 @@
+[package]
+name = "plumber"
+description = "Plan R plumber(4) 9P2000 message-routing file server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "plumber"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../../lib/abi" }
+ninep = { path = "../../lib/9p", features = ["server"] }
+plumb = { path = "../../lib/plumb" }
+r = { path = "../../lib/r" }
+
+[lints]
+workspace = true
