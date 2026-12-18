@@ -123,6 +123,10 @@ fn handle_server_conn(tcp_fd: r::Fd, expect_user: &str, k_u: [u8; 32]) -> Result
         } else {
             Err("cpu: unauthorized user")
         }
+    })
+    .inspect_err(|_| {
+        // Slow down guessing: a failed attempt holds its connection a while.
+        let _ = r::sleep(cmds::creds::AUTH_FAIL_DELAY_MS);
     })?;
 
     let tls_cfg = ServerConfig {

@@ -210,7 +210,7 @@ fn checkdist {
 		rm -f /srv/tsrvfs
 		if(! ~ $"sval from-srvfs)
 			exit srvfs
-		listen -1 'tcp!127.0.0.1!17007' exportfs -p planr &
+		listen -1 'tcp!127.0.0.1!17007' exportfs -r / -p planr &
 		lpid=$apid
 		sleep 0.2
 		if(! import -p planr 'tcp!127.0.0.1!17007' /net /tmp/rnet)

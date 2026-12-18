@@ -1726,12 +1726,16 @@ All of it is code and tests; none of it has run on a board yet.
   is `none` and gets only the "other" bits. `attach adm` needs the `adm` group.
   Files made by older tools keep working as long as the user is in the table.
 
-`exportfs` no longer defaults to `/`: a client must name the tree it wants (or
-the server is pinned with `-r`), and `-A` needs `-r`.
+- **`exportfs`** has no default root: `-r root` is required (`-r /` says you mean
+  everything). A client's request is a path *under* that root, and `..` is
+  refused (`cmds::confine`). `-A` (no authentication) is refused with `-r /`.
+- **Guessing is slowed:** a failed `p9r1` authentication in `cpu -R`, `exportfs`
+  and `secstored` holds its connection for 2 s (`AUTH_FAIL_DELAY_MS`) before
+  closing. There is no global lockout; a parallel attacker is limited by the
+  number of connections the server will take, which is not capped.
 
-Not done from group B: an authenticated `exportfs` client may still name `/`
-when the server has no `-r`; there is no rate limit on authentication attempts; `tlssrv`
-does not ask for client certificates.
+Not part of the audit, so not done: `tlssrv` does not ask for client
+certificates (callers authenticate with `p9r1`/PSK instead).
 
 ## Open caveats
 

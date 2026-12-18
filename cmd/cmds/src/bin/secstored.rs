@@ -122,6 +122,10 @@ fn handle_client(tcp_fd: r::Fd, dir: &str, expect_user: &str, k_u: [u8; 32]) -> 
         } else {
             Err("unknown secstore user")
         }
+    })
+    .inspect_err(|_| {
+        // Slow down guessing: a failed attempt holds its connection a while.
+        let _ = r::sleep(cmds::creds::AUTH_FAIL_DELAY_MS);
     })?;
 
     let tls_cfg = ServerConfig {

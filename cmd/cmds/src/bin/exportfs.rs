@@ -12,7 +12,7 @@
 
 extern crate alloc;
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use auth::{derive_user_key, p9r1_direct_server};
@@ -66,6 +66,10 @@ fn serve_conn(
         } else {
             Err("exportfs: unauthorized user")
         }
+    })
+    .inspect_err(|_| {
+        // Slow down guessing: a failed attempt holds its connection a while.
+        let _ = r::sleep(cmds::creds::AUTH_FAIL_DELAY_MS);
     })?;
     let tls_cfg = ServerConfig {
         cert_chain_der: Vec::new(),
@@ -80,14 +84,12 @@ fn serve_conn(
     }
 
     let req_tree = read_tree_line(tls_data)?;
-    let tree = if let Some(fr) = fixed_root {
-        fr.to_string()
-    } else if req_tree.trim().is_empty() {
-        // `/` is never the answer to a request that names nothing.
-        let _ = r::write(tls_data, b"ERR no tree named\n");
-        return Err("exportfs: client named no tree");
-    } else {
-        req_tree.trim().to_string()
+    // What a client may ask for is only ever a place under the root the
+    // operator chose with -r.
+    let root = fixed_root.ok_or("exportfs: no -r root")?;
+    let Some(tree) = cmds::confine(root, req_tree.trim()) else {
+        let _ = r::write(tls_data, b"ERR bad tree\n");
+        return Err("exportfs: client asked for a tree outside the root");
     };
     let _ = r::write(tls_data, b"OK\n");
 
@@ -143,11 +145,16 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         }
     }
 
+    // Say what is exported: there is no default root.
+    if fixed_root.is_none() {
+        r::eprintln!("exportfs: -r root is required (-r / exports everything)");
+        return Err("-r needed");
+    }
     let k_u = if no_auth {
         // No authentication: never the whole tree, and said out loud.
-        if fixed_root.is_none() {
-            r::eprintln!("exportfs: -A needs -r root: refusing to export / without authentication");
-            return Err("-A needs -r");
+        if fixed_root.as_deref() == Some("/") {
+            r::eprintln!("exportfs: -A: refusing to export / without authentication");
+            return Err("-A with -r /");
         }
         r::eprintln!("exportfs: -A: anyone who can connect can read and write under the exported root");
         [0u8; 32]

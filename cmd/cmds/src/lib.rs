@@ -5,9 +5,50 @@
 
 extern crate alloc;
 
+#[must_use]
+/// `req` (what the client asked for) under `root`, or `None` if it climbs
+/// out with `..`. An empty request is the root itself.
+pub fn confine(root: &str, req: &str) -> Option<alloc::string::String> {
+    let mut out = alloc::string::String::from(root.trim_end_matches('/'));
+    for part in req.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            p => {
+                out.push('/');
+                out.push_str(p);
+            }
+        }
+    }
+    Some(if out.is_empty() {
+        alloc::string::String::from("/")
+    } else {
+        out
+    })
+}
+
+#[cfg(test)]
+mod confine_tests {
+    use super::confine;
+
+    #[test]
+    fn requests_stay_under_the_root() {
+        assert_eq!(confine("/", "/net").as_deref(), Some("/net"));
+        assert_eq!(confine("/srv/pub", "").as_deref(), Some("/srv/pub"));
+        assert_eq!(confine("/srv/pub/", "/a//b/./c").as_deref(), Some("/srv/pub/a/b/c"));
+        assert_eq!(confine("/", "").as_deref(), Some("/"));
+        assert_eq!(confine("/srv/pub", "../etc"), None);
+        assert_eq!(confine("/srv/pub", "/a/../.."), None);
+    }
+}
+
 /// Where credentials come from: never a built-in default.
 pub mod creds {
     use alloc::string::String;
+
+    /// How long a failed authentication keeps its connection open, so that
+    /// guessing is slow (each attempt costs the guesser this long).
+    pub const AUTH_FAIL_DELAY_MS: u64 = 2_000;
 
     /// The password given with `-p`, else the environment variable `$planrpass`
     /// (a file in `/env`, so it stays off the command line and out of `ps`).
