@@ -57,6 +57,24 @@ pub const ENOWSTAT: &str = "wstat prohibited";
 pub trait Fs {
     type File: Clone;
 
+    /// Optional `Tauth` hook returning a `QTAUTH` file for authenticating
+    /// `uname` on `aname`. Servers that do not require auth leave the default
+    /// `ENOAUTH`.
+    fn auth(&mut self, uname: &str, aname: &str) -> Result<Self::File> {
+        let _ = (uname, aname);
+        Err(ENOAUTH.into())
+    }
+
+    /// The root of tree `aname`, optionally receiving the authenticated `afid`
+    /// file from `Tauth`. Defaults to rejecting unexpected `afid` and calling
+    /// [`Fs::attach`].
+    fn attach_with_auth(&mut self, uname: &str, aname: &str, auth_file: Option<&Self::File>) -> Result<Self::File> {
+        if auth_file.is_some() {
+            return Err(EUNKNOWNFID.into());
+        }
+        self.attach(uname, aname)
+    }
+
     /// The root of tree `aname`.
     fn attach(&mut self, uname: &str, aname: &str) -> Result<Self::File>;
 
@@ -112,6 +130,7 @@ struct Fid<F> {
     file: F,
     uname: String,
     mode: Option<u8>,
+    is_auth: bool,
     /// For a directory: where the next read must start, and the entry it
     /// starts with.
     dir_offset: u64,
@@ -247,7 +266,25 @@ impl<F: Fs> Srv<F> {
                     version,
                 })
             }
-            Tmsg::Auth { .. } => Err(ENOAUTH.into()),
+            Tmsg::Auth { afid, uname, aname } => {
+                if self.fids.contains_key(&afid) {
+                    return Err(EDUPFID.into());
+                }
+                let file = self.fs.auth(uname, aname)?;
+                let aqid = self.fs.qid(&file);
+                self.fids.insert(
+                    afid,
+                    Fid {
+                        file,
+                        uname: uname.into(),
+                        mode: Some(crate::ORDWR),
+                        is_auth: true,
+                        dir_offset: 0,
+                        dir_index: 0,
+                    },
+                );
+                Ok(Rmsg::Auth { aqid })
+            }
             Tmsg::Attach {
                 fid,
                 afid,
@@ -257,10 +294,16 @@ impl<F: Fs> Srv<F> {
                 if self.fids.contains_key(&fid) {
                     return Err(EDUPFID.into());
                 }
-                if afid != NOFID {
-                    return Err(EUNKNOWNFID.into());
-                }
-                let file = self.fs.attach(uname, aname)?;
+                let auth_file = if afid == NOFID {
+                    None
+                } else {
+                    let af = self.fids.get(&afid).ok_or(Cow::Borrowed(EUNKNOWNFID))?;
+                    if !af.is_auth {
+                        return Err(EPERM.into());
+                    }
+                    Some(af.file.clone())
+                };
+                let file = self.fs.attach_with_auth(uname, aname, auth_file.as_ref())?;
                 let qid = self.fs.qid(&file);
                 self.fids.insert(
                     fid,
@@ -268,6 +311,7 @@ impl<F: Fs> Srv<F> {
                         file,
                         uname: uname.into(),
                         mode: None,
+                        is_auth: false,
                         dir_offset: 0,
                         dir_index: 0,
                     },
@@ -436,6 +480,7 @@ impl<F: Fs> Srv<F> {
                         file: cur,
                         uname,
                         mode: None,
+                        is_auth: false,
                         dir_offset: 0,
                         dir_index: 0,
                     },

@@ -11,6 +11,13 @@ name = "acpi"
 version = "0.1.0"
 
 [[package]]
+name = "auth"
+version = "0.1.0"
+dependencies = [
+ "sec",
+]
+
+[[package]]
 name = "awk"
 version = "0.1.0"
 dependencies = [
@@ -250,6 +257,7 @@ name = "utest"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "auth",
  "ninep",
  "r",
 ]

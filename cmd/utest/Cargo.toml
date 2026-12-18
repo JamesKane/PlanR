@@ -93,6 +93,7 @@ bench = false
 
 [dependencies]
 abi = { path = "../../lib/abi" }
+auth = { path = "../../lib/auth" }
 ninep = { path = "../../lib/9p" }
 r = { path = "../../lib/r" }
 

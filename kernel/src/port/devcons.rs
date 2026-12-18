@@ -126,7 +126,7 @@ fn text(path: u64) -> Option<String> {
                 clock::counter_hz()
             )
         }
-        QUSER => String::from(EVE),
+        QUSER => proc::current().map_or_else(|| String::from(EVE), |p| p.username()),
         _ => return None,
     })
 }

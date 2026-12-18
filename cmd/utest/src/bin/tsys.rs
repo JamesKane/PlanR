@@ -27,7 +27,8 @@ fn run(_: r::Args) -> Result<(), &'static str> {
     notes()?;
     time()?;
     random()?;
-    threads_and_dial()
+    threads_and_dial()?;
+    devcap()
 }
 
 fn dirs() -> Check {
@@ -238,4 +239,61 @@ fn threads_and_dial() -> Check {
 
     let reply = client.join()?;
     ensure(reply == b"echo ok", "client recv payload")
+}
+
+fn devcap() -> Check {
+    let write_mode = r::OpenMode {
+        access: r::Access::Write,
+        flags: r::OpenFlags::empty(),
+    };
+    // Verify initial user is "eve" (hostowner).
+    let u0 = r::read_all(c"/dev/user").map_err(|_| "read /dev/user failed")?;
+    ensure(u0 == b"eve", "initial /dev/user is eve")?;
+
+    let mut rand = [0u8; 24];
+    let _ = r::getrandom(&mut rand);
+    let (hash, cap_str) = auth::make_capability("eve", "alice", &rand);
+
+    // Register capability hash in #¤/caphash as hostowner.
+    let hfd = r::open(c"#¤/caphash", write_mode).map_err(|_| "open #¤/caphash failed")?;
+    r::write(hfd, &hash).map_err(|_| "write #¤/caphash failed")?;
+    let _ = r::close(hfd);
+
+    // Fork a child so parent stays hostowner ("eve") for subsequent tests.
+    match r::rfork(F::PROC | F::FDG) {
+        Err(_) => return Err("rfork for devcap failed"),
+        Ok(0) => {
+            // 1. Tampered capability must be rejected.
+            let ufd = r::open(c"#¤/capuse", write_mode).map_err(|_| "open #¤/capuse failed")?;
+            let bad = alloc::format!("{cap_str}00");
+            if r::write(ufd, bad.as_bytes()).is_ok() {
+                r::exits(Some(b"tampered cap accepted"));
+            }
+            // 2. Valid capability switches /dev/user to "alice".
+            if r::write(ufd, cap_str.as_bytes()).is_err() {
+                r::exits(Some(b"valid capuse failed"));
+            }
+            let u1 = r::read_all(c"/dev/user").unwrap_or_default();
+            if u1 != b"alice" {
+                r::exits(Some(b"user did not become alice"));
+            }
+            // 3. Replaying the consumed capability must fail.
+            if r::write(ufd, cap_str.as_bytes()).is_ok() {
+                r::exits(Some(b"replayed cap accepted"));
+            }
+            let _ = r::close(ufd);
+            // 4. Non-hostowner ("alice") must be denied opening #¤/caphash.
+            if r::open(c"#¤/caphash", write_mode).is_ok() {
+                r::exits(Some(b"non-hostowner opened caphash"));
+            }
+            r::exits(None)
+        }
+        Ok(pid) => {
+            let w = r::wait().map_err(|_| "wait devcap child failed")?;
+            ensure(w.pid == pid && w.status().is_empty(), "devcap child failed")?;
+        }
+    }
+    // Parent must still be "eve".
+    let u_after = r::read_all(c"/dev/user").map_err(|_| "read /dev/user after failed")?;
+    ensure(u_after == b"eve", "parent /dev/user stayed eve")
 }

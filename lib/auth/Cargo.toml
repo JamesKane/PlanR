@@ -1,0 +1,16 @@
+[package]
+name = "auth"
+description = "Plan R p9r1 authentication protocol (ADR 0012), PAKE, AEAD tickets, and factotum RPC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+sec = { path = "../sec" }
+
+[lints]
+workspace = true

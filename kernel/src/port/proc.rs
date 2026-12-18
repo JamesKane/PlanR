@@ -154,6 +154,8 @@ pub(crate) struct Proc {
     alarm: SpinLock<Option<(u64, u64)>>,
     /// The arguments it was started with, separated by spaces.
     args: SpinLock<Vec<u8>>,
+    /// The Plan 9 user identity (`/dev/user`), inherited on fork and switched via `#¤/capuse`.
+    username: SpinLock<String>,
     children: SpinLock<Children>,
     /// Serializes `await` / `#p/n/wait` on this process (9front `p->qwaitr`).
     wait_busy: AtomicBool,
@@ -409,6 +411,16 @@ impl Proc {
     pub(crate) fn status(&self) -> Option<Vec<u8>> {
         self.status.lock().clone()
     }
+
+    /// The process's Plan 9 user identity (`/dev/user`).
+    pub(crate) fn username(&self) -> String {
+        self.username.lock().clone()
+    }
+
+    /// Switches the process's Plan 9 user identity (called by `#¤/capuse`).
+    pub(crate) fn set_username(&self, name: &str) {
+        *self.username.lock() = String::from(name);
+    }
 }
 
 /// The calling process's current `errstr`, as an [`Error`] (empty if none).
@@ -642,6 +654,7 @@ fn make(how: Spawn<'_>, stack: Stack, b: Birth) -> Arc<Proc> {
     let context = unsafe { Context::new(stack.top() - b.reserved, thread_start, 0) };
     let wired = how.wired.unwrap_or(UNWIRED);
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    let inherited_user = current().map_or_else(|| String::from(crate::port::dev::EVE), |cur| cur.username());
     let p = Arc::new(Proc {
         pid,
         name: SpinLock::new(String::from(how.name)),
@@ -672,6 +685,7 @@ fn make(how: Spawn<'_>, stack: Stack, b: Birth) -> Arc<Proc> {
         wake: SpinLock::new(Wake::default()),
         alarm: SpinLock::new(None),
         args: SpinLock::new(b.args),
+        username: SpinLock::new(inherited_user),
         children: SpinLock::new(Children {
             live: 0,
             exited: VecDeque::new(),

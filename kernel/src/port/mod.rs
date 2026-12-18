@@ -8,6 +8,7 @@ pub(crate) mod console;
 pub(crate) mod cpu;
 pub(crate) mod dev;
 pub(crate) mod devarch;
+pub(crate) mod devcap;
 pub(crate) mod devcons;
 pub(crate) mod devdup;
 pub(crate) mod devenv;
