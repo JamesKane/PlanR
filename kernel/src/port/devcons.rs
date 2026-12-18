@@ -47,6 +47,7 @@ const FILES: &[(&str, u64, u64, u32)] = &[
     ("sysname", 7, 0, 0o664),
     ("time", 8, 0, 0o444),
     ("user", 9, 0, 0o444),
+    ("watchdog", 17, 0, 0o660),
     ("zero", 10, 0, 0o444),
 ];
 const QCONS: u64 = 1;
@@ -65,6 +66,7 @@ const QKBIN: u64 = 13;
 const QRANDOM: u64 = 14;
 const QKBD: u64 = 15;
 const QKBDIN: u64 = 16;
+const QWATCHDOG: u64 = 17;
 
 /// The longest `sysname` buffer in 9front (`devcons.c`: `char tmp[256]`).
 const SYSNAME_MAX: usize = 256;
@@ -131,6 +133,7 @@ fn text(path: u64) -> Option<String> {
             )
         }
         QUSER => proc::current().map_or_else(|| String::from(EVE), |p| p.username()),
+        QWATCHDOG => crate::port::watchdog::status(),
         _ => return None,
     })
 }
@@ -241,6 +244,10 @@ impl Dev for Cons {
                 *SYSNAME_TEXT.lock() = String::from(s);
                 Ok(buf.len())
             }
+            QWATCHDOG => {
+                crate::port::watchdog::ctl(buf)?;
+                Ok(buf.len())
+            }
             _ => Err(EPERM.into()),
         }
     }
@@ -253,6 +260,7 @@ fn reboot(buf: &[u8]) -> Result<usize> {
     let words: alloc::vec::Vec<&str> = text.split_ascii_whitespace().collect();
     match words.as_slice() {
         ["halt"] => {
+            crate::port::watchdog::disarm_if_present();
             crate::port::devmgr::quiesce_all();
             crate::println!("kernel: halt");
             crate::arch::poweroff()

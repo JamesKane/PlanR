@@ -403,7 +403,11 @@ pub(crate) fn exit(code: ExitCode) -> ! {
 /// keyboard controller.
 /// How [`reset`] will first try to reset the machine.
 pub(crate) fn reset_method(acpi: Option<&System>) -> &'static str {
-    match acpi.and_then(|s| s.tables.fadt()).and_then(|f| f.reset()) {
+    let fadt_reset = acpi
+        .and_then(|s| s.tables.fadt())
+        .and_then(|f| f.reset())
+        .or_else(crate::port::acpi::reset_info);
+    match fadt_reset {
         Some((reg, _)) if reg.space == AddressSpace::SystemIo => "the FADT reset register (I/O port)",
         Some((reg, _)) if reg.space == AddressSpace::SystemMemory => "the FADT reset register (memory)",
         _ => "the PCI reset control port",
@@ -413,7 +417,11 @@ pub(crate) fn reset_method(acpi: Option<&System>) -> &'static str {
 pub(crate) fn reset(acpi: Option<&System>) -> ! {
     // SAFETY: a barrier; drains the write-combining buffers (the log ring).
     unsafe { asm!("sfence", options(nostack, preserves_flags)) };
-    match acpi.and_then(|s| s.tables.fadt()).and_then(|f| f.reset()) {
+    let fadt_reset = acpi
+        .and_then(|s| s.tables.fadt())
+        .and_then(|f| f.reset())
+        .or_else(crate::port::acpi::reset_info);
+    match fadt_reset {
         Some((reg, value)) if reg.space == AddressSpace::SystemIo => {
             if let Ok(port) = u16::try_from(reg.address) {
                 outb(port, value);

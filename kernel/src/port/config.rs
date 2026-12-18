@@ -23,10 +23,18 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Set from `exit=halt` by [`Config::apply`].
 static HALT_ON_EXIT: AtomicBool = AtomicBool::new(false);
+/// Set from `panicreset=1` by [`Config::apply`].
+static PANIC_RESET: AtomicBool = AtomicBool::new(false);
 
 /// True if the kernel should halt rather than power off (`exit=halt`).
 pub(crate) fn halt_on_exit() -> bool {
     HALT_ON_EXIT.load(Ordering::Relaxed)
+}
+
+/// True if a panic or fatal trap should warm-reset (preserving the log ring)
+/// instead of halting (`panicreset=1`).
+pub(crate) fn panic_reset() -> bool {
+    PANIC_RESET.load(Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +102,7 @@ impl<'a> Config<'a> {
     /// Records the settings that act outside the code reading the config.
     pub(crate) fn apply(&self) {
         HALT_ON_EXIT.store(self.is("exit", "halt"), Ordering::Relaxed);
+        PANIC_RESET.store(self.is("panicreset", "1"), Ordering::Relaxed);
     }
 
     /// True if `key` is set to `value`.

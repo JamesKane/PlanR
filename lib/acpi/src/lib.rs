@@ -21,8 +21,8 @@ use core::fmt;
 pub use iort::{IdMapping, Iort, IortKind, IortNode, ItsIds};
 pub use pptt::{CacheKind, CacheNode, Pptt, PpttNode, ProcessorFlags, ProcessorNode};
 pub use tables::{
-    AddressSpace, Dbg2Device, Fadt, Gas, Gtdt, Hpet, Madt, MadtEntry, McfgEntry, MpsFlags, Polarity, PsciConduit, Spcr,
-    SpcrIrq, TimerIrq, Trigger, UartKind, dbg2_devices, mcfg_entries,
+    AddressSpace, Dbg2Device, Fadt, Gas, Gtdt, Hpet, Madt, MadtEntry, McfgEntry, MpsFlags, Polarity, PsciConduit,
+    SbsaWatchdog, Spcr, SpcrIrq, TimerIrq, Trigger, UartKind, Wdrt, dbg2_devices, gtdt_watchdogs, mcfg_entries,
 };
 
 /// Read access to physical memory.
@@ -71,6 +71,7 @@ impl Signature {
     pub const IORT: Signature = Signature(*b"IORT");
     pub const DSDT: Signature = Signature(*b"DSDT");
     pub const SSDT: Signature = Signature(*b"SSDT");
+    pub const WDRT: Signature = Signature(*b"WDRT");
 }
 
 impl fmt::Display for Signature {
@@ -289,6 +290,16 @@ impl<'m, M: PhysMem> Acpi<'m, M> {
     #[must_use]
     pub fn gtdt(&self) -> Option<Gtdt> {
         self.find(Signature::GTDT).and_then(Gtdt::parse)
+    }
+
+    /// SBSA Generic Watchdog blocks listed in the GTDT platform timer array.
+    pub fn sbsa_watchdogs(&self) -> impl Iterator<Item = SbsaWatchdog> + 'm {
+        self.find(Signature::GTDT).into_iter().flat_map(gtdt_watchdogs)
+    }
+
+    #[must_use]
+    pub fn wdrt(&self) -> Option<Wdrt> {
+        self.find(Signature::WDRT).and_then(Wdrt::parse)
     }
 
     pub fn dbg2(&self) -> impl Iterator<Item = Dbg2Device<'m>> + 'm {

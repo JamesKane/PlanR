@@ -2,11 +2,15 @@
 
 pub(crate) mod ahci;
 #[cfg(target_arch = "x86_64")]
+pub(crate) mod amdsbwd;
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod hpet;
 pub(crate) mod nvme;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod pit;
 pub(crate) mod pl011;
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod sbsa_gwdt;
 pub(crate) mod uart16550;
 pub(crate) mod virtio_blk;
 pub(crate) mod virtio_gpu;

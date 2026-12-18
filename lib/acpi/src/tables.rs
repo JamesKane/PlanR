@@ -807,6 +807,32 @@ mod tests {
         let (reg, value) = Acpi::new(&m, 0x1000).unwrap().fadt().unwrap().reset().unwrap();
         assert_eq!((reg.space, reg.address, value), (AddressSpace::SystemIo, 0xcf9, 6));
     }
+
+    #[test]
+    fn wdrt_corpus_ryzen_x870e() {
+        let raw = include_bytes!("../../../oracle/acpi-corpus/ryzen-x870e/WDRT.dat");
+        let m = system(&[raw.to_vec()]);
+        let w = Acpi::new(&m, 0x1000).unwrap().wdrt().unwrap();
+        assert_eq!(w.control.space, AddressSpace::SystemMemory);
+        assert_eq!(w.control.address, 0xfeb0_0000);
+        assert_eq!(w.count.address, 0xfeb0_0004);
+        assert_eq!(w.max_count, 0x03ff);
+        assert_eq!(w.units, 0);
+    }
+
+    #[test]
+    fn gtdt_sbsa_watchdog_corpus_opi6p() {
+        let raw = include_bytes!("../../../oracle/acpi-corpus/opi6p/GTDT.dat");
+        let m = system(&[raw.to_vec()]);
+        let dogs: Vec<_> = Acpi::new(&m, 0x1000).unwrap().sbsa_watchdogs().collect();
+        assert_eq!(dogs.len(), 1);
+        assert_eq!(dogs[0].refresh_base, 0x1600_8000);
+        assert_eq!(dogs[0].control_base, 0x1600_3000);
+        assert_eq!(dogs[0].gsiv, 408);
+        assert!(!dogs[0].edge);
+        assert!(!dogs[0].active_low);
+        assert!(!dogs[0].secure);
+    }
 }
 
 /// One PCI Express enhanced configuration (ECAM) window from the MCFG.
@@ -927,6 +953,76 @@ impl Gtdt {
             } else {
                 None
             },
+        })
+    }
+}
+
+/// An SBSA Generic Watchdog structure from the GTDT platform timer array
+/// (ACPI 6.5 §5.2.24.1.2, structure type 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SbsaWatchdog {
+    pub refresh_base: u64,
+    pub control_base: u64,
+    pub gsiv: u32,
+    pub edge: bool,
+    pub active_low: bool,
+    pub secure: bool,
+}
+
+/// Iterates every SBSA Generic Watchdog entry in `t`'s GTDT platform timer
+/// array.
+pub fn gtdt_watchdogs(t: Sdt<'_>) -> impl Iterator<Item = SbsaWatchdog> + '_ {
+    let b = t.bytes();
+    let count = u32_at(b, 88).unwrap_or(0);
+    let mut off = u32_at(b, 92).unwrap_or(0) as usize;
+    let mut seen = 0u32;
+    core::iter::from_fn(move || {
+        while seen < count {
+            seen += 1;
+            let s = b.get(off..)?;
+            let ty = *s.first()?;
+            let len = usize::from(u16_at(s, 1)?);
+            if len < 4 || len > s.len() {
+                return None;
+            }
+            let entry = &s[..len];
+            off += len;
+            if ty == 1 && len >= 28 {
+                let flags = u32_at(entry, 24)?;
+                return Some(SbsaWatchdog {
+                    refresh_base: u64_at(entry, 4)?,
+                    control_base: u64_at(entry, 12)?,
+                    gsiv: u32_at(entry, 20)?,
+                    edge: flags & 1 != 0,
+                    active_low: flags & 2 != 0,
+                    secure: flags & 4 != 0,
+                });
+            }
+        }
+        None
+    })
+}
+
+/// Watchdog Resource Table (`WDRT`, Microsoft Watchdog Timer Hardware
+/// Requirements).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wdrt {
+    pub control: Gas,
+    pub count: Gas,
+    pub max_count: u16,
+    /// Count units: 0 = 1 s, 1 = 100 ms, 2 = 10 ms.
+    pub units: u8,
+}
+
+impl Wdrt {
+    #[must_use]
+    pub fn parse(t: Sdt<'_>) -> Option<Wdrt> {
+        let b = t.bytes();
+        Some(Wdrt {
+            control: Gas::parse(b, 36)?,
+            count: Gas::parse(b, 48)?,
+            max_count: u16_at(b, 68)?,
+            units: *b.get(70)?,
         })
     }
 }

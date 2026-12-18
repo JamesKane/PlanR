@@ -54,7 +54,8 @@ pub(crate) fn fixup(pc: u64) -> Option<u64> {
     table.iter().find(|f| f.fault == pc).map(|f| f.recover)
 }
 
-/// Enters panic mode, then reports an unrecoverable trap and powers off.
+/// Enters panic mode, then reports an unrecoverable trap and powers off
+/// (or warm-resets when `panicreset=1` or a hardware watchdog is armed).
 /// `regs` prints the saved register state.
 pub(crate) fn fatal(what: &dyn fmt::Display, regs: &dyn fmt::Display, pc: u64, fp: u64) -> ! {
     if !console::begin_panic() {
@@ -63,7 +64,7 @@ pub(crate) fn fatal(what: &dyn fmt::Display, regs: &dyn fmt::Display, pc: u64, f
     println!("{PANIC_MARKER}: trap: {what}");
     println!("{regs}");
     backtrace(Some(pc), fp);
-    arch::exit(ExitCode::Failure)
+    crate::port::watchdog::panic_action()
 }
 
 const MAX_FRAMES: usize = 32;

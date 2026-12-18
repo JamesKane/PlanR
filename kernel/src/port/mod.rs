@@ -53,3 +53,4 @@ pub(crate) mod sysfile;
 pub(crate) mod timer;
 pub(crate) mod trap;
 pub(crate) mod uaccess;
+pub(crate) mod watchdog;

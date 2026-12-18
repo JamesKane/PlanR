@@ -145,6 +145,10 @@ extern "C" fn boot_main(info: usize) -> ! {
     drivers::xhci::register();
     acpi::init_bus(acpi.as_ref().ok());
     pci::init(acpi.as_ref().ok());
+    #[cfg(target_arch = "x86_64")]
+    drivers::amdsbwd::init(acpi.as_ref().ok());
+    #[cfg(target_arch = "aarch64")]
+    drivers::sbsa_gwdt::init(acpi.as_ref().ok());
     devmgr::probe_all();
     port::devip::init();
     port::devmouse::init();
@@ -152,6 +156,7 @@ extern "C" fn boot_main(info: usize) -> ! {
         devcons::start_input();
         port::devip::start_kproc();
         drivers::virtio_input::start_kproc();
+        port::watchdog::start_kproc(&config);
     }
 
     match config.test_mode() {
@@ -316,5 +321,5 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
         println!("{PANIC_MARKER}: {info}");
         trap::backtrace(None, arch::frame_pointer());
     }
-    arch::exit(arch::ExitCode::Failure)
+    port::watchdog::panic_action()
 }

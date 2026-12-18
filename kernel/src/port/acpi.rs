@@ -68,6 +68,7 @@ pub(crate) struct S5Info {
 }
 
 static S5_INFO: SpinLock<Option<S5Info>> = SpinLock::new(None);
+static RESET_INFO: SpinLock<Option<(Gas, u8)>> = SpinLock::new(None);
 static AML_DEVICES: SpinLock<usize> = SpinLock::new(0);
 
 /// Returns cached ACPI S5 power-off parameters if discovered from FADT + AML.
@@ -76,12 +77,23 @@ pub(crate) fn s5_info() -> Option<S5Info> {
     *S5_INFO.lock()
 }
 
+/// Returns the cached FADT reset register and value, if firmware provides one.
+#[allow(dead_code)]
+pub(crate) fn reset_info() -> Option<(Gas, u8)> {
+    *RESET_INFO.lock()
+}
+
 /// Loads DSDT + SSDTs into [`AmlContext`], records `\_S5` for power-off, and
 /// populates [`devmgr`] with present ACPI platform devices (`_HID`/`_CRS`).
 pub(crate) fn init_bus(sys: Option<&System>) {
     let Some(sys) = sys else {
         return;
     };
+    if let Some(fadt) = sys.tables.fadt()
+        && let Some(reset) = fadt.reset()
+    {
+        *RESET_INFO.lock() = Some(reset);
+    }
     let mut ctx = AmlContext::new();
     if let Some(fadt) = sys.tables.fadt()
         && let Some(dsdt_phys) = fadt.dsdt()
