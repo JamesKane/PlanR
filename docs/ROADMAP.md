@@ -207,7 +207,7 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
 5. ✅ `lib/net` core (pure `no_std`, host-tested): Ethernet, ARP, NDP/SLAAC,
    IPv4 + IPv6 (with fragmentation/reassembly & longest-prefix routing),
    ICMPv4/ICMPv6, and UDPv4/UDPv6.
-6. `lib/net` modern TCP (RFC 9293): Window Scaling (RFC 7323), SACK
+6. ✅ `lib/net` modern TCP (RFC 9293): Window Scaling (RFC 7323), SACK
    (RFC 2018), Karn/Jacobson RTO, integer fixed-point CUBIC (RFC 9438);
    tested on deterministic lossy/reordering virtual wire.
 7. Kernel `#I` (`devip`) exposing `/net/{ipifc,iproute,arp,ndp,tcp,udp,icmp,icmpv6}`,

@@ -11,12 +11,16 @@ use crate::icmp::{
     parse_icmpv6_echo,
 };
 use crate::ip::{
-    Interface, Ipv4Header, Ipv6Header, PROTO_ICMP, PROTO_ICMPV6, PROTO_UDP, Reassembler, Route, RouteTable,
+    Interface, Ipv4Header, Ipv6Header, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, Reassembler, Route, RouteTable,
 };
 use crate::ndp::{
     ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST, ICMPV6_NEIGHBOR_ADVERT, ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_ROUTER_ADVERT,
     NdpCache, RouterAdvertInfo, encode_neighbor_advert, encode_neighbor_solicit, encode_router_solicit,
     parse_neighbor_advert, parse_neighbor_solicit, parse_router_advert,
+};
+use crate::tcp::{
+    CubicState, DEFAULT_MSS, OUR_WSCALE, OutSegment, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TcpHeader, TcpSocket,
+    TcpState, seq_gt, seq_le, seq_lt,
 };
 use crate::udp::{UdpDatagram, UdpHeader, UdpSocket};
 
@@ -32,10 +36,12 @@ pub struct NetStack {
     pub reasm: Reassembler,
     pub udp: Vec<UdpSocket>,
     pub icmp: Vec<IcmpSocket>,
+    pub tcp: Vec<TcpSocket>,
     pub last_ra: Vec<(usize, RouterAdvertInfo)>,
     tx_queue: Vec<(usize, Vec<u8>)>,
     next_ip_id: u16,
     next_ephemeral: u16,
+    next_iss: u32,
 }
 
 impl Default for NetStack {
@@ -55,10 +61,12 @@ impl NetStack {
             reasm: Reassembler::new(),
             udp: Vec::new(),
             icmp: Vec::new(),
+            tcp: Vec::new(),
             last_ra: Vec::new(),
             tx_queue: Vec::new(),
             next_ip_id: 1,
             next_ephemeral: 49152,
+            next_iss: 0x1020_3040,
         };
         // Auto-configure loopback interface 0 (127.0.0.1/8 and ::1/128).
         let lo = s.add_interface("loopback", "/dev/null", MacAddr::ZERO, 65_535, true);
@@ -134,11 +142,12 @@ impl NetStack {
         core::mem::take(&mut self.tx_queue)
     }
 
-    /// Periodic maintenance (ages ARP/NDP caches and IPv4 reassembly buffers).
+    /// Periodic maintenance (ages ARP/NDP caches, IPv4 reassembly, and TCP `RTO`/`TIME_WAIT`).
     pub fn tick(&mut self, now_ms: u64) {
         self.arp.expire(now_ms);
         self.ndp.expire(now_ms);
         self.reasm.expire(now_ms);
+        self.tcp_tick(now_ms);
     }
 
     /// Sends an `ICMPv6` Router Solicitation on `iface_id` to trigger SLAAC RA.
@@ -178,6 +187,134 @@ impl NetStack {
         let idx = self.icmp.len();
         self.icmp.push(IcmpSocket::new(is_v6));
         idx
+    }
+
+    pub fn open_tcp(&mut self) -> usize {
+        let iss = self.alloc_iss();
+        let idx = self.tcp.len();
+        self.tcp.push(TcpSocket::new(iss));
+        idx
+    }
+
+    fn alloc_iss(&mut self) -> u32 {
+        let iss = self.next_iss;
+        self.next_iss = self.next_iss.wrapping_add(0x0101_0107);
+        iss
+    }
+
+    pub fn tcp_listen(&mut self, id: usize, local_ip: Option<IpAddr>, port: u16) -> Result<(), &'static str> {
+        let port = if port == 0 { self.alloc_ephemeral_port() } else { port };
+        let sock = self.tcp.get_mut(id).ok_or("bad tcp socket")?;
+        sock.local_ip = local_ip;
+        sock.local_port = port;
+        sock.state = TcpState::Listen;
+        Ok(())
+    }
+
+    pub fn tcp_connect(&mut self, id: usize, dst: SocketAddr, now_ms: u64) -> Result<(), &'static str> {
+        let local_port = {
+            let s = self.tcp.get(id).ok_or("bad tcp socket")?;
+            if s.local_port == 0 {
+                self.alloc_ephemeral_port()
+            } else {
+                s.local_port
+            }
+        };
+        let preferred = self.tcp.get(id).and_then(|s| s.local_ip);
+        let src_ip = self.select_source_ip(preferred, dst.ip)?;
+        let seg = {
+            let sock = self.tcp.get_mut(id).ok_or("bad tcp socket")?;
+            sock.local_ip = Some(src_ip);
+            sock.local_port = local_port;
+            sock.remote = Some(dst);
+            sock.state = TcpState::SynSent;
+            let syn_seq = sock.snd_una;
+            sock.snd_nxt = syn_seq.wrapping_add(1);
+            sock.rto_deadline_ms = Some(now_ms.saturating_add(sock.rto_ms));
+            sock.build_segment(TCP_SYN, syn_seq, &[])
+        };
+        if let Some(s) = seg {
+            self.emit_tcp(&s, now_ms);
+        }
+        Ok(())
+    }
+
+    pub fn tcp_accept(&mut self, listener_id: usize) -> Option<usize> {
+        self.tcp.get_mut(listener_id)?.accept_queue.pop_front()
+    }
+
+    pub fn tcp_send(&mut self, id: usize, data: &[u8], now_ms: u64) -> Result<usize, &'static str> {
+        let segs = {
+            let sock = self.tcp.get_mut(id).ok_or("bad tcp socket")?;
+            if !matches!(sock.state, TcpState::Established | TcpState::CloseWait) {
+                return Err("tcp not connected");
+            }
+            sock.tx_buf.extend(data);
+            sock.flush_tx(now_ms)
+        };
+        for seg in segs {
+            self.emit_tcp(&seg, now_ms);
+        }
+        Ok(data.len())
+    }
+
+    pub fn tcp_recv(&mut self, id: usize, out: &mut [u8]) -> Result<usize, &'static str> {
+        let sock = self.tcp.get_mut(id).ok_or("bad tcp socket")?;
+        let take = sock.rx_buf.len().min(out.len());
+        for slot in &mut out[..take] {
+            *slot = sock.rx_buf.pop_front().expect("len checked");
+        }
+        Ok(take)
+    }
+
+    pub fn tcp_close(&mut self, id: usize, now_ms: u64) {
+        let segs = {
+            let Some(sock) = self.tcp.get_mut(id) else { return };
+            match sock.state {
+                TcpState::Listen | TcpState::SynSent => {
+                    sock.state = TcpState::Closed;
+                    Vec::new()
+                }
+                TcpState::Established | TcpState::CloseWait => {
+                    sock.tx_fin_queued = true;
+                    sock.flush_tx(now_ms)
+                }
+                _ => Vec::new(),
+            }
+        };
+        for seg in segs {
+            self.emit_tcp(&seg, now_ms);
+        }
+    }
+
+    pub fn tcp_tick(&mut self, now_ms: u64) {
+        let mut to_send = Vec::new();
+        for sock in &mut self.tcp {
+            if let Some(tw) = sock.time_wait_deadline_ms
+                && now_ms >= tw
+            {
+                sock.state = TcpState::Closed;
+                sock.time_wait_deadline_ms = None;
+                continue;
+            }
+            if let Some(dl) = sock.rto_deadline_ms
+                && now_ms >= dl
+            {
+                sock.cubic.on_timeout();
+                sock.rto_ms = (sock.rto_ms * 2).min(10_000);
+                sock.rto_deadline_ms = Some(now_ms.saturating_add(sock.rto_ms));
+                if let Some(seg) = sock.retransmit_head(now_ms) {
+                    to_send.push(seg);
+                }
+            }
+        }
+        for seg in to_send {
+            self.emit_tcp(&seg, now_ms);
+        }
+    }
+
+    fn emit_tcp(&mut self, seg: &OutSegment, now_ms: u64) {
+        let _ = self.send_ip(seg.src, seg.dst, PROTO_TCP, &seg.payload, now_ms);
     }
 
     /// Sends a UDP datagram from `sock_id` to `dst` (defaults to connected remote).
@@ -514,6 +651,7 @@ impl NetStack {
         match hdr.proto {
             PROTO_ICMP => self.ingest_icmpv4(hdr.src, hdr.dst, &payload, now_ms),
             PROTO_UDP => self.ingest_udp(IpAddr::V4(hdr.src), IpAddr::V4(hdr.dst), &payload),
+            PROTO_TCP => self.ingest_tcp(IpAddr::V4(hdr.src), IpAddr::V4(hdr.dst), &payload, now_ms),
             _ => {}
         }
     }
@@ -528,6 +666,7 @@ impl NetStack {
         match hdr.next_header {
             PROTO_ICMPV6 => self.ingest_icmpv6(iface_id, hdr.src, hdr.dst, payload, now_ms),
             PROTO_UDP => self.ingest_udp(IpAddr::V6(hdr.src), IpAddr::V6(hdr.dst), payload),
+            PROTO_TCP => self.ingest_tcp(IpAddr::V6(hdr.src), IpAddr::V6(hdr.dst), payload, now_ms),
             _ => {}
         }
     }
@@ -670,6 +809,213 @@ impl NetStack {
                     data: data.to_vec(),
                 });
             }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn ingest_tcp(&mut self, src: IpAddr, dst: IpAddr, payload: &[u8], now_ms: u64) {
+        let Some((hdr, data)) = TcpHeader::parse(src, dst, payload) else {
+            return;
+        };
+        let peer = SocketAddr::new(src, hdr.src_port);
+
+        // 1. Exact 4-tuple match on an active socket.
+        let exact = self.tcp.iter().position(|s| {
+            s.state != TcpState::Closed
+                && s.state != TcpState::Listen
+                && s.local_port == hdr.dst_port
+                && s.remote == Some(peer)
+                && s.local_ip.is_none_or(|l| l == dst)
+        });
+
+        let Some(sock_idx) = exact else {
+            if (hdr.flags & TCP_SYN) != 0 && (hdr.flags & TCP_ACK) == 0 {
+                // 2. Match a listening socket and spawn a child socket.
+                let Some(listener_idx) = self.tcp.iter().position(|s| {
+                    s.state == TcpState::Listen
+                        && s.local_port == hdr.dst_port
+                        && s.local_ip.is_none_or(|l| l.is_unspecified() || l == dst)
+                }) else {
+                    return;
+                };
+                let iss = self.alloc_iss();
+                let mut child = TcpSocket::new(iss);
+                child.local_ip = Some(dst);
+                child.local_port = hdr.dst_port;
+                child.remote = Some(peer);
+                child.parent_listener = Some(listener_idx);
+                child.rcv_nxt = hdr.seq.wrapping_add(1);
+                if let Some(mss) = hdr.mss {
+                    child.peer_mss = mss.clamp(536, DEFAULT_MSS);
+                    child.cubic = CubicState::new(child.peer_mss);
+                }
+                if let Some(ws) = hdr.wscale {
+                    child.wscale_enabled = true;
+                    child.snd_wscale = ws;
+                    child.rcv_wscale = OUR_WSCALE;
+                }
+                child.sack_enabled = hdr.sack_permitted;
+                child.snd_wnd = u32::from(hdr.window);
+                child.state = TcpState::SynReceived;
+                child.snd_nxt = iss.wrapping_add(1);
+                child.rto_deadline_ms = Some(now_ms.saturating_add(child.rto_ms));
+                let synack = child.build_segment(TCP_SYN | TCP_ACK, iss, &[]);
+                self.tcp.push(child);
+                if let Some(s) = synack {
+                    self.emit_tcp(&s, now_ms);
+                }
+            }
+            return;
+        };
+
+        let mut to_send = Vec::new();
+        let mut notify_listener = None;
+        {
+            let sock = &mut self.tcp[sock_idx];
+            if (hdr.flags & TCP_RST) != 0 {
+                sock.state = TcpState::Closed;
+                sock.rx_eof = true;
+                sock.rto_deadline_ms = None;
+                return;
+            }
+
+            // Handle SYN-ACK on SynSent.
+            if sock.state == TcpState::SynSent {
+                if (hdr.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && hdr.ack == sock.snd_nxt {
+                    sock.snd_una = hdr.ack;
+                    sock.rcv_nxt = hdr.seq.wrapping_add(1);
+                    if let Some(mss) = hdr.mss {
+                        sock.peer_mss = mss.clamp(536, DEFAULT_MSS);
+                        sock.cubic = CubicState::new(sock.peer_mss);
+                    }
+                    if let Some(ws) = hdr.wscale {
+                        sock.wscale_enabled = true;
+                        sock.snd_wscale = ws;
+                        sock.rcv_wscale = OUR_WSCALE;
+                    }
+                    sock.sack_enabled = hdr.sack_permitted;
+                    sock.snd_wnd = u32::from(hdr.window);
+                    sock.state = TcpState::Established;
+                    sock.rto_deadline_ms = None;
+                    if let Some(ack) = sock.build_segment(TCP_ACK, sock.snd_nxt, &[]) {
+                        to_send.push(ack);
+                    }
+                    to_send.extend(sock.flush_tx(now_ms));
+                }
+                // Drop to send outside borrow.
+            } else {
+                // Update peer window (scaled when window scaling was negotiated).
+                sock.snd_wnd = if sock.wscale_enabled {
+                    u32::from(hdr.window) << sock.snd_wscale
+                } else {
+                    u32::from(hdr.window)
+                };
+
+                // Process ACK.
+                if (hdr.flags & TCP_ACK) != 0 {
+                    if sock.state == TcpState::SynReceived && hdr.ack == sock.snd_nxt {
+                        sock.snd_una = hdr.ack;
+                        sock.state = TcpState::Established;
+                        sock.rto_deadline_ms = None;
+                        notify_listener = sock.parent_listener;
+                    } else if seq_gt(hdr.ack, sock.snd_una) && seq_le(hdr.ack, sock.snd_nxt) {
+                        let newly_acked = hdr.ack.wrapping_sub(sock.snd_una);
+                        sock.snd_una = hdr.ack;
+                        sock.dup_acks = 0;
+
+                        // Drain ACKed bytes from tx_buf (excluding FIN sequence number).
+                        let drain = (newly_acked as usize).min(sock.tx_buf.len());
+                        for _ in 0..drain {
+                            let _ = sock.tx_buf.pop_front();
+                        }
+                        // Prune SACK blocks now below snd_una.
+                        sock.tx_sacked.retain(|&(_, r)| seq_gt(r, sock.snd_una));
+                        // Update RTT (Karn's algorithm) & CUBIC cwnd.
+                        if let Some((sample_seq, sent_ms)) = sock.rtt_sample_seq
+                            && seq_le(sample_seq, hdr.ack)
+                        {
+                            sock.update_rtt(now_ms.saturating_sub(sent_ms));
+                            sock.rtt_sample_seq = None;
+                        }
+                        sock.cubic.on_ack(newly_acked, now_ms);
+
+                        if sock.snd_una == sock.snd_nxt {
+                            sock.rto_deadline_ms = None;
+                            match sock.state {
+                                TcpState::FinWait1 => sock.state = TcpState::FinWait2,
+                                TcpState::Closing => {
+                                    sock.state = TcpState::TimeWait;
+                                    sock.time_wait_deadline_ms = Some(now_ms + 2_000);
+                                }
+                                TcpState::LastAck => sock.state = TcpState::Closed,
+                                _ => {}
+                            }
+                        } else {
+                            sock.rto_deadline_ms = Some(now_ms.saturating_add(sock.rto_ms));
+                        }
+                    } else if hdr.ack == sock.snd_una && seq_lt(sock.snd_una, sock.snd_nxt) && data.is_empty() {
+                        // Duplicate ACK / SACK feedback.
+                        for &(l, r) in &hdr.sack_blocks {
+                            if seq_gt(r, sock.snd_una) && !sock.tx_sacked.contains(&(l, r)) {
+                                sock.tx_sacked.push((l, r));
+                            }
+                        }
+                        sock.dup_acks = sock.dup_acks.saturating_add(1);
+                        if sock.dup_acks == 3 {
+                            sock.cubic.on_loss();
+                            if let Some(seg) = sock.retransmit_head(now_ms) {
+                                to_send.push(seg);
+                            }
+                        }
+                    }
+                }
+
+                // Ingest payload & out-of-order reassembly.
+                let mut need_ack = false;
+                if !data.is_empty()
+                    && matches!(
+                        sock.state,
+                        TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+                    )
+                {
+                    sock.ingest_data(hdr.seq, data);
+                    need_ack = true;
+                }
+
+                // Process FIN when in sequence.
+                #[allow(clippy::cast_possible_truncation)]
+                let fin_seq = hdr.seq.wrapping_add(data.len() as u32);
+                if (hdr.flags & TCP_FIN) != 0 && fin_seq == sock.rcv_nxt {
+                    sock.rcv_nxt = sock.rcv_nxt.wrapping_add(1);
+                    sock.rx_eof = true;
+                    need_ack = true;
+                    match sock.state {
+                        TcpState::Established => sock.state = TcpState::CloseWait,
+                        TcpState::FinWait1 => sock.state = TcpState::Closing,
+                        TcpState::FinWait2 => {
+                            sock.state = TcpState::TimeWait;
+                            sock.time_wait_deadline_ms = Some(now_ms + 2_000);
+                        }
+                        _ => {}
+                    }
+                }
+
+                let tx_segs = sock.flush_tx(now_ms);
+                if !tx_segs.is_empty() {
+                    to_send.extend(tx_segs);
+                } else if need_ack && let Some(ack) = sock.build_segment(TCP_ACK, sock.snd_nxt, &[]) {
+                    to_send.push(ack);
+                }
+            }
+        }
+        if let Some(lidx) = notify_listener
+            && let Some(listener) = self.tcp.get_mut(lidx)
+            && !listener.accept_queue.contains(&sock_idx)
+        {
+            listener.accept_queue.push_back(sock_idx);
+        }
+        for seg in to_send {
+            self.emit_tcp(&seg, now_ms);
         }
     }
 }

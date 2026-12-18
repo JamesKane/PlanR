@@ -15,6 +15,7 @@ pub mod icmp;
 pub mod ip;
 pub mod ndp;
 pub mod stack;
+pub mod tcp;
 pub mod udp;
 
 pub use addr::{IpAddr, IpCidr, Ipv4Addr, Ipv6Addr, MacAddr, SocketAddr};
@@ -173,5 +174,120 @@ mod tests {
             }
         }
         assert_eq!(done.unwrap(), payload);
+    }
+
+    #[test]
+    fn tcp_v4_and_v6_handshake_data_and_clean_close() {
+        let mut srv = NetStack::new();
+        let mut cli = NetStack::new();
+        let is = srv.add_interface("ether0", "/net/ether0", MacAddr([2, 0, 0, 0, 1, 1]), 1500, false);
+        let ic = cli.add_interface("ether0", "/net/ether0", MacAddr([2, 0, 0, 0, 1, 2]), 1500, false);
+        let s4 = Ipv4Addr::new(10, 1, 0, 1);
+        let c4 = Ipv4Addr::new(10, 1, 0, 2);
+        let s6: Ipv6Addr = "fd01::1".parse().unwrap();
+        let c6: Ipv6Addr = "fd01::2".parse().unwrap();
+        srv.add_addr(is, IpCidr::v4(s4, 24));
+        cli.add_addr(ic, IpCidr::v4(c4, 24));
+        srv.add_addr(is, IpCidr::v6(s6, 64));
+        cli.add_addr(ic, IpCidr::v6(c6, 64));
+
+        for (port, dst) in [(8080u16, IpAddr::V4(s4)), (8081u16, IpAddr::V6(s6))] {
+            let lst = srv.open_tcp();
+            srv.tcp_listen(lst, None, port).unwrap();
+            let c = cli.open_tcp();
+            cli.tcp_connect(c, SocketAddr::new(dst, port), 100).unwrap();
+            pump_wire(&mut cli, ic, &mut srv, is, 110);
+
+            assert_eq!(cli.tcp[c].state, tcp::TcpState::Established);
+            assert!(cli.tcp[c].wscale_enabled);
+            assert!(cli.tcp[c].sack_enabled);
+            let accepted = srv.tcp_accept(lst).expect("accepted connection");
+            assert_eq!(srv.tcp[accepted].state, tcp::TcpState::Established);
+
+            cli.tcp_send(c, b"hello modern tcp", 120).unwrap();
+            pump_wire(&mut cli, ic, &mut srv, is, 130);
+            let mut buf = [0u8; 64];
+            let n = srv.tcp_recv(accepted, &mut buf).unwrap();
+            assert_eq!(&buf[..n], b"hello modern tcp");
+
+            srv.tcp_send(accepted, b"ack from server", 140).unwrap();
+            pump_wire(&mut cli, ic, &mut srv, is, 150);
+            let n2 = cli.tcp_recv(c, &mut buf).unwrap();
+            assert_eq!(&buf[..n2], b"ack from server");
+
+            cli.tcp_close(c, 160);
+            pump_wire(&mut cli, ic, &mut srv, is, 170);
+            assert!(srv.tcp[accepted].rx_eof);
+            srv.tcp_close(accepted, 180);
+            pump_wire(&mut cli, ic, &mut srv, is, 190);
+            assert_eq!(srv.tcp[accepted].state, tcp::TcpState::Closed);
+            assert_eq!(cli.tcp[c].state, tcp::TcpState::TimeWait);
+        }
+    }
+
+    #[test]
+    fn tcp_window_scaling_sack_and_cubic_over_lossy_reordering_wire() {
+        let mut srv = NetStack::new();
+        let mut cli = NetStack::new();
+        let is = srv.add_interface("ether0", "/net/ether0", MacAddr([2, 0, 0, 0, 2, 1]), 1500, false);
+        let ic = cli.add_interface("ether0", "/net/ether0", MacAddr([2, 0, 0, 0, 2, 2]), 1500, false);
+        let s4 = Ipv4Addr::new(10, 2, 0, 1);
+        let c4 = Ipv4Addr::new(10, 2, 0, 2);
+        srv.add_addr(is, IpCidr::v4(s4, 24));
+        cli.add_addr(ic, IpCidr::v4(c4, 24));
+
+        let lst = srv.open_tcp();
+        srv.tcp_listen(lst, None, 9999).unwrap();
+        let c = cli.open_tcp();
+        cli.tcp_connect(c, SocketAddr::new(IpAddr::V4(s4), 9999), 0).unwrap();
+        pump_wire(&mut cli, ic, &mut srv, is, 10);
+        let accepted = srv.tcp_accept(lst).unwrap();
+
+        // Send 96 KiB (> 64 KiB to exercise Window Scaling) through a deterministic
+        // lossy + reordering link (~5% drops + adjacent frame swaps).
+        let payload: Vec<u8> = (0..98_304usize)
+            .map(|i| u8::try_from((i * 37) % 251).unwrap())
+            .collect();
+        cli.tcp_send(c, &payload, 20).unwrap();
+
+        let mut received = Vec::with_capacity(payload.len());
+        let mut pkt_counter = 0u64;
+        let mut now_ms = 20u64;
+        let mut scratch = [0u8; 8192];
+
+        for _ in 0..400 {
+            let mut from_cli = cli.take_tx_frames();
+            // Swap pairs of frames to exercise out-of-order reassembly & SACK blocks!
+            if from_cli.len() >= 2 {
+                from_cli.swap(0, 1);
+            }
+            for (_, frame) in from_cli {
+                pkt_counter += 1;
+                // Drop every 19th data packet (~5% loss) to trigger SACK fast-retransmit & CUBIC!
+                if pkt_counter.is_multiple_of(19) && frame.len() > 100 {
+                    continue;
+                }
+                srv.ingest_frame(is, &frame, now_ms);
+            }
+            for (_, frame) in srv.take_tx_frames() {
+                cli.ingest_frame(ic, &frame, now_ms);
+            }
+            loop {
+                let n = srv.tcp_recv(accepted, &mut scratch).unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&scratch[..n]);
+            }
+            if received.len() == payload.len() {
+                break;
+            }
+            now_ms += 50;
+            cli.tick(now_ms);
+            srv.tick(now_ms);
+        }
+
+        assert_eq!(received.len(), payload.len(), "incomplete TCP transfer under loss");
+        assert_eq!(received, payload, "corrupted TCP transfer under loss");
     }
 }
