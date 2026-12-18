@@ -193,6 +193,49 @@ I/O, and `qemu-xhci` USB HID keyboard input.
 shell with the caller's namespace imported; `import` of `/net` works;
 TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
 
+**Slices** (one commit each; amd64 + arm64 in CI):
+1. Entropy & randomness: kernel ChaCha20 CSPRNG (`RDRAND`/`RNDR` + jitter),
+   `virtio-rng` (`#![forbid(unsafe_code)]`), `#c/random`, and `Sys::Getrandom` (Q7).
+2. `lib/sec` core: constant-time helpers, SHA-2/3, BLAKE2/3, HMAC, HKDF,
+   PBKDF2, bitsliced AES-128/256-GCM, ChaCha20-Poly1305; host-tested
+   differentially against OpenSSL + RFC/NIST/Wycheproof vectors (ADR 0004).
+3. `lib/sec` asymmetric & X.509: constant-time `BigUint`, X25519, Ed25519,
+   P-256 (ECDH/ECDSA), RSA-PSS/PKCS1v1.5 verify-only, ASN.1 DER X.509v3
+   parser & PEM decoder; host-tested against OpenSSL.
+4. `virtio-net` (`#![forbid(unsafe_code)]`, multi-queue RX/TX on `virtio-pci`)
+   and kernel `#l` (`devether`), with QEMU detach/rebind stress under traffic.
+5. `lib/net` core (pure `no_std`, host-tested): Ethernet, ARP, NDP/SLAAC,
+   IPv4 + IPv6 (with fragmentation/reassembly & longest-prefix routing),
+   ICMPv4/ICMPv6, and UDPv4/UDPv6.
+6. `lib/net` modern TCP (RFC 9293): Window Scaling (RFC 7323), SACK
+   (RFC 2018), Karn/Jacobson RTO, integer fixed-point CUBIC (RFC 9438);
+   tested on deterministic lossy/reordering virtual wire.
+7. Kernel `#I` (`devip`) exposing `/net/{ipifc,iproute,arp,ndp,tcp,udp,icmp,icmpv6}`,
+   loopback auto-bind, `ipkproc`, and `/lib/namespace` binds.
+8. `libr` user threads/channels (`r::thread` on `rfork(RFPROC|RFMEM)`),
+   `r::dial`/`announce`/`listen`/`accept`, and `lib/ndb` (`ndb(6)` parser &
+   queries).
+9. Core network commands: `ndb/{cs,dns,query}`, `ip/{ipconfig,ping}`
+   (static, DHCPv4, IPv6 SLAAC/DHCPv6), `srv`, and `/rc/bin/9fs`.
+10. TLS 1.3 (`lib/sec::tls` RFC 8446 client/server + PSK), kernel `#a`
+    (`devtls` AEAD record layer), `tlsclient`, `tlssrv`, and `hget`;
+    verified against host OpenSSL `s_server`/`s_client`.
+11. Auth core: [ADR 0012](adr/0012-auth-protocol.md) (`p9r1` X25519 PAKE +
+    AEAD tickets), kernel `#¤` (`devcap` + per-proc `/dev/user`), `lib/auth`,
+    and 9P `Tauth`/`Tattach(afid)` hooks.
+12. Auth servers: `auth/factotum`, `auth/keyfs`, `auth/authsrv`, and
+    `auth/secstore`/`secstored`.
+13. Distributed namespace tools: `exportfs` (multi-threaded 9P exporter),
+    `import`, `srvfs`, and `listen`.
+14. `aan` (Always-Available Network reconnectable stream proxy) and `cpu`
+    (TLS 1.3 + `p9r1` PAKE client & server mounting `/mnt/term`).
+15. Host `drawterm`-equivalent client (`tools/rterm`, host-zone zero-dep
+    Rust sharing `lib/sec`, `lib/9p`, `lib/auth`; text CPU+9P in P5, GUI
+    extended in P6).
+16. P5 exit tests & CI gate (`tls-interop` against host OpenSSL +
+    `net-two-vm` dual-QEMU virtual Ethernet `cpu`/`import /net`/`aan`/
+    `rterm` on amd64 & arm64); update docs.
+
 ## P6: Graphics & interactive
 
 - Framebuffer from GOP, plus `virtio-gpu` (2D first) and `virtio-input`
