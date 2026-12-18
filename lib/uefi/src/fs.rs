@@ -77,6 +77,12 @@ impl File<'_> {
         self.open_mode(path, MODE_READ)
     }
 
+    /// Opens an existing `path` relative to this directory for reading and
+    /// writing (required before calling [`File::delete`]).
+    pub fn open_rw(&self, path: &str) -> Result<File<'_>> {
+        self.open_mode(path, MODE_READ | MODE_WRITE)
+    }
+
     /// Opens the existing file `path` for writing and empties it. Never
     /// creates a file: `NOT_FOUND` if there is none.
     pub fn rewrite(&self, path: &str) -> Result<File<'_>> {
@@ -154,6 +160,15 @@ impl File<'_> {
     pub fn flush(&mut self) -> Result<()> {
         // SAFETY: an open file.
         unsafe { ((*self.ptr()).flush)(self.ptr()) }.to_result()
+    }
+
+    /// Deletes and closes this file on the volume.
+    pub fn delete(self) -> Result<()> {
+        let ptr = self.ptr();
+        // UEFI `Delete` closes the handle; skip `Drop::drop` so we do not double-close.
+        core::mem::forget(self);
+        // SAFETY: `ptr` is a live `EFI_FILE_PROTOCOL`.
+        unsafe { ((*ptr).delete)(ptr) }.to_result()
     }
 
     /// Reads up to `buf.len()` bytes; returns the count (0 at end of file).

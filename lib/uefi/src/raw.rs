@@ -195,7 +195,7 @@ pub struct FileProtocol {
     pub revision: u64,
     pub open: unsafe extern "efiapi" fn(*mut FileProtocol, *mut *mut FileProtocol, *const u16, u64, u64) -> Status,
     pub close: unsafe extern "efiapi" fn(*mut FileProtocol) -> Status,
-    pub delete: Unused,
+    pub delete: unsafe extern "efiapi" fn(*mut FileProtocol) -> Status,
     pub read: unsafe extern "efiapi" fn(*mut FileProtocol, *mut usize, *mut c_void) -> Status,
     pub write: unsafe extern "efiapi" fn(*mut FileProtocol, *mut usize, *const c_void) -> Status,
     pub get_position: Unused,
@@ -266,6 +266,82 @@ pub struct GraphicsOutputModeInformation {
     pub pixels_per_scan_line: u32,
 }
 
+/// `EFI_PXE_BASE_CODE_MTFTP_INFO`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PxeBaseCodeMtftpInfo {
+    pub mcast_ip: [u32; 4],
+    pub cport: u16,
+    pub sport: u16,
+    pub listen_timeout: u16,
+    pub transmit_timeout: u16,
+}
+
+/// `EFI_PXE_BASE_CODE_MODE` (prefix through `pxe_bis_reply`, UEFI 2.10 §24.3.1).
+#[repr(C)]
+#[derive(Debug)]
+pub struct PxeBaseCodeMode {
+    pub started: u8,
+    pub ipv6_available: u8,
+    pub ipv6_supported: u8,
+    pub using_ipv6: u8,
+    pub bis_supported: u8,
+    pub bis_detected: u8,
+    pub auto_arp: u8,
+    pub send_guid: u8,
+    pub dhcp_discover_valid: u8,
+    pub dhcp_ack_received: u8,
+    pub proxy_offer_received: u8,
+    pub pxe_discover_valid: u8,
+    pub pxe_reply_received: u8,
+    pub pxe_bis_reply_received: u8,
+    pub icmp_error_received: u8,
+    pub tftp_error_received: u8,
+    pub make_callbacks: u8,
+    pub ttl: u8,
+    pub tos: u8,
+    // 1 byte implicit padding before 4-byte aligned EFI_IP_ADDRESS (`UINT32 Addr[4]`).
+    pub station_ip: [u32; 4],
+    pub subnet_mask: [u32; 4],
+    pub dhcp_discover: [u8; 1472],
+    pub dhcp_ack: [u8; 1472],
+    pub proxy_offer: [u8; 1472],
+    pub pxe_discover: [u8; 1472],
+    pub pxe_reply: [u8; 1472],
+    pub pxe_bis_reply: [u8; 1472],
+}
+
+/// `EFI_PXE_BASE_CODE_PROTOCOL` (UEFI 2.10 §24.3).
+#[repr(C)]
+#[derive(Debug)]
+pub struct PxeBaseCode {
+    pub revision: u64,
+    pub start: unsafe extern "efiapi" fn(*mut PxeBaseCode, u8) -> Status,
+    pub stop: unsafe extern "efiapi" fn(*mut PxeBaseCode) -> Status,
+    pub dhcp: unsafe extern "efiapi" fn(*mut PxeBaseCode, u8) -> Status,
+    pub discover: Unused,
+    pub mtftp: unsafe extern "efiapi" fn(
+        *mut PxeBaseCode,
+        u32,
+        *mut c_void,
+        u8,
+        *mut u64,
+        *const usize,
+        *const [u32; 4],
+        *const u8,
+        *const PxeBaseCodeMtftpInfo,
+        u8,
+    ) -> Status,
+    pub udp_write: Unused,
+    pub udp_read: Unused,
+    pub set_ip_filter: Unused,
+    pub arp: Unused,
+    pub set_parameters: Unused,
+    pub set_station_ip: Unused,
+    pub set_packets: Unused,
+    pub mode: *const PxeBaseCodeMode,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +375,18 @@ mod tests {
     fn memory_descriptor_layout() {
         assert_eq!(size_of::<MemoryDescriptor>(), 40);
         assert_eq!(offset_of!(MemoryDescriptor, physical_start), 8);
+    }
+
+    #[test]
+    fn pxe_base_code_layout() {
+        assert_eq!(offset_of!(PxeBaseCode, start), 8);
+        assert_eq!(offset_of!(PxeBaseCode, dhcp), 24);
+        assert_eq!(offset_of!(PxeBaseCode, mtftp), 40);
+        assert_eq!(offset_of!(PxeBaseCode, mode), 8 + 12 * P);
+        assert_eq!(offset_of!(PxeBaseCodeMode, station_ip), 20);
+        assert_eq!(offset_of!(PxeBaseCodeMode, subnet_mask), 36);
+        assert_eq!(offset_of!(PxeBaseCodeMode, dhcp_discover), 52);
+        assert_eq!(offset_of!(PxeBaseCodeMode, dhcp_ack), 52 + 1472);
+        assert_eq!(offset_of!(PxeBaseCodeMode, pxe_reply), 52 + 4 * 1472);
     }
 }

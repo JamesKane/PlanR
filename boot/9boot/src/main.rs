@@ -15,6 +15,7 @@ mod bootnext;
 mod handoff;
 mod logring;
 mod memmap;
+mod netboot;
 mod paging;
 mod pool;
 
@@ -29,8 +30,8 @@ use elf::{Elf, Machine};
 use handoff::Handoff;
 use paging::{Native, Perm, Tables};
 use uefi::{
-    Boot, File, GraphicsOutput, Handle, LoadedImage, MemoryType, PixelFormat, ResetType, SimpleFileSystem, Status,
-    SystemTable, guid, raw,
+    Boot, File, GraphicsOutput, Handle, LoadedImage, MemoryType, PixelFormat, PxeBaseCode, ResetType, SimpleFileSystem,
+    Status, SystemTable, guid, raw,
 };
 
 /// Marker lines `cargo xtask test` scans for.
@@ -39,6 +40,7 @@ const ERROR_MARKER: &str = "9boot: error";
 
 const KERNEL_PATH: &str = "planr\\kernel";
 const CONFIG_PATH: &str = "planr\\plan9.ini";
+const NEXTBOOT_PATH: &str = "planr\\nextboot.ini";
 const ARCHIVE_PATH: &str = "planr\\boot.arc";
 const STACK_PAGES: usize = 16;
 /// Extra memory-map entries to allow for, since allocating changes the map.
@@ -119,6 +121,7 @@ struct Prepared {
     exit_test: bool,
 }
 
+#[allow(clippy::too_many_lines)]
 fn prepare(st: &SystemTable<Boot>, image: Handle, st_phys: u64) -> Result<Prepared, Error> {
     let bs = st.boot_services();
     bs.disable_watchdog().ctx("disabling watchdog")?;
@@ -134,31 +137,85 @@ fn prepare(st: &SystemTable<Boot>, image: Handle, st_phys: u64) -> Result<Prepar
         );
     }
 
-    // Files from the boot volume.
+    // Load config, kernel, and archive either from the local ESP (with optional
+    // one-shot nextboot.ini and netboot=tftp://... override) or via pure UEFI PXE.
     let li = bs.handle_protocol::<LoadedImage>(image).ctx("loaded image")?;
-    let fs = bs.handle_protocol::<SimpleFileSystem>(li.device()).ctx("boot volume")?;
-    let root = fs.open_volume().ctx("opening boot volume")?;
-    let config = match read_file(&root, CONFIG_PATH) {
-        Ok(c) => c,
-        Err(Status::NOT_FOUND) => Vec::new(),
-        Err(e) => return Err(Error::Uefi("reading plan9.ini", e)),
-    };
+    let (config, kernel_file, archive_file, log_ring) =
+        if let Ok(fs) = bs.handle_protocol::<SimpleFileSystem>(li.device()) {
+            let root = fs.open_volume().ctx("opening boot volume")?;
+            let local_config = if let Some(next) = read_and_delete_nextboot(st, &root) {
+                next
+            } else {
+                match read_file(&root, CONFIG_PATH) {
+                    Ok(c) => c,
+                    Err(Status::NOT_FOUND) => Vec::new(),
+                    Err(e) => return Err(Error::Uefi("reading plan9.ini", e)),
+                }
+            };
+            // A reset test: read its marker before `setup` saves over it.
+            let reset_test = bootnext::config_is(&local_config, "test", "reset");
+            let pending = if reset_test { bootnext::pending(&root) } else { None };
+            // What the old ring's memory holds, read before `setup` can reuse it.
+            let before = pending.map(|p| (p.ring, bootnext::survey(st, &p)));
+            // Before anything else allocates much: the previous ring is in free
+            // memory until it is reserved.
+            let log_ring = logring::setup(st, &root);
+            if reset_test {
+                reset_test_boot(st, &root, log_ring, before);
+            }
+
+            // Optional ESP-launched TFTP netboot (`netboot=tftp://<ip>[/<prefix>]`),
+            // falling back to local ESP files if TFTP is unreachable.
+            let net_loaded = if let Some(url) = netboot::config_get(&local_config, "netboot")
+                && let Some((server, prefix)) = netboot::parse_tftp_url(url)
+            {
+                match bs.locate_protocol::<PxeBaseCode>() {
+                    Ok(pxe) => match netboot::ensure_dhcp(st, pxe)
+                        .and_then(|()| netboot::load_files(st, pxe, server, prefix, Some(&local_config)))
+                    {
+                        Ok(files) => Some(files),
+                        Err(e) => {
+                            println!(st, "9boot: netboot failed ({e}); falling back to local ESP");
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        println!(st, "9boot: no PXE protocol ({e}); falling back to local ESP");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(net) = net_loaded {
+                (net.config, net.kernel, net.archive, log_ring)
+            } else {
+                // Only now the big reads: their buffers would land on the old ring,
+                // which sits at the top of free RAM.
+                let kernel_file = read_file(&root, KERNEL_PATH).ctx("reading kernel")?;
+                let archive_file = match read_file(&root, ARCHIVE_PATH) {
+                    Ok(f) => Some(f),
+                    Err(Status::NOT_FOUND) => None,
+                    Err(e) => return Err(Error::Uefi("reading boot.arc", e)),
+                };
+                (local_config, kernel_file, archive_file, log_ring)
+            }
+        } else {
+            // Pure UEFI PXE boot (no SimpleFileSystem on the boot device).
+            let pxe = bs
+                .handle_protocol::<PxeBaseCode>(li.device())
+                .or_else(|_| bs.locate_protocol::<PxeBaseCode>())
+                .ctx("boot volume / PXE")?;
+            netboot::ensure_dhcp(st, pxe).ctx("PXE DHCP")?;
+            let server = pxe
+                .server_ipv4()
+                .ok_or(Error::Uefi("PXE server IP", Status::NOT_FOUND))?;
+            let net = netboot::load_files(st, pxe, server, "planr", None).ctx("PXE TFTP")?;
+            (net.config, net.kernel, net.archive, None)
+        };
     let exit_test = bootdebug(&config);
-    // A reset test: read its marker before `setup` saves over it.
-    let reset_test = bootnext::config_is(&config, "test", "reset");
-    let pending = if reset_test { bootnext::pending(&root) } else { None };
-    // What the old ring's memory holds, read before `setup` can reuse it.
-    let before = pending.map(|p| (p.ring, bootnext::survey(st, &p)));
-    // Before anything else allocates much: the previous ring is in free
-    // memory until it is reserved.
-    let log_ring = logring::setup(st, &root);
-    if reset_test {
-        reset_test_boot(st, &root, log_ring, before);
-    }
-    // Only now the big reads: their buffers would land on the old ring,
-    // which sits at the top of free RAM.
-    let kernel_file = read_file(&root, KERNEL_PATH).ctx("reading kernel")?;
-    let archive = load_archive(st, &root)?;
+    let archive = place_archive(st, archive_file.as_deref())?;
 
     let kernel = load_kernel(st, &kernel_file)?;
     let elf = &kernel.elf;
@@ -397,16 +454,12 @@ fn firmware_time(st: &SystemTable<Boot>) -> u64 {
         .unwrap_or(0)
 }
 
-/// Reads the boot archive, if there is one, into pages of its own, which
-/// the kernel keeps.
-fn load_archive(st: &SystemTable<Boot>, root: &File<'_>) -> Result<Slice<u8>, Error> {
-    let file = match read_file(root, ARCHIVE_PATH) {
-        Ok(f) => f,
-        Err(Status::NOT_FOUND) => {
-            println!(st, "9boot: no boot archive");
-            return Ok(Slice::empty());
-        }
-        Err(e) => return Err(Error::Uefi("reading boot.arc", e)),
+/// Copies the boot archive bytes (from ESP or TFTP) into loader-data pages
+/// that the kernel keeps.
+fn place_archive(st: &SystemTable<Boot>, file: Option<&[u8]>) -> Result<Slice<u8>, Error> {
+    let Some(file) = file else {
+        println!(st, "9boot: no boot archive");
+        return Ok(Slice::empty());
     };
     let pages = file.len().div_ceil(PAGE_BYTES).max(1);
     let phys = st
@@ -417,6 +470,22 @@ fn load_archive(st: &SystemTable<Boot>, root: &File<'_>) -> Result<Slice<u8>, Er
     unsafe { core::ptr::copy_nonoverlapping(file.as_ptr(), phys as *mut u8, file.len()) };
     println!(st, "9boot: boot archive, {} KiB", file.len().div_ceil(1024));
     Ok(Slice::new(phys_to_virt(phys) as *const u8, file.len()))
+}
+
+/// Reads and immediately deletes `\planr\nextboot.ini` if present, providing a
+/// crash-safe one-shot config override.
+fn read_and_delete_nextboot(st: &SystemTable<Boot>, root: &File<'_>) -> Option<Vec<u8>> {
+    let mut f = root.open_rw(NEXTBOOT_PATH).ok()?;
+    let len = usize::try_from(f.size().ok()?).ok()?;
+    let mut buf = vec![0u8; len];
+    if f.read_exact(&mut buf).is_err() {
+        return None;
+    }
+    match f.delete() {
+        Ok(()) => println!(st, "9boot: using one-shot \\{NEXTBOOT_PATH} (deleted)"),
+        Err(e) => println!(st, "9boot: using \\{NEXTBOOT_PATH} (delete failed: {e})"),
+    }
+    Some(buf)
 }
 
 pub(crate) fn read_file(root: &File<'_>, path: &str) -> uefi::Result<Vec<u8>> {

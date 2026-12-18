@@ -15,6 +15,7 @@ mod console;
 mod fs;
 mod gop;
 mod memory;
+mod pxe;
 
 use core::ffi::c_void;
 use core::fmt;
@@ -25,6 +26,7 @@ pub use console::Console;
 pub use fs::{File, LoadedImage, SimpleFileSystem};
 pub use gop::{GraphicsOutput, ModeInfo, PixelFormat};
 pub use memory::{MapKey, MemoryAttribute, MemoryDescriptor, MemoryMap, MemoryType};
+pub use pxe::PxeBaseCode;
 
 /// An opaque firmware handle.
 #[repr(transparent)]
