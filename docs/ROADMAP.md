@@ -202,7 +202,7 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
 3. ✅ `lib/sec` asymmetric & X.509: constant-time `BigUint`, X25519, Ed25519,
    P-256 (ECDH/ECDSA), RSA-PSS/PKCS1v1.5 verify-only, ASN.1 DER X.509v3
    parser & PEM decoder; host-tested against OpenSSL.
-4. `virtio-net` (`#![forbid(unsafe_code)]`, multi-queue RX/TX on `virtio-pci`)
+4. ✅ `virtio-net` (`#![forbid(unsafe_code)]`, multi-queue RX/TX on `virtio-pci`)
    and kernel `#l` (`devether`), with QEMU detach/rebind stress under traffic.
 5. `lib/net` core (pure `no_std`, host-tested): Ethernet, ARP, NDP/SLAAC,
    IPv4 + IPv6 (with fragmentation/reassembly & longest-prefix routing),

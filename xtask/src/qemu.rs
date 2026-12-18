@@ -55,6 +55,8 @@ pub(crate) struct Machine {
     pub(crate) ahci: bool,
     /// Attach a `qemu-xhci` host controller with a `usb-kbd` HID keyboard.
     pub(crate) xhci: bool,
+    /// Attach a `virtio-net-pci` NIC on a restricted QEMU user netdev.
+    pub(crate) net: bool,
 }
 
 fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Command, String> {
@@ -114,6 +116,10 @@ fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Comm
         c.args(["-device", "qemu-xhci,id=xhci0"]);
         c.args(["-device", "usb-kbd,bus=xhci0.0"]);
     }
+    if m.net {
+        c.args(["-netdev", "user,id=net0,restrict=on"]);
+        c.args(["-device", "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56"]);
+    }
     if !m.reboot {
         c.arg("-no-reboot");
     }
@@ -127,6 +133,7 @@ pub(crate) fn run_interactive(arch: Arch, img: &Path, gui: bool) -> Result<(), S
         nvme: false,
         ahci: false,
         xhci: false,
+        net: true,
     };
     let mut c = command(arch, &arch.profiles()[0], img, m)?;
     // mon:stdio multiplexes the monitor onto the console: Ctrl-A X quits.

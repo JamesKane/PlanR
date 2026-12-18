@@ -5,7 +5,7 @@
 //! `cargo xtask test` reads the console.
 
 use crate::arch;
-use crate::drivers::{ahci, nvme, virtio_blk, virtio_rng, xhci};
+use crate::drivers::{ahci, nvme, virtio_blk, virtio_net, virtio_rng, xhci};
 use crate::port::{
     acpi, chan, clock, console, cpu, devmgr, dma, exec, heap, intr, mm, mmu, pci, proc, qlock, syscall, trap, uaccess,
 };
@@ -112,6 +112,10 @@ const TESTS: &[(&str, TestFn)] = &[
     (
         "rng: virtio-rng seeds CSPRNG and survives reset",
         virtio_rng::ktests::virtio_rng_seeds_and_resets,
+    ),
+    (
+        "net: virtio-net exchanges ARP and survives reset",
+        virtio_net::ktests::virtio_net_arp_and_reset,
     ),
     ("exec: programs' memory is freed", exec::ktests::memory_freed),
     ("heap: collections allocate", heap::ktests::collections_work),

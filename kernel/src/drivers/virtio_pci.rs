@@ -52,6 +52,7 @@ pub(crate) const VRING_DESC_F_WRITE: u16 = 2;
 /// - `0x1000`: used ring (`6 + 8 * size` bytes, 4 KiB aligned)
 pub(crate) struct Virtqueue {
     mem: DmaBuf,
+    qidx: u16,
     size: u16,
     avail_idx: u16,
     last_used: u16,
@@ -63,18 +64,23 @@ const USED_OFF: usize = 0x1000;
 const VRING_AVAIL_F_NO_INTERRUPT: u16 = 1;
 
 impl Virtqueue {
-    fn alloc(owner: DeviceId, size: u16, notify_off: usize) -> Result<Self> {
+    fn alloc(owner: DeviceId, qidx: u16, size: u16, notify_off: usize) -> Result<Self> {
         let mut mem = DmaBuf::alloc(Some(owner), 8192)?;
         // Suppress legacy INTx while polling so shared PCI INTx lines stay idle.
         mem.as_mut_slice()[AVAIL_OFF..AVAIL_OFF + 2].copy_from_slice(&VRING_AVAIL_F_NO_INTERRUPT.to_le_bytes());
         mem.sync_for_device();
         Ok(Self {
             mem,
+            qidx,
             size,
             avail_idx: 0,
             last_used: 0,
             notify_off,
         })
+    }
+
+    pub(crate) fn size(&self) -> u16 {
+        self.size
     }
 
     fn desc_phys(&self) -> u64 {
@@ -134,7 +140,7 @@ impl Virtqueue {
 
         fence(Ordering::SeqCst);
         notify
-            .write16(self.notify_off, 0)
+            .write16(self.notify_off, self.qidx)
             .map_err(|_| "virtio notify write failed")?;
 
         let want = self.last_used.wrapping_add(1);
@@ -147,6 +153,43 @@ impl Virtqueue {
         }
         Err("virtio request timed out".into())
     }
+
+    /// Posts a single device-writable RX descriptor `desc_idx` into the
+    /// available ring and rings the queue doorbell without blocking.
+    pub(crate) fn push_rx_buf(&mut self, notify: &KernelMmio, desc_idx: u16, phys: u64, len: u32) -> Result<()> {
+        if desc_idx >= self.size {
+            return Err("virtio rx descriptor out of bounds".into());
+        }
+        self.write_desc(desc_idx, phys, len, VRING_DESC_F_WRITE, 0);
+        let slot = usize::from(self.avail_idx % self.size);
+        let ring_off = AVAIL_OFF + 4 + slot * 2;
+        self.mem.as_mut_slice()[ring_off..ring_off + 2].copy_from_slice(&desc_idx.to_le_bytes());
+        self.mem.sync_for_device();
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.mem.as_mut_slice()[AVAIL_OFF + 2..AVAIL_OFF + 4].copy_from_slice(&self.avail_idx.to_le_bytes());
+        self.mem.sync_for_device();
+        fence(Ordering::SeqCst);
+        notify
+            .write16(self.notify_off, self.qidx)
+            .map_err(|_| "virtio rx notify failed")?;
+        Ok(())
+    }
+
+    /// Pops one completed `(desc_idx, written_len)` entry from the used ring,
+    /// if available.
+    pub(crate) fn poll_used(&mut self) -> Option<(u16, u32)> {
+        if self.used_idx() == self.last_used {
+            return None;
+        }
+        let slot = usize::from(self.last_used % self.size);
+        let entry_off = USED_OFF + 4 + slot * 8;
+        let s = self.mem.as_slice();
+        let id = u32::from_le_bytes([s[entry_off], s[entry_off + 1], s[entry_off + 2], s[entry_off + 3]]);
+        let len = u32::from_le_bytes([s[entry_off + 4], s[entry_off + 5], s[entry_off + 6], s[entry_off + 7]]);
+        self.last_used = self.last_used.wrapping_add(1);
+        #[allow(clippy::cast_possible_truncation)]
+        Some((id as u16, len))
+    }
 }
 
 /// Mapped modern Virtio 1.x PCI device.
@@ -156,6 +199,7 @@ pub(crate) struct VirtioPci {
     notify_mult: u32,
     isr: Option<KernelMmio>,
     device_cfg: Option<KernelMmio>,
+    features_lo: u32,
 }
 
 impl VirtioPci {
@@ -225,10 +269,9 @@ impl VirtioPci {
             return Err("virtio device does not support VIRTIO_F_VERSION_1".into());
         }
 
+        let negotiated_lo = dev_lo & driver_features_lo;
         common.write32(COMMON_GFSELECT, 0).map_err(|_| "virtio gf0")?;
-        common
-            .write32(COMMON_GF, dev_lo & driver_features_lo)
-            .map_err(|_| "virtio gf0")?;
+        common.write32(COMMON_GF, negotiated_lo).map_err(|_| "virtio gf0")?;
         common.write32(COMMON_GFSELECT, 1).map_err(|_| "virtio gf1")?;
         common
             .write32(COMMON_GF, VIRTIO_F_VERSION_1_HI)
@@ -248,7 +291,12 @@ impl VirtioPci {
             notify_mult,
             isr,
             device_cfg,
+            features_lo: negotiated_lo,
         })
+    }
+
+    pub(crate) fn features_lo(&self) -> u32 {
+        self.features_lo
     }
 
     pub(crate) fn device_cfg(&self) -> Option<&KernelMmio> {
@@ -272,7 +320,7 @@ impl VirtioPci {
         let q_notify_off = self.common.read16(COMMON_Q_NOTIFY_OFF).map_err(|_| "virtio qnoff")?;
         let notify_byte_off = (u32::from(q_notify_off) * self.notify_mult) as usize;
 
-        let vq = Virtqueue::alloc(owner, size, notify_byte_off)?;
+        let vq = Virtqueue::alloc(owner, qidx, size, notify_byte_off)?;
         self.common.write16(COMMON_Q_SIZE, size).map_err(|_| "virtio qsize")?;
         #[allow(clippy::cast_possible_truncation)]
         {

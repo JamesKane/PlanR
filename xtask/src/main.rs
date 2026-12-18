@@ -401,6 +401,7 @@ const FOUR_CPUS: qemu::Machine = qemu::Machine {
     nvme: false,
     ahci: false,
     xhci: false,
+    net: false,
 };
 
 const FOUR_CPUS_STORAGE: qemu::Machine = qemu::Machine {
@@ -409,6 +410,7 @@ const FOUR_CPUS_STORAGE: qemu::Machine = qemu::Machine {
     nvme: true,
     ahci: true,
     xhci: true,
+    net: true,
 };
 
 /// What the kernel prints when init, having run every test program,
@@ -515,6 +517,7 @@ const BOOT_TESTS: &[BootTest] = &[
             "sd: ahci read, write, flush, and reset: ok",
             "usb: xhci enumerates HID keyboard: ok",
             "rng: virtio-rng seeds CSPRNG and survives reset: ok",
+            "net: virtio-net exchanges ARP and survives reset: ok",
         ]),
         every_profile: true,
         only: None,
@@ -557,6 +560,7 @@ const BOOT_TESTS: &[BootTest] = &[
             nvme: false,
             ahci: false,
             xhci: false,
+            net: false,
         },
         input: &[],
     },
@@ -632,6 +636,7 @@ const BOOT_TESTS: &[BootTest] = &[
             nvme: false,
             ahci: false,
             xhci: false,
+            net: false,
         },
         input: &[],
     },
@@ -664,6 +669,7 @@ const BOOT_TESTS: &[BootTest] = &[
             nvme: false,
             ahci: false,
             xhci: false,
+            net: false,
         },
         input: &[],
     },

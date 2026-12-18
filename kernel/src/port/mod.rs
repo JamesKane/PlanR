@@ -11,6 +11,7 @@ pub(crate) mod devarch;
 pub(crate) mod devcons;
 pub(crate) mod devdup;
 pub(crate) mod devenv;
+pub(crate) mod devether;
 pub(crate) mod devmgr;
 pub(crate) mod devmnt;
 pub(crate) mod devpipe;
