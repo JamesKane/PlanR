@@ -187,13 +187,15 @@ impl<B: BlockIo> GefsStore<B> {
         io.read_block(0, &mut sb0_raw)?;
         io.read_block(sb1_addr, &mut sb1_raw)?;
 
-        // Try the newest superblock that parses first, then the other one: a
-        // torn write can leave one copy readable but its arenas unusable.
-        let mut candidates: Vec<Superblock> = [&sb0_raw, &sb1_raw]
+        // The primary goes first: a sync writes it before the backup, so the
+        // backup is never newer. Trusting the higher `qgen` instead would let
+        // a stale backup (left at the end of a partition larger than the image
+        // flashed onto it) override a freshly written volume. The backup is
+        // the fallback when the primary or its arenas are damaged.
+        let candidates: Vec<Superblock> = [&sb0_raw, &sb1_raw]
             .into_iter()
             .filter_map(|raw| Superblock::unpack(raw).ok())
             .collect();
-        candidates.sort_by_key(|c| core::cmp::Reverse(c.qgen));
         let mut loaded = None;
         let mut last_err = GefsError::Corrupt(String::from("no valid superblock"));
         for cand in candidates {

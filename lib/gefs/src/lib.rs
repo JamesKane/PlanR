@@ -408,6 +408,29 @@ mod tests {
         assert_eq!(fs.store.gc().unwrap(), 0);
     }
 
+    /// A stale backup superblock with a higher `qgen` (left over at the end of
+    /// a partition when a smaller image was flashed over an older volume) must
+    /// not win over the primary.
+    #[test]
+    fn stale_backup_superblock_does_not_override_the_primary() {
+        let mut old = GefsStore::ream(MemBlockIo::new(8 * 1024 * 1024), "eve").unwrap();
+        for _ in 0..10 {
+            old.sync().unwrap();
+        }
+        let old_sb1 = old.sb1_addr;
+        let mut stale = [0u8; BLKSZ];
+        old.io.read_block(old_sb1, &mut stale).unwrap();
+
+        let fresh = GefsStore::ream(MemBlockIo::new(8 * 1024 * 1024), "eve").unwrap();
+        let mut img = fresh.io;
+        assert!(img.write_block(old_sb1, &stale).is_ok());
+        let mut loaded = GefsStore::load(img).unwrap();
+        assert_eq!(loaded.sb.qgen, 1, "loaded the stale backup instead of the primary");
+        // The first sync rewrites the backup, and the volume checks clean.
+        loaded.sync().unwrap();
+        loaded.check().unwrap();
+    }
+
     #[test]
     fn deterministic_fuzz_upsert_delete_sync_check() {
         let mem = MemBlockIo::new(16 * 1024 * 1024);
