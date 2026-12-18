@@ -89,6 +89,16 @@ fn checkusb {
 		status=''
 }
 check /dev/usb checkusb
+fn checkinput {
+	if(! test -e /dev/mouse || ! test -e /dev/kbd)
+		exit missing
+	echo 'A 120 240 1' >/dev/mousein
+	got=`{cat /dev/mousein}
+	if(! ~ $got(1) m || ! ~ $got(2) 120 || ! ~ $got(3) 240 || ! ~ $got(4) 1)
+		exit mousein
+	echo 'A 120 240 0' >/dev/mousein
+}
+check '#m+#c/kbd' checkinput
 check /net eval 'test -e /net/ipifc/0/status && test -e /net/tcp/clone && grep -s 127.0.0.1 /net/ipifc/0/status'
 fn checknetcmds {
 	if(! ~ `{ndb/query sys localhost ip} 127.0.0.1)

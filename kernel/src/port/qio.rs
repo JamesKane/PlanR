@@ -205,6 +205,20 @@ impl Queue {
         Ok(true)
     }
 
+    /// Non-blocking enqueue for interrupt/event producers: drops if closed or full.
+    pub(crate) fn bwrite_nonblock(&self, b: Block) {
+        let n = b.len();
+        {
+            let mut st = self.st.lock();
+            if st.closed || st.len + n > st.limit {
+                return;
+            }
+            st.len += n;
+            st.blocks.push_back(b);
+        }
+        self.rr.wakeup();
+    }
+
     /// Writes `buf`, a block at a time; a message queue takes only the
     /// first block's worth. A note ends it early, with the count queued.
     pub(crate) fn write(&self, s: &Sleepable, buf: &[u8]) -> Result<usize> {

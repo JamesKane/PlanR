@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use abi::{DMDIR, OpenMode, QTDIR, QTFILE, Qid};
 
@@ -35,6 +35,8 @@ const FILES: &[(&str, u64, u64, u32)] = &[
     ("cons", 1, 0, 0o660),
     ("consctl", 11, 0, 0o220),
     ("drivers", 2, 0, 0o444),
+    ("kbd", 15, 0, 0o444),
+    ("kbdin", 16, 0, 0o220),
     ("kbin", 13, 0, 0o220),
     ("null", 3, 0, 0o666),
     ("osversion", 4, 0, 0o444),
@@ -61,6 +63,8 @@ const QCONSCTL: u64 = 11;
 const QREBOOT: u64 = 12;
 const QKBIN: u64 = 13;
 const QRANDOM: u64 = 14;
+const QKBD: u64 = 15;
+const QKBDIN: u64 = 16;
 
 /// The longest `sysname` buffer in 9front (`devcons.c`: `char tmp[256]`).
 const SYSNAME_MAX: usize = 256;
@@ -168,6 +172,9 @@ impl Dev for Cons {
         if c.qid.path == QCONSCTL {
             KBD.lock().ctl += 1;
         }
+        if c.qid.path == QKBD {
+            KBD_READERS.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(c)
     }
 
@@ -179,12 +186,19 @@ impl Dev for Cons {
                 k.raw = false;
             }
         }
+        if c.qid.path == QKBD {
+            KBD_READERS.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn read(&self, c: &Chan, buf: &mut [u8], offset: u64) -> Result<usize> {
         match c.qid.path {
             QDIR => dev::dirread_gen(c, buf, offset, &dirgen),
             QCONS => read_cons(buf),
+            QKBD => {
+                let s = proc::sleepable().ok_or(EPERM)?;
+                KBD_QUEUE.read(&s, buf)
+            }
             QNULL => Ok(0),
             QZERO => {
                 buf.fill(0);
@@ -209,17 +223,11 @@ impl Dev for Cons {
                 Ok(buf.len())
             }
             QKBIN => {
-                {
-                    let mut raw = RAW.lock();
-                    for &b in buf {
-                        if raw.len < RAW_MAX {
-                            let idx = (raw.start + raw.len) % RAW_MAX;
-                            raw.buf[idx] = b;
-                            raw.len += 1;
-                        }
-                    }
-                }
-                RAW_READY.wakeup();
+                push_raw_bytes(buf);
+                Ok(buf.len())
+            }
+            QKBDIN => {
+                inject_kbd_event(buf);
                 Ok(buf.len())
             }
             QNULL => Ok(buf.len()),
@@ -302,6 +310,43 @@ static INPUT: Queue = Queue::new(INPUT_MAX, false);
 const INPUT_MAX: usize = 64 * 1024;
 /// The longest line: it is sent as it is once this long, as Plan 9 does.
 const LINE_MAX: usize = 1024;
+
+/// 9front-style `/dev/kbd` rune-event queue (`c<utf8>\0`, `k<held>\0`, `K<rel>\0`).
+static KBD_QUEUE: Queue = Queue::new(16 * 1024, false);
+static KBD_READERS: AtomicUsize = AtomicUsize::new(0);
+
+fn push_raw_bytes(buf: &[u8]) {
+    {
+        let mut raw = RAW.lock();
+        for &b in buf {
+            if raw.len < RAW_MAX {
+                let idx = (raw.start + raw.len) % RAW_MAX;
+                raw.buf[idx] = b;
+                raw.len += 1;
+            }
+        }
+    }
+    RAW_READY.wakeup();
+}
+
+/// Injects a 9front-format `/dev/kbd` event (`c<utf8>\0`, `k...\0`, `K...\0`).
+/// When a graphical server holds `/dev/kbd` open, events go straight there;
+/// otherwise printable `c<utf8>` bytes fall back to `/dev/cons`.
+pub(crate) fn inject_kbd_event(msg: &[u8]) {
+    if msg.is_empty() {
+        return;
+    }
+    if KBD_READERS.load(Ordering::Acquire) > 0 {
+        if KBD_QUEUE.len() < 16 * 1024 {
+            KBD_QUEUE.bwrite_nonblock(Block::new(msg.to_vec()));
+        }
+    } else if msg[0] == b'c' {
+        let end = msg[1..].iter().position(|&b| b == 0).map_or(msg.len(), |i| i + 1);
+        if end > 1 {
+            push_raw_bytes(&msg[1..end]);
+        }
+    }
+}
 
 static HAVE_INPUT: AtomicBool = AtomicBool::new(false);
 

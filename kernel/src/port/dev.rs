@@ -20,8 +20,8 @@ use abi::{Access, DMMOUNT, Dir, OpenFlags, OpenMode, QTMOUNT, Qid};
 use crate::port::chan::{Chan, Walkqid};
 use crate::port::error::{ENONEXIST, ENOTDIR, EPERM, ESHORT, Result};
 use crate::port::{
-    devarch, devcap, devcons, devdup, devenv, devether, devip, devmnt, devpipe, devpnp, devproc, devroot, devrtc,
-    devsd, devsrv, devtls, devusb,
+    devarch, devcap, devcons, devdup, devenv, devether, devip, devmnt, devmouse, devpipe, devpnp, devproc, devroot,
+    devrtc, devsd, devsrv, devtls, devusb,
 };
 
 /// The host owner, who owns everything until there are other users.
@@ -71,7 +71,7 @@ pub(crate) trait Dev: Sync {
 }
 
 /// Every device, in the order `#c/drivers` lists them.
-pub(crate) fn all() -> [&'static dyn Dev; 17] {
+pub(crate) fn all() -> [&'static dyn Dev; 18] {
     [
         &devroot::ROOT,
         &devcons::CONS,
@@ -90,6 +90,7 @@ pub(crate) fn all() -> [&'static dyn Dev; 17] {
         &devip::IP,
         &devtls::TLS,
         &devcap::CAP,
+        &devmouse::MOUSE_DEV,
     ]
 }
 

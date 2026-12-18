@@ -137,6 +137,7 @@ extern "C" fn boot_main(info: usize) -> ! {
     devmgr::init(arch::NAME, cons_kind);
     drivers::virtio_blk::register();
     drivers::virtio_gpu::register();
+    drivers::virtio_input::register();
     drivers::virtio_net::register();
     drivers::virtio_rng::register();
     drivers::nvme::register();
@@ -146,9 +147,11 @@ extern "C" fn boot_main(info: usize) -> ! {
     pci::init(acpi.as_ref().ok());
     devmgr::probe_all();
     port::devip::init();
+    port::devmouse::init();
     if interrupts.is_ok() {
         devcons::start_input();
         port::devip::start_kproc();
+        drivers::virtio_input::start_kproc();
     }
 
     match config.test_mode() {

@@ -16,6 +16,7 @@ pub(crate) mod devether;
 pub(crate) mod devip;
 pub(crate) mod devmgr;
 pub(crate) mod devmnt;
+pub(crate) mod devmouse;
 pub(crate) mod devpipe;
 pub(crate) mod devpnp;
 pub(crate) mod devproc;

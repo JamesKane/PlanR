@@ -5,7 +5,7 @@
 //! `cargo xtask test` reads the console.
 
 use crate::arch;
-use crate::drivers::{ahci, nvme, virtio_blk, virtio_gpu, virtio_net, virtio_rng, xhci};
+use crate::drivers::{ahci, nvme, virtio_blk, virtio_gpu, virtio_input, virtio_net, virtio_rng, xhci};
 use crate::port::{
     acpi, chan, clock, console, cpu, devip, devmgr, display, dma, exec, heap, intr, mm, mmu, pci, proc, qlock, syscall,
     trap, uaccess,
@@ -129,6 +129,10 @@ const TESTS: &[(&str, TestFn)] = &[
     (
         "gpu: virtio-gpu scanout and reset rebind",
         virtio_gpu::ktests::virtio_gpu_scanout_and_rebind,
+    ),
+    (
+        "input: virtio-input enumerated and survives reset",
+        virtio_input::ktests::virtio_input_enumerated_and_rebind,
     ),
     ("exec: programs' memory is freed", exec::ktests::memory_freed),
     ("heap: collections allocate", heap::ktests::collections_work),

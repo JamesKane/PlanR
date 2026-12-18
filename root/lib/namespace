@@ -14,6 +14,7 @@ bind -c #s /srv
 bind -b #P /dev
 bind -a #S /dev
 bind -a #u /dev
+bind -a #m /dev
 bind -a #l /net
 bind -a #I /net
 

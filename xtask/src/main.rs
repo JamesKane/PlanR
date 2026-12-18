@@ -444,7 +444,7 @@ const FOUR_CPUS_STORAGE: qemu::Machine = qemu::Machine {
     xhci: true,
     net: true,
     gpu: true,
-    input: false,
+    input: true,
 };
 
 /// What the kernel prints when init, having run every test program,
@@ -555,6 +555,7 @@ const BOOT_TESTS: &[BootTest] = &[
             "ip: loopback TCPv4/TCPv6 and UDPv4/UDPv6 end-to-end: ok",
             "display: active backend renders scanout: ok",
             "gpu: virtio-gpu scanout and reset rebind: ok",
+            "input: virtio-input enumerated and survives reset: ok",
         ]),
         every_profile: true,
         only: None,
