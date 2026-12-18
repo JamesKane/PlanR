@@ -1656,6 +1656,10 @@ passes on both architectures; none of it has run on the boards yet.
 - **`disk/gpt -w`** refuses to replace a partition table Plan R did not make
   unless given `-f` (the kernel's read-only rule for foreign disks still
   applies on top).
+- **Superblock fallback and a syncer.** `GefsStore::load` tries the newest
+  superblock first and falls back to the other if its arenas will not replay.
+  `gefs -s boot` starts a process that writes `sync` to `adm/ctl` every 30 s
+  (only for the root, since it is a client of the server).
 - **acme `Put`** overwrites in place and then sets the length, and reports
   failures in `+Errors`.
 - **Storage drivers.** NVMe and virtio no longer desynchronise after a timeout:
@@ -1665,7 +1669,9 @@ passes on both architectures; none of it has run on the boards yet.
   controller, and skips 4Kn drives with a message.
 
 Not done from group A: the on-disk log tail is still rewritten in place (a
-torn write can damage committed history); gefs has no repair tool; the 512-byte
+torn write can damage committed history, and the superblock fallback only
+helps if the older log still replays); gefs has no repair tool; snapshot trees (and the tree a snapshot was cloned
+from) still never reclaim blocks; nothing has run on the boards; the 512-byte
 sector assumption remains in FAT, GPT and AHCI.
 
 ## Open caveats

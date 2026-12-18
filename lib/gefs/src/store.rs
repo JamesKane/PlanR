@@ -187,12 +187,38 @@ impl<B: BlockIo> GefsStore<B> {
         io.read_block(0, &mut sb0_raw)?;
         io.read_block(sb1_addr, &mut sb1_raw)?;
 
-        let sb = Superblock::unpack(&sb0_raw).or_else(|_| Superblock::unpack(&sb1_raw))?;
-
-        let mut arenas = Vec::with_capacity(sb.arenabp.len());
-        for &abp in &sb.arenabp {
-            arenas.push(Arena::load(&mut io, abp, sb.qgen)?);
+        // Try the newest superblock that parses first, then the other one: a
+        // torn write can leave one copy readable but its arenas unusable.
+        let mut candidates: Vec<Superblock> = [&sb0_raw, &sb1_raw]
+            .into_iter()
+            .filter_map(|raw| Superblock::unpack(raw).ok())
+            .collect();
+        candidates.sort_by_key(|c| core::cmp::Reverse(c.qgen));
+        let mut loaded = None;
+        let mut last_err = GefsError::Corrupt(String::from("no valid superblock"));
+        for cand in candidates {
+            let mut arenas = Vec::with_capacity(cand.arenabp.len());
+            let mut failed = None;
+            for &abp in &cand.arenabp {
+                match Arena::load(&mut io, abp, cand.qgen) {
+                    Ok(a) => arenas.push(a),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            match failed {
+                None => {
+                    loaded = Some((cand, arenas));
+                    break;
+                }
+                Some(e) => last_err = e,
+            }
         }
+        let Some((sb, arenas)) = loaded else {
+            return Err(last_err);
+        };
 
         let snap_tree = TreeMeta {
             nref: 0,

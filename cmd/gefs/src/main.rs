@@ -224,6 +224,60 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     serve_store(dev_fd, store, mtpt, srvname)
 }
 
+/// How often the background syncer commits whatever is still unwritten.
+const SYNC_INTERVAL_MS: u64 = 30_000;
+
+/// Starts a process that writes `sync` to the file system's `adm/ctl` every
+/// [`SYNC_INTERVAL_MS`], so data written to a long-open file reaches the disk
+/// without waiting for a clunk. It is a client like any other: it mounts the
+/// posted pipe in a namespace of its own, and ends when the server does.
+fn spawn_syncer(srv_path: &str, server_end: r::Fd) {
+    let Ok(srv_c) = r::cstr(srv_path.as_bytes()) else {
+        return;
+    };
+    match r::rfork(F::PROC | F::NAMEG | F::FDG | F::NOTEG) {
+        Ok(0) => {}
+        _ => return,
+    }
+    let _ = r::close(server_end);
+    let mut ctl: Option<r::Fd> = None;
+    loop {
+        let _ = r::sleep(SYNC_INTERVAL_MS);
+        if ctl.is_none() {
+            let Ok(sfd) = r::open(
+                &srv_c,
+                OpenMode {
+                    access: Access::ReadWrite,
+                    flags: OpenFlags::empty(),
+                },
+            ) else {
+                continue;
+            };
+            // `/n` is made by the image; the namespace is private, so what
+            // this shadows is invisible to everyone else.
+            let mounted = r::mount(sfd, None, c"/n", BindFlags::empty(), c"adm").is_ok();
+            let _ = r::close(sfd);
+            if !mounted {
+                continue;
+            }
+            ctl = r::open(
+                c"/n/ctl",
+                OpenMode {
+                    access: Access::Write,
+                    flags: OpenFlags::empty(),
+                },
+            )
+            .ok();
+        }
+        if let Some(fd) = ctl
+            && r::write(fd, b"sync").is_err()
+        {
+            // The server went away, or the mount did: stop.
+            r::exits(None);
+        }
+    }
+}
+
 fn serve_store(
     dev_fd: r::Fd,
     store: GefsStore<FdBlockIo>,
@@ -263,6 +317,11 @@ fn serve_store(
         let fd_txt = format!("{}", pipe[0]);
         let _ = r::write(sfd, fd_txt.as_bytes());
         let _ = r::close(sfd);
+        // Only the root is never unmounted: the syncer is a client of the
+        // server and would keep a scratch gefs alive after its last unmount.
+        if name == "boot" {
+            spawn_syncer(&srv_path, pipe[0]);
+        }
     }
     if let Some(dir) = mtpt {
         let dir_c = r::cstr(dir.as_bytes()).map_err(|_| "bad mountpoint")?;
