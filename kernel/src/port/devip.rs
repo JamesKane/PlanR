@@ -67,7 +67,10 @@ impl IpState {
             P_TCP => {
                 self.stack.tcp_close(idx, now);
                 if let Some(s) = self.stack.tcp.get_mut(idx) {
-                    s.release_buffers();
+                    s.release_rx_buffers();
+                    if s.tx_buf.is_empty() || matches!(s.state, TcpState::Closed | TcpState::TimeWait) {
+                        s.release_buffers();
+                    }
                     s.reusable = true;
                 }
                 true

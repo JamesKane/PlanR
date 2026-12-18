@@ -1982,16 +1982,11 @@ mod tests {
             .expect("openssl req");
         assert!(status.success());
 
-        // Find a free port.
-        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-
         let mut child = Command::new("openssl")
             .args([
                 "s_server",
                 "-accept",
-                &format!("127.0.0.1:{port}"),
+                "127.0.0.1:0",
                 "-cert",
                 cert_path.to_str().unwrap(),
                 "-key",
@@ -2001,20 +1996,36 @@ mod tests {
                 "-naccept",
                 "1",
             ])
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn openssl s_server");
 
-        let mut sock = None;
-        for _ in 0..40 {
-            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-                sock = Some(s);
-                break;
+        // Wait for OpenSSL to print `ACCEPT 127.0.0.1:<port>`.
+        let stdout = child.stdout.take().expect("s_server stdout");
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let port = loop {
+            line.clear();
+            let n = std::io::BufRead::read_line(&mut reader, &mut line).expect("read s_server stdout");
+            assert!(n > 0, "openssl s_server exited before ACCEPT");
+            if let Some(rest) = line.trim().strip_prefix("ACCEPT ")
+                && let Some((_, p)) = rest.rsplit_once(':')
+                && let Ok(parsed) = p.parse::<u16>()
+            {
+                break parsed;
             }
-            thread::sleep(Duration::from_millis(25));
-        }
-        let sock = sock.expect("connect to openssl s_server");
+        };
+        assert!(port != 0);
+        // Keep draining s_server stdout so it never blocks on a full pipe.
+        thread::spawn(move || {
+            let mut sink = String::new();
+            while std::io::BufRead::read_line(&mut reader, &mut sink).unwrap_or(0) > 0 {
+                sink.clear();
+            }
+        });
+
+        let sock = TcpStream::connect(("127.0.0.1", port)).expect("connect to openssl s_server");
         let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
 
         let pem = std::fs::read(&cert_path).unwrap();

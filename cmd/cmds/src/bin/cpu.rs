@@ -139,6 +139,48 @@ fn handle_server_conn(tcp_fd: r::Fd, expect_user: &str, k_u: [u8; 32]) -> Result
     let [out_r, out_w] = r::pipe().map_err(|_| "cpu: pipe out failed")?;
     let [mnt_c, mnt_s] = r::pipe().map_err(|_| "cpu: pipe mnt failed")?;
 
+    // Fork the remote shell/command BEFORE spawning any RFMEM threads so the
+    // child never inherits a locked user-space heap or mutex across CoW rfork.
+    // The child's `mount(mnt_c, ...)` queues its 9P `Tversion` into the kernel
+    // pipe buffer and sleeps until `_p9_thread` / `_rx_thread` start below.
+    let child_pid = match r::rfork(F::PROC | F::FDG | F::NAMEG | F::NOTEG) {
+        Err(_) => return Err("cpu: rfork child failed"),
+        Ok(0) => {
+            let _ = r::close(in_w);
+            let _ = r::close(out_r);
+            let _ = r::close(mnt_s);
+            let _ = r::close(tls_data);
+            let _ = r::close(tls_ctl);
+
+            if want_export {
+                let _ = r::mount(mnt_c, None, c"/mnt/term", BindFlags::empty(), c"");
+            }
+            let _ = r::close(mnt_c);
+
+            maybe_chuid(&ai.cuid);
+
+            let _ = r::dup(in_r, Some(0));
+            let _ = r::dup(out_w, Some(1));
+            let _ = r::dup(out_w, Some(2));
+            let _ = r::close(in_r);
+            let _ = r::close(out_w);
+
+            if cmd_str.is_empty() {
+                let err = r::exec(c"/bin/rc", &[c"rc"]);
+                r::exits(Some(err.as_bytes()))
+            }
+            let ccmd = CString::new(cmd_str).unwrap_or_default();
+            let err = r::exec(c"/bin/rc", &[c"rc", c"-c", ccmd.as_c_str()]);
+            r::exits(Some(err.as_bytes()))
+        }
+        Ok(pid) => {
+            let _ = r::close(in_r);
+            let _ = r::close(out_w);
+            let _ = r::close(mnt_c);
+            pid
+        }
+    };
+
     let tx_lock = Arc::new(Mutex::new(()));
 
     // Pump 9P Tmsg requests from `mnt_s` -> CHAN_9P_C2S on `tls_data`.
@@ -222,45 +264,6 @@ fn handle_server_conn(tcp_fd: r::Fd, expect_user: &str, k_u: [u8; 32]) -> Result
         let _ = r::close(out_r);
     })
     .map_err(|_| "cpu: spawn stdout failed")?;
-
-    // Fork the remote shell/command in its own namespace with `/mnt/term` mounted.
-    let child_pid = match r::rfork(F::PROC | F::FDG | F::NAMEG | F::NOTEG) {
-        Err(_) => return Err("cpu: rfork child failed"),
-        Ok(0) => {
-            let _ = r::close(in_w);
-            let _ = r::close(out_r);
-            let _ = r::close(mnt_s);
-            let _ = r::close(tls_data);
-            let _ = r::close(tls_ctl);
-
-            if want_export {
-                let _ = r::mount(mnt_c, None, c"/mnt/term", BindFlags::empty(), c"");
-            }
-            let _ = r::close(mnt_c);
-
-            maybe_chuid(&ai.cuid);
-
-            let _ = r::dup(in_r, Some(0));
-            let _ = r::dup(out_w, Some(1));
-            let _ = r::dup(out_w, Some(2));
-            let _ = r::close(in_r);
-            let _ = r::close(out_w);
-
-            if cmd_str.is_empty() {
-                let err = r::exec(c"/bin/rc", &[c"rc"]);
-                r::exits(Some(err.as_bytes()))
-            }
-            let ccmd = CString::new(cmd_str).unwrap_or_default();
-            let err = r::exec(c"/bin/rc", &[c"rc", c"-c", ccmd.as_c_str()]);
-            r::exits(Some(err.as_bytes()))
-        }
-        Ok(pid) => {
-            let _ = r::close(in_r);
-            let _ = r::close(out_w);
-            let _ = r::close(mnt_c);
-            pid
-        }
-    };
 
     // Wait for child, drain stdout, send CHAN_EXIT, and close TLS cleanly.
     let exit_status = loop {

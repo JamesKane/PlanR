@@ -59,10 +59,27 @@ pub(crate) struct Machine {
     pub(crate) net: bool,
 }
 
-fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Command, String> {
+/// Network attachment mode for QEMU.
+#[derive(Debug, Clone)]
+pub(crate) enum NetMode {
+    None,
+    User,
+    UserHostFwd { forwards: Vec<(u16, u16)> },
+    StreamServer { sock: PathBuf, mac: String },
+    StreamClient { sock: PathBuf, mac: String },
+}
+
+fn command_with_net(
+    arch: Arch,
+    profile: &Profile,
+    img: &Path,
+    m: Machine,
+    net: &NetMode,
+    vars_tag: &str,
+) -> Result<Command, String> {
     let fw = arch.firmware()?;
     let dir = crate::build_dir(arch);
-    let vars = dir.join("vars.fd");
+    let vars = dir.join(format!("vars-{vars_tag}.fd"));
     std::fs::copy(&fw.vars, &vars).map_err(|e| format!("copying {}: {e}", fw.vars.display()))?;
 
     let mut c = Command::new(arch.qemu());
@@ -81,8 +98,11 @@ fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Comm
         .arg(format!("if=pflash,format=raw,readonly=on,file={}", fw.code.display()));
     c.arg("-drive")
         .arg(format!("if=pflash,format=raw,file={}", vars.display()));
-    c.arg("-drive")
-        .arg(format!("if=none,id=disk,format=raw,file={}", img.display()));
+    c.arg("-drive").arg(format!(
+        "if=none,id=disk,format=raw,file={}{}",
+        img.display(),
+        if vars_tag == "default" { "" } else { ",readonly=on" }
+    ));
     c.args(["-device", "virtio-blk-pci,drive=disk"]);
     c.args(["-device", "virtio-rng-pci"]);
     if m.nvme {
@@ -116,14 +136,47 @@ fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Comm
         c.args(["-device", "qemu-xhci,id=xhci0"]);
         c.args(["-device", "usb-kbd,bus=xhci0.0"]);
     }
-    if m.net {
-        c.args(["-netdev", "user,id=net0,restrict=on"]);
-        c.args(["-device", "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56"]);
+    match net {
+        NetMode::None => {}
+        NetMode::User => {
+            c.args(["-netdev", "user,id=net0,restrict=on"]);
+            c.args(["-device", "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56"]);
+        }
+        NetMode::UserHostFwd { forwards } => {
+            // Note: QEMU SLIRP `restrict=on` drops `hostfwd` traffic; hostfwd
+            // binds exclusively to `127.0.0.1` for local host<->guest interop.
+            let mut arg = String::from("user,id=net0");
+            for (host_p, guest_p) in forwards {
+                use std::fmt::Write as _;
+                let _ = write!(arg, ",hostfwd=tcp:127.0.0.1:{host_p}-:{guest_p}");
+            }
+            c.args(["-netdev", &arg]);
+            c.args(["-device", "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56"]);
+        }
+        NetMode::StreamServer { sock, mac } => {
+            c.args([
+                "-netdev",
+                &format!("stream,id=net0,server=on,addr.type=unix,addr.path={}", sock.display()),
+            ]);
+            c.args(["-device", &format!("virtio-net-pci,netdev=net0,mac={mac}")]);
+        }
+        NetMode::StreamClient { sock, mac } => {
+            c.args([
+                "-netdev",
+                &format!("stream,id=net0,server=off,addr.type=unix,addr.path={}", sock.display()),
+            ]);
+            c.args(["-device", &format!("virtio-net-pci,netdev=net0,mac={mac}")]);
+        }
     }
     if !m.reboot {
         c.arg("-no-reboot");
     }
     Ok(c)
+}
+
+fn command(arch: Arch, profile: &Profile, img: &Path, m: Machine) -> Result<Command, String> {
+    let net = if m.net { NetMode::User } else { NetMode::None };
+    command_with_net(arch, profile, img, m, &net, "default")
 }
 
 pub(crate) fn run_interactive(arch: Arch, img: &Path, gui: bool) -> Result<(), String> {
@@ -326,6 +379,129 @@ fn check_outcome(
         Ok(())
     } else {
         Err(format!("QEMU exited with {status}, expected {want_status}"))
+    }
+}
+
+/// Live interactive QEMU session for multi-VM and host-interop tests.
+pub(crate) struct VmSession {
+    arch: Arch,
+    label: String,
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    rx: mpsc::Receiver<String>,
+    log: std::fs::File,
+    log_path: PathBuf,
+    echo: bool,
+}
+
+impl VmSession {
+    pub(crate) fn spawn(
+        arch: Arch,
+        profile: &Profile,
+        label: &str,
+        img: &Path,
+        m: Machine,
+        net: &NetMode,
+    ) -> Result<Self, String> {
+        let mut c = command_with_net(arch, profile, img, m, net, label)?;
+        c.args(["-display", "none", "-serial", "stdio", "-monitor", "none"]);
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        let mut child = c.spawn().map_err(|e| format!("{}: {e}", arch.qemu()))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).split(b'\n') {
+                let Ok(line) = line else { break };
+                if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                    break;
+                }
+            }
+        });
+        let lp = log_path(arch, label, profile);
+        let log = std::fs::File::create(&lp).map_err(|e| format!("{}: {e}", lp.display()))?;
+        Ok(Self {
+            arch,
+            label: label.to_string(),
+            child,
+            stdin,
+            rx,
+            log,
+            log_path: lp,
+            echo: false,
+        })
+    }
+
+    pub(crate) fn wait_for(&mut self, needle: &str, timeout_secs: u64) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!(
+                    "{}: timed out waiting for {needle:?} (log: {})",
+                    self.label,
+                    self.log_path.display()
+                ));
+            }
+            match self.rx.recv_timeout(left) {
+                Ok(raw) => {
+                    let line = strip_escapes(&raw);
+                    let _ = writeln!(self.log, "{line}");
+                    self.echo |= line.contains(BANNER);
+                    if self.echo && !line.trim().is_empty() {
+                        println!("[{}:{}] {line}", self.arch, self.label);
+                    }
+                    if line.contains(KERNEL_PANIC) || LOADER_FAIL_MARKERS.iter().any(|m| line.contains(m)) {
+                        return Err(format!(
+                            "{}: kernel/loader failed: {} (log: {})",
+                            self.label,
+                            line.trim(),
+                            self.log_path.display()
+                        ));
+                    }
+                    if line.contains(needle) {
+                        return Ok(());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!(
+                        "{}: QEMU exited before {needle:?} (log: {})",
+                        self.label,
+                        self.log_path.display()
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "{}: timed out waiting for {needle:?} (log: {})",
+                        self.label,
+                        self.log_path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn send(&mut self, data: &[u8]) -> Result<(), String> {
+        let Some(k) = self.stdin.as_mut() else {
+            return Err(format!("{}: stdin closed", self.label));
+        };
+        k.write_all(data)
+            .and_then(|()| k.flush())
+            .map_err(|e| format!("{}: send failed: {e}", self.label))
+    }
+
+    pub(crate) fn halt_and_wait(mut self, timeout_secs: u64) {
+        let _ = self.send(b"echo halt >/dev/reboot\r");
+        let _ = self.wait_for(HALT_MARKER, timeout_secs);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for VmSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

@@ -395,13 +395,18 @@ impl TcpSocket {
         }
     }
 
-    /// Drops heap allocations held by this socket once it is no longer needed.
-    pub fn release_buffers(&mut self) {
+    /// Drops receive-side heap allocations once userspace has closed all handles.
+    pub fn release_rx_buffers(&mut self) {
         self.accept_queue = VecDeque::new();
-        self.tx_buf = VecDeque::new();
-        self.tx_sacked = Vec::new();
         self.rx_buf = VecDeque::new();
         self.rx_ooo = BTreeMap::new();
+    }
+
+    /// Drops heap allocations held by this socket once it is no longer needed.
+    pub fn release_buffers(&mut self) {
+        self.release_rx_buffers();
+        self.tx_buf = VecDeque::new();
+        self.tx_sacked = Vec::new();
     }
 
     #[must_use]

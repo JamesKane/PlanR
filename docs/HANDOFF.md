@@ -1,9 +1,45 @@
 # Handoff
 
 Where work stands, for picking it up in a new session. Last updated
-2026-12-18: **P4 (Devices & storage, slices 1–15) is complete in QEMU and
+2026-12-18: **P5 (Network & distribution, slices 1–16) is complete in QEMU and
 CI** across both `amd64` and `arm64` (zero crates.io dependencies across
-all 36 workspace packages):
+all 41 workspace packages):
+- Entropy & randomness: kernel ChaCha20 CSPRNG (`RDRAND`/`RNDR` + jitter),
+  `#![forbid(unsafe_code)]` `virtio-rng`, `#c/random`, and `Sys::Getrandom`.
+- Cryptography & TLS 1.3 (`lib/sec`, pure `no_std`, differentially verified
+  against host OpenSSL + RFC/NIST vectors): constant-time SHA-2/3, BLAKE2/3,
+  HMAC/HKDF/PBKDF2, algebraic AES-128/256-GCM, ChaCha20-Poly1305, `BigUint`,
+  X25519, Ed25519, P-256 (ECDH/ECDSA), RSA-PSS/PKCS1v1.5 verify, ASN.1 DER
+  X.509v3 + PEM, RFC 8446 TLS 1.3 client/server + external PSK, kernel `#a`
+  (`devtls` AEAD record layer with automatic `close_notify` on close), plus
+  `tlsclient`, `tlssrv`, and `hget`.
+- Networking stack & devices: multi-queue `virtio-pci` + `#![forbid(unsafe_code)]`
+  `virtio-net`, kernel `#l` (`devether`), `#![forbid(unsafe_code)]` `lib/net`
+  (Ethernet, ARP, NDP/SLAAC, IPv4/IPv6 + fragmentation/reassembly + routing,
+  ICMPv4/v6, UDPv4/v6, RFC 9293 TCP with Window Scaling, SACK, Jacobson/Karels
+  RTO, integer fixed-point CUBIC), kernel `#I` (`devip` + `ipkproc` + loopback
+  auto-bind + `/lib/namespace` binds).
+- Userland runtime & network tools: `r::thread` (`Mutex`, `Channel`,
+  `select_recv` on `rfork(RFPROC|RFMEM|RFNOWAIT)`), `r::dial`/`announce`/
+  `listen`/`accept`, `lib/ndb`, `ndb/{cs,dns,query}`, `ip/{ipconfig,ping}`
+  (static, DHCPv4, SLAAC), `srv`, `/rc/bin/9fs`, and `/lib/ndb/local`.
+- Auth & distributed Plan 9: `lib/auth` (`p9r1` X25519 PAKE + ChaCha20-Poly1305
+  AEAD tickets + `rcpu` 5-channel mux, [ADR 0012](adr/0012-auth-protocol.md)),
+  kernel `#¤` (`devcap` HMAC-SHA256 single-use caps + per-proc `/dev/user`),
+  9P `Tauth`/`Tattach(afid)` hooks, `auth/{factotum,keyfs,authsrv,secstored,
+  secstore}`, `exportfs`, `import`, `srvfs`, `listen`, `aan` (reconnectable
+  framed proxy), `cpu` (TLS 1.3 + `p9r1` PAKE + `/mnt/term` + `#¤` chuid),
+  and host-zone zero-dep `tools/rterm` (`drawterm` text+9P equivalent).
+- Exit verification in `xtask ci`: `tls-interop` (host `OpenSSL s_client` ↔
+  Plan R `#a/tls` `tlssrv` AND host `tools/rterm` ↔ Plan R `cpu -R` with
+  `/mnt/term` + `alice` chuid) and `net-two-vm` (two QEMU VMs over virtual L2
+  Ethernet verifying IPv4/IPv6 ping, `import /net`, and `cpu -h` with
+  `/mnt/term` + chuid) pass on both `amd64` and `arm64`.
+- **Next up:** **P6 (Graphics & interactive)**, **P7 (Real hardware)**, or
+  **P8 (Toolchain & self-hosting)** (all unblocked).
+
+Earlier completed milestone (2026-12-17): **P4 (Devices & storage, slices 1–15)
+is complete in QEMU and CI** across both `amd64` and `arm64`:
 - Archiving & compression (`lib/flate`, `gzip`/`gunzip`, `tar`) tested
   against 9front / host plan9port (96 oracle scripts).
 - Driver framework (`lib/regs`, `lib/devtree`, kernel `devmgr` with

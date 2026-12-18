@@ -298,6 +298,7 @@ impl NetStack {
             match sock.state {
                 TcpState::Listen | TcpState::SynSent => {
                     sock.state = TcpState::Closed;
+                    sock.release_buffers();
                     Vec::new()
                 }
                 TcpState::Established | TcpState::CloseWait => {
@@ -320,6 +321,9 @@ impl NetStack {
             {
                 sock.state = TcpState::Closed;
                 sock.time_wait_deadline_ms = None;
+                if sock.reusable {
+                    sock.release_buffers();
+                }
                 continue;
             }
             if let Some(dl) = sock.rto_deadline_ms
@@ -907,6 +911,9 @@ impl NetStack {
                 sock.state = TcpState::Closed;
                 sock.rx_eof = true;
                 sock.rto_deadline_ms = None;
+                if sock.reusable {
+                    sock.release_buffers();
+                }
                 return;
             }
 
@@ -981,6 +988,9 @@ impl NetStack {
                                 TcpState::LastAck => sock.state = TcpState::Closed,
                                 _ => {}
                             }
+                            if sock.reusable {
+                                sock.release_buffers();
+                            }
                         } else {
                             sock.rto_deadline_ms = Some(now_ms.saturating_add(sock.rto_ms));
                         }
@@ -1026,6 +1036,9 @@ impl NetStack {
                         TcpState::FinWait2 => {
                             sock.state = TcpState::TimeWait;
                             sock.time_wait_deadline_ms = Some(now_ms + 2_000);
+                            if sock.reusable {
+                                sock.release_buffers();
+                            }
                         }
                         _ => {}
                     }

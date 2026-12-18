@@ -13,8 +13,8 @@ P0 Foundations ✅
  └─ P1 Boot & bring-up (amd64 + arm64) ✅
      └─ P2 Kernel core (procs, namespaces, Chan/Dev, syscalls) ✅
          ├─ P3 Userland bootstrap (libr, rc, core cmds, lib9p) ✅
-         │   ├─ P5 Network & distribution (/net, auth, cpu, TLS)  ◀ next
-         │   │   └─ P6 Graphics & interactive (draw, rio, acme, sam)
+         │   ├─ P5 Network & distribution (/net, auth, cpu, TLS) ✅
+         │   │   └─ P6 Graphics & interactive (draw, rio, acme, sam)  ◀ next
          │   └─ P8 Toolchain (APE2, Rust std port, self-host)
          └─ P4 Devices & storage (PCIe, virtio, NVMe, xHCI, gefs) ✅
              └─ P7 Real hardware (Ryzen, Orange Pi 6 Plus)
@@ -31,8 +31,8 @@ P0 Foundations ✅
 | **P2** Kernel core | ✅ Done | Buddy frames, slab heap, `trait Mmu`, preemptive SMP scheduler, syscall ABI (`lib/abi`), segments/CoW `rfork`/ELF `exec`, `Chan`/`Dev` & namespaces (`#/ #c #d #e #p #r #s #| #M #P`), `qio`, notes, timers, semaphores. Audited against 9front; passed on both reference boards. |
 | **P3** Userland bootstrap | ✅ Done (QEMU/CI) | `lib/r`, `lib/regexp`, `lib/9p` (codec, server, client), `ramfs`, `rc`, full core file/namespace/text commands (`awk`, `diff`, `mk`, `grep`, `sed`, …), `boot`/`init`/`termrc`/`cpurc`, interactive serial `cons` test, 94-script 9front oracle suite on amd64 & arm64. Pending: manual `test=1` confirmation on physical Ryzen & Orange Pi 6 Plus. |
 | **P4** Devices & storage | ✅ Done (QEMU/CI) | `flate`/`gzip`/`tar`, driver framework (`#$`), AML interpreter (`_S5` power-off), PCIe/ECAM, MSI-X/ITS, DMA, `virtio-blk` (`sdF`), NVMe (`sdN`), AHCI (`sdE`), `#S`/`#u` + xHCI/USB HID, `lib/gpt` + `disk/{parts,gpt}`, `lib/fat` + `dossrv`, Rust `gefs` ([ADR 0011](adr/0011-gefs-disk-fs.md)), persistent `gefs` root across reboot (`gefs-real`). |
-| **P5** Network & distribution | **Next** | `virtio-net`, `virtio-rng`, `/net` IPv4/IPv6 + TCP, `cs`/`dns`/`ndb`/`srv`/`9fs`, `lib/sec` crypto, TLS 1.3, PAKE auth (`factotum`), `cpu`/`import`/`exportfs`. |
-| **P6** Graphics & interactive | Ready to start (libs) | `virtio-gpu`, `virtio-input`, `#i` draw + `memdraw`/`memlayer`, vector font rasterizer, `rio`, `acme`, `sam`, `plumber`. |
+| **P5** Network & distribution | ✅ Done (QEMU/CI) | ChaCha20 CSPRNG + `virtio-rng`, `lib/sec` (SHA-2/3, BLAKE2/3, AES-GCM, ChaCha20-Poly1305, X25519, Ed25519, P-256, RSA, X.509v3, TLS 1.3), `virtio-net` (`#l`), `lib/net` (IPv4/IPv6 + RFC 9293/SACK/CUBIC TCP), `#I` `/net`, `r::thread` + `r::dial`, `lib/ndb`, `ndb/{cs,dns,query}`, `ip/{ipconfig,ping}`, `srv`/`9fs`, `#a` `devtls` + `tlsclient`/`tlssrv`/`hget`, `lib/auth` (`p9r1`, [ADR 0012](adr/0012-auth-protocol.md)) + `#¤` `devcap`, `auth/{factotum,keyfs,authsrv,secstored,secstore}`, `exportfs`/`import`/`srvfs`/`listen`, `aan`, `cpu`, host `tools/rterm`, `tls-interop` & `net-two-vm` exit tests on amd64 & arm64. |
+| **P6** Graphics & interactive | **Next** | `virtio-gpu`, `virtio-input`, `#i` draw + `memdraw`/`memlayer`, vector font rasterizer, `rio`, `acme`, `sam`, `plumber`. |
 | **P7** Real hardware | Unblocked | Ryzen 9 7900X / X870E first, then Orange Pi 6 Plus (NVMe, RTL8125/8126, netboot, `rio`). |
 | **P8** Toolchain & self-hosting | Unblocked (parallel) | Custom Rust targets, APE2, Rust `std` port, cross-built LLVM/`rustc`/`cargo`, native reproducible rebuild. |
 | **P9** Accelerators & SoC | Blocked on P7 | IOMMU, `#H` user-space driver framework, `/dev/accel`, GPU/NPU/DPU, ACPI power & heterogeneous scheduler. |
@@ -232,9 +232,10 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
 15. ✅ Host `drawterm`-equivalent client (`tools/rterm`, host-zone zero-dep
     Rust sharing `lib/sec`, `lib/9p`, `lib/auth`; text CPU+9P in P5, GUI
     extended in P6).
-16. P5 exit tests & CI gate (`tls-interop` against host OpenSSL +
-    `net-two-vm` dual-QEMU virtual Ethernet `cpu`/`import /net`/`aan`/
-    `rterm` on amd64 & arm64); update docs.
+16. ✅ P5 exit tests & CI gate (`tls-interop` against host OpenSSL +
+    `tools/rterm` and `net-two-vm` dual-QEMU virtual Ethernet IPv4/IPv6
+    ping + `import /net` + `cpu` with `/mnt/term` & `#¤` chuid on amd64 &
+    arm64); updated docs.
 
 ## P6: Graphics & interactive
 
@@ -329,10 +330,6 @@ host-tested before the kernel drivers arrive:
 
 | Track | Ready now? | Runs alongside |
 |---|---|---|
-| Kernel & storage (P4) | Yes (next) | everything |
-| AML interpreter (host-tested on `oracle/acpi-corpus`) | Yes | P4 |
-| Crypto & TLS library (`lib/sec`, host-tested vs OpenSSL) | Yes | P4 |
-| Net stack core (host-tested on TAP) | Yes | P4 |
-| Graphics (`memdraw` host-tested to PNG) | Yes | P4, P5 |
-| Toolchain (P8) | Yes | P4–P7 |
-| Hardware bring-up (P7) | After P4 | P5, P6 |
+| Graphics & interactive (P6) | Yes (next) | P7, P8 |
+| Real hardware bring-up (P7) | Yes | P6, P8 |
+| Toolchain & self-hosting (P8) | Yes | P6, P7 |

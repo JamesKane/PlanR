@@ -65,6 +65,7 @@ struct TxState {
     cipher: Option<RecordCipher>,
     records: u64,
     bytes: u64,
+    close_notify_sent: bool,
 }
 
 struct RxState {
@@ -93,6 +94,7 @@ impl TlsSession {
                 cipher: None,
                 records: 0,
                 bytes: 0,
+                close_notify_sent: false,
             }),
             rx: QLock::new(RxState {
                 cipher: None,
@@ -151,6 +153,24 @@ fn inc_ref(idx: usize) -> bool {
     }
 }
 
+fn send_close_notify_if_needed(sess: &Arc<TlsSession>) {
+    if !*sess.opened.lock() {
+        return;
+    }
+    let Ok(ch) = sess.get_transport() else { return };
+    let Some(s) = proc::sleepable() else { return };
+    let mut tx = sess.tx.lock(&s);
+    if tx.close_notify_sent {
+        return;
+    }
+    let Some(cipher) = tx.cipher.as_mut() else { return };
+    if let Ok(rec) = cipher.encrypt_record(CT_ALERT, &[1, 0]) {
+        let _ = chan_write_all(&ch, &rec);
+        tx.records += 1;
+        tx.close_notify_sent = true;
+    }
+}
+
 fn dec_ref(idx: usize) {
     let dropped = {
         let mut g = SLOTS.lock();
@@ -161,7 +181,9 @@ fn dec_ref(idx: usize) {
             None
         }
     };
-    drop(dropped);
+    if let Some(slot) = dropped {
+        send_close_notify_if_needed(&slot.sess);
+    }
 }
 
 fn chan_read_exact(ch: &Arc<Chan>, mut buf: &mut [u8]) -> Result<bool> {
@@ -274,6 +296,9 @@ fn ctl_write(sess: &Arc<TlsSession>, text: &str) -> Result<()> {
             let rec = cipher.encrypt_record(CT_ALERT, &[level, desc]).map_err(|_| EBADCTL)?;
             chan_write_all(&ch, &rec)?;
             tx.records += 1;
+            if desc == 0 {
+                tx.close_notify_sent = true;
+            }
             Ok(())
         }
         _ => Err(EBADCTL.into()),

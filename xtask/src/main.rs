@@ -901,6 +901,247 @@ fn run_gefs_real_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) -
     Ok(())
 }
 
+fn alloc_host_port() -> Result<u16, String> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind port: {e}"))?;
+    Ok(l.local_addr().map_err(|e| format!("local_addr: {e}"))?.port())
+}
+
+/// P5 exit test 1: Plan R `#a/tls` `tlssrv` <-> host `OpenSSL s_client` AND
+/// Plan R `cpu -R` <-> host `tools/rterm` (with `/mnt/term` export & `#¤` chuid).
+#[allow(clippy::too_many_lines)]
+fn run_tls_interop_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) -> Result<(), String> {
+    const CONFIG_REAL: &str = "# Plan R P5 tls-interop test\n";
+    let mut build_rterm = cargo();
+    build_rterm.args(["build", "-q", "-p", "rterm"]);
+    sh(build_rterm)?;
+    let rterm_bin = root().join("target/debug/rterm");
+    let imgs = write_images(built, "planr-tls-interop.img", CONFIG_REAL)?;
+    for (b, img) in built.iter().zip(&imgs) {
+        let arch = b.arch;
+        let profile = &arch.profiles()[0];
+        let name = format!("{arch}/{} tls-interop", profile.name);
+        let step = (|| -> Result<(), String> {
+            let tls_port = alloc_host_port()?;
+            let cpu_port = alloc_host_port()?;
+            let net = qemu::NetMode::UserHostFwd {
+                forwards: vec![(tls_port, 8443), (cpu_port, 17019)],
+            };
+            let m = qemu::Machine {
+                cpus: qemu::CPUS,
+                reboot: false,
+                nvme: false,
+                ahci: false,
+                xhci: false,
+                net: true,
+            };
+            let mut vm = qemu::VmSession::spawn(arch, profile, "tls-interop", img, m, &net)?;
+            vm.wait_for("init: starting /bin/rc", timeout)?;
+            vm.send(b"ramfs && ip/ipconfig && echo p5-^ip-ok\r")?;
+            vm.wait_for("p5-ip-ok", timeout)?;
+            vm.send(b"tlssrv -1 -e -a 'tcp!*!8443' &\r")?;
+            vm.send(b"cpu -R -1 -a 'tcp!*!17019' -u alice -p planr &\r")?;
+            vm.send(b"sleep 0.5 && echo p5-^tls-ready\r")?;
+            vm.wait_for("p5-tls-ready", timeout)?;
+
+            // 1. Host OpenSSL s_client (TLS 1.3) <-> Plan R guest tlssrv over #a/tls
+            let mut ossl = Command::new("openssl")
+                .args([
+                    "s_client",
+                    "-connect",
+                    &format!("127.0.0.1:{tls_port}"),
+                    "-tls1_3",
+                    "-quiet",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("spawn openssl s_client: {e}"))?;
+            let mut sin = ossl.stdin.take().expect("stdin");
+            let sout = ossl.stdout.take().expect("stdout");
+            let (tx_out, rx_out) = std::sync::mpsc::channel::<String>();
+            let reader = std::thread::spawn(move || {
+                use std::io::BufRead as _;
+                let mut r = std::io::BufReader::new(sout);
+                let mut line = String::new();
+                if r.read_line(&mut line).is_ok() {
+                    let _ = tx_out.send(line);
+                }
+            });
+            {
+                use std::io::Write as _;
+                sin.write_all(b"hello-planr-devtls\n")
+                    .and_then(|()| sin.flush())
+                    .map_err(|e| format!("write openssl stdin: {e}"))?;
+            }
+            let Ok(got_line) = rx_out.recv_timeout(std::time::Duration::from_secs(10)) else {
+                drop(sin);
+                let _ = ossl.kill();
+                let out = ossl.wait_with_output().ok();
+                let _ = reader.join();
+                return Err(format!(
+                    "openssl s_client timed out waiting for echo: stderr={:?}",
+                    out.as_ref().map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+                ));
+            };
+            drop(sin);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match ossl.try_wait().map_err(|e| format!("try_wait openssl: {e}"))? {
+                    Some(_) => break,
+                    None if std::time::Instant::now() >= deadline => {
+                        let _ = ossl.kill();
+                        break;
+                    }
+                    None => std::thread::sleep(std::time::Duration::from_millis(50)),
+                }
+            }
+            let out = ossl
+                .wait_with_output()
+                .map_err(|e| format!("wait openssl s_client: {e}"))?;
+            let _ = reader.join();
+            if !got_line.contains("hello-planr-devtls") {
+                return Err(format!(
+                    "openssl s_client did not receive echo: got={got_line:?} stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            println!("[{arch}:tls-interop] openssl s_client <-> Plan R #a/tls: ok");
+
+            // 2. Host tools/rterm <-> Plan R cpu -R with /mnt/term host export & chuid
+            let export_dir = std::env::temp_dir().join(format!("planr-rterm-export-{arch}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&export_dir);
+            fs::create_dir_all(&export_dir).map_err(|e| format!("mkdir export_dir: {e}"))?;
+            fs::write(export_dir.join("hostfile.txt"), b"from-host-rterm\n")
+                .map_err(|e| format!("write hostfile: {e}"))?;
+
+            let rterm_out = Command::new(&rterm_bin)
+                .args([
+                    "-h",
+                    &format!("127.0.0.1:{cpu_port}"),
+                    "-u",
+                    "alice",
+                    "-p",
+                    "planr",
+                    "-e",
+                    export_dir.to_str().expect("utf8 path"),
+                    "-c",
+                    "cat /mnt/term/hostfile.txt; cat /dev/user",
+                ])
+                .output()
+                .map_err(|e| format!("run rterm: {e}"))?;
+            let _ = fs::remove_dir_all(&export_dir);
+            let r_stdout = String::from_utf8_lossy(&rterm_out.stdout);
+            if !rterm_out.status.success() || !r_stdout.contains("from-host-rterm") || !r_stdout.contains("alice") {
+                return Err(format!(
+                    "rterm failed ({}): stdout={r_stdout:?} stderr={}",
+                    rterm_out.status,
+                    String::from_utf8_lossy(&rterm_out.stderr)
+                ));
+            }
+            println!("[{arch}:tls-interop] host rterm <-> Plan R cpu (/mnt/term + chuid alice): ok");
+
+            vm.halt_and_wait(30);
+            Ok(())
+        })();
+        match step {
+            Ok(()) => println!("xtask: {name} test: PASS"),
+            Err(e) => {
+                println!("xtask: {name} test: FAIL: {e}");
+                failed.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// P5 exit test 2: Two Plan R QEMU VMs connected by a hermetic virtual L2
+/// Ethernet link (`-netdev stream` Unix socket), verifying IPv4/IPv6 ping,
+/// `import` of remote `/net` over TLS 1.3, and `cpu -h` with `/mnt/term` + `#¤` chuid.
+fn run_net_two_vm_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) -> Result<(), String> {
+    const CONFIG_REAL: &str = "# Plan R P5 net-two-vm test\n";
+    let imgs = write_images(built, "planr-net-two-vm.img", CONFIG_REAL)?;
+    for (b, img) in built.iter().zip(&imgs) {
+        let arch = b.arch;
+        let profile = &arch.profiles()[0];
+        let name = format!("{arch}/{} net-two-vm", profile.name);
+        let step = (|| -> Result<(), String> {
+            let sock = build_dir(arch).join("two-vm-eth.sock");
+            let _ = fs::remove_file(&sock);
+            let m = qemu::Machine {
+                cpus: 2,
+                reboot: false,
+                nvme: false,
+                ahci: false,
+                xhci: false,
+                net: true,
+            };
+
+            let net_srv = qemu::NetMode::StreamServer {
+                sock: sock.clone(),
+                mac: String::from("52:54:00:12:34:01"),
+            };
+            let mut srv_vm = qemu::VmSession::spawn(arch, profile, "vm-srv", img, m, &net_srv)?;
+
+            // Wait for QEMU's Unix listening socket to appear before starting vm-cli.
+            for _ in 0..80 {
+                if sock.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if !sock.exists() {
+                return Err(format!("stream socket {} never appeared", sock.display()));
+            }
+
+            let net_cli = qemu::NetMode::StreamClient {
+                sock: sock.clone(),
+                mac: String::from("52:54:00:12:34:02"),
+            };
+            let mut cli_vm = qemu::VmSession::spawn(arch, profile, "vm-cli", img, m, &net_cli)?;
+
+            srv_vm.wait_for("init: starting /bin/rc", timeout)?;
+            srv_vm.send(
+                b"ramfs && ip/ipconfig ether /net/ether0 10.10.0.1 255.255.255.0 && ip/ipconfig ether /net/ether0 add fd00::1/64 && echo from-vm-server >/tmp/srvfile && echo vm-^net-ok\r",
+            )?;
+            srv_vm.wait_for("vm-net-ok", timeout)?;
+            srv_vm.send(b"exportfs -1 -a 'tcp!*!17007' -p planr &\r")?;
+            srv_vm.send(b"cpu -R -1 -a 'tcp!*!17019' -u alice -p planr &\r")?;
+            srv_vm.send(b"sleep 0.5 && echo vm-^srv-ready\r")?;
+            srv_vm.wait_for("vm-srv-ready", timeout)?;
+
+            cli_vm.wait_for("init: starting /bin/rc", timeout)?;
+            cli_vm.send(
+                b"ramfs && ip/ipconfig ether /net/ether0 10.10.0.2 255.255.255.0 && ip/ipconfig ether /net/ether0 add fd00::2/64 && ip/ping -q -n 2 -i 50 10.10.0.1 && ip/ping -q -n 2 -i 50 fd00::1 && echo p5-^ping-ok\r",
+            )?;
+            cli_vm.wait_for("p5-ping-ok", timeout)?;
+
+            cli_vm.send(
+                b"mkdir -p /tmp/rnet && import -p planr 'tcp!10.10.0.1!17007' /net /tmp/rnet && grep -s 10.10.0.1 /tmp/rnet/ipifc/1/status && unmount /tmp/rnet && echo p5-^import-net-ok\r",
+            )?;
+            cli_vm.wait_for("p5-import-net-ok", timeout)?;
+
+            cli_vm.send(
+                b"echo from-vm-client >/tmp/cfile && got=`{cpu -h 10.10.0.1 -u alice -p planr -c 'cat /mnt/term/tmp/cfile; cat /tmp/srvfile; cat /dev/user'} && ~ $\"got 'from-vm-client from-vm-server alice' && echo p5-^two-vm-ok\r",
+            )?;
+            cli_vm.wait_for("p5-two-vm-ok", timeout)?;
+
+            cli_vm.halt_and_wait(30);
+            srv_vm.halt_and_wait(30);
+            let _ = fs::remove_file(&sock);
+            Ok(())
+        })();
+        match step {
+            Ok(()) => println!("xtask: {name} test: PASS"),
+            Err(e) => {
+                println!("xtask: {name} test: FAIL: {e}");
+                failed.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn test(opts: &Opts) -> Result<(), String> {
     host_tests()?;
     let built = build(opts)?;
@@ -936,6 +1177,12 @@ fn test(opts: &Opts) -> Result<(), String> {
     if opts.only.as_deref().is_none_or(|n| n == "gefs-real") {
         run_gefs_real_test(&built, opts.timeout, &mut failed)?;
     }
+    if opts.only.as_deref().is_none_or(|n| n == "tls-interop") {
+        run_tls_interop_test(&built, opts.timeout, &mut failed)?;
+    }
+    if opts.only.as_deref().is_none_or(|n| n == "net-two-vm") {
+        run_net_two_vm_test(&built, opts.timeout, &mut failed)?;
+    }
     if failed.is_empty() {
         Ok(())
     } else {
@@ -950,16 +1197,31 @@ fn ci(opts: &Opts) -> Result<(), String> {
 
     // On the host, the libraries and their tests: a package's programs
     // need libr's start-up code and panic handler, which are Plan R's
-    // alone, and are checked for Plan R below. xtask is the host's.
+    // alone, and are checked for Plan R below. xtask and rterm are host-zone.
     let mut host = cargo();
     host.args(["clippy", "-q", "--lib", "--tests"]);
-    let libs: Vec<&str> = HOST_TESTED.iter().copied().filter(|&p| p != "xtask").collect();
+    let libs: Vec<&str> = HOST_TESTED
+        .iter()
+        .copied()
+        .filter(|&p| p != "xtask" && p != "rterm")
+        .collect();
     with_packages(&mut host, &libs);
     host.args(["--", "-D", "warnings"]);
     sh(host)?;
-    let mut xtask = cargo();
-    xtask.args(["clippy", "-q", "--all-targets", "-p", "xtask", "--", "-D", "warnings"]);
-    sh(xtask)?;
+    let mut host_bins = cargo();
+    host_bins.args([
+        "clippy",
+        "-q",
+        "--all-targets",
+        "-p",
+        "xtask",
+        "-p",
+        "rterm",
+        "--",
+        "-D",
+        "warnings",
+    ]);
+    sh(host_bins)?;
     for arch in &opts.arches {
         let user = USER_PROGRAMS.iter().map(|&(p, _)| (p, arch.kernel_target()));
         for (package, target) in [("nineboot", arch.uefi_target()), ("kernel", arch.kernel_target())]
