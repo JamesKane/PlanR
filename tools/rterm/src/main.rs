@@ -411,7 +411,7 @@ impl Fs for HostFs {
     fn write(&mut self, f: &Self::File, offset: u64, data: &[u8], _uname: &str) -> SrvResult<usize> {
         if let Some(gnode) = f.gui_node {
             let gui = self.gui.as_ref().ok_or("no gui")?;
-            return gui.lock().unwrap().write(gnode, data);
+            return gui.lock().unwrap().write(gnode, f.handle.get(), data);
         }
         let Some(open) = self.opens.get_mut(&f.handle.get()) else {
             return Err("fid not open".into());

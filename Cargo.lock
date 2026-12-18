@@ -366,4 +366,5 @@ dependencies = [
  "gefs",
  "gpt",
  "ksyms",
+ "memdraw",
 ]

@@ -103,7 +103,8 @@ fn flush_hardware(srv: &DrawServer, dirty: Rectangle) {
 fn perm_for(kind: u64) -> u32 {
     match kind {
         QTOP | QDRAWDIR | QCLIENTDIR => DMDIR | 0o555,
-        QSCREEN | QREFRESH | QNEW => 0o444,
+        QSCREEN | QREFRESH => 0o444,
+        QNEW => 0o666,
         QDPI | QCTL | QDATA | QCOLORMAP => 0o660,
         _ => 0,
     }

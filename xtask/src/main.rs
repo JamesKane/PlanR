@@ -13,6 +13,7 @@ mod json;
 mod ksyms;
 mod oracle;
 mod qemu;
+mod qmp;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1166,6 +1167,128 @@ fn run_net_two_vm_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) 
     Ok(())
 }
 
+/// P6 exit test: Full `rio` graphical desktop in QEMU (`virtio-gpu-pci` +
+/// `virtio-keyboard-pci` + `virtio-tablet-pci`) running `plumber`, `acme`,
+/// `winwatch`, `rc`, and `sam -d`, verified via QMP `screendump` golden PNG
+/// comparison plus host `rterm --headless-gui` remote `/mnt/term/dev/draw`.
+#[allow(clippy::too_many_lines)]
+fn run_gui_rio_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) -> Result<(), String> {
+    const CONFIG_GUI: &str = "# Plan R P6 gui-rio exit test\n";
+    let mut build_rterm = cargo();
+    build_rterm.args(["build", "-q", "-p", "rterm"]);
+    sh(build_rterm)?;
+    let rterm_bin = root().join("target/debug/rterm");
+    let golden_png = root().join("oracle/screenshots/p6-rio-acme.png");
+    let imgs = write_images(built, "planr-gui-rio.img", CONFIG_GUI)?;
+
+    for (b, img) in built.iter().zip(&imgs) {
+        let arch = b.arch;
+        let profile = &arch.profiles()[0];
+        let name = format!("{arch}/{} gui-rio", profile.name);
+        let step = (|| -> Result<(), String> {
+            let cpu_port = alloc_host_port()?;
+            let net = qemu::NetMode::UserHostFwd {
+                forwards: vec![(cpu_port, 17019)],
+            };
+            let m = qemu::Machine {
+                cpus: qemu::CPUS,
+                reboot: false,
+                nvme: false,
+                ahci: false,
+                xhci: false,
+                net: true,
+                gpu: true,
+                input: true,
+            };
+            let bdir = build_dir(arch);
+            let qmp_sock = bdir.join("qmp-gui-rio.sock");
+            let actual_ppm = bdir.join("p6-actual.ppm");
+            let actual_png = bdir.join("p6-actual.png");
+            let diff_png = bdir.join("p6-diff.png");
+            let rterm_png = bdir.join("rterm-remote.png");
+            let _ = fs::remove_file(&actual_ppm);
+            let _ = fs::remove_file(&actual_png);
+            let _ = fs::remove_file(&diff_png);
+            let _ = fs::remove_file(&rterm_png);
+
+            let mut vm = qemu::VmSession::spawn_with_qmp(arch, profile, "gui-rio", img, m, &net, Some(&qmp_sock))?;
+            vm.wait_for("init: starting /bin/rc", timeout)?;
+
+            // Start ramfs, network, plumber, and rio running the deterministic P6 test script.
+            vm.send(b"ramfs && ip/ipconfig && echo p6-^ip-ok\r")?;
+            vm.wait_for("p6-ip-ok", timeout)?;
+            vm.send(b"plumber && echo p6-^plumber-ok\r")?;
+            vm.wait_for("p6-plumber-ok", timeout)?;
+            vm.send(b"rio -i /sys/test/p6-desktop &\r")?;
+            vm.wait_for("p6-plumb-acme-ok", timeout)?;
+            vm.wait_for("p6-acme-edit-ok", timeout)?;
+            vm.wait_for("p6-sam-ok", timeout)?;
+            vm.wait_for("p6-desktop-ready", timeout)?;
+
+            // Connect QMP, move virtio-tablet cursor to deterministic (512, 384), and capture virtio-gpu scanout.
+            let mut qmp = qmp::QmpClient::connect(&qmp_sock, std::time::Duration::from_secs(10))?;
+            qmp.move_abs_mouse(512, 384, 1024, 768)?;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            qmp.screendump(&actual_ppm, Some("gpu0"))?;
+            qmp::verify_screenshot(&actual_ppm, &golden_png, &actual_png, &diff_png)?;
+            println!("[{arch}:gui-rio] QMP virtio-gpu golden PNG match: ok");
+
+            // Verify host `tools/rterm --headless-gui` serving `/mnt/term/dev/draw` to Plan R `cpu -R`.
+            vm.send(b"cpu -R -1 -a 'tcp!*!17019' -u eve -p planr &\r")?;
+            vm.send(b"sleep 0.5 && echo p6-^cpu-ready\r")?;
+            vm.wait_for("p6-cpu-ready", timeout)?;
+
+            let rterm_out = Command::new(&rterm_bin)
+                .args([
+                    "-h",
+                    &format!("127.0.0.1:{cpu_port}"),
+                    "-u",
+                    "eve",
+                    "-p",
+                    "planr",
+                    "--headless-gui",
+                    rterm_png.to_str().expect("utf8 path"),
+                    "--size",
+                    "256x192",
+                    "-c",
+                    "bind -b /mnt/term/dev /dev && tdraw && echo p6-rterm-tdraw-ok",
+                ])
+                .output()
+                .map_err(|e| format!("run rterm --headless-gui: {e}"))?;
+            let r_stdout = String::from_utf8_lossy(&rterm_out.stdout);
+            if !rterm_out.status.success() || !r_stdout.contains("p6-rterm-tdraw-ok") {
+                return Err(format!(
+                    "rterm --headless-gui failed ({}): stdout={r_stdout:?} stderr={}",
+                    rterm_out.status,
+                    String::from_utf8_lossy(&rterm_out.stderr)
+                ));
+            }
+            let r_bytes = fs::read(&rterm_png).map_err(|e| format!("read {}: {e}", rterm_png.display()))?;
+            let r_img = memdraw::decode_png(&r_bytes).map_err(|e| format!("decode rterm PNG: {e:?}"))?;
+            let blue = r_img.get_pixel(2, 2);
+            let blend = r_img.get_pixel(12, 12);
+            if (blue.r, blue.g, blue.b) != (0, 0, 255) || blend.r < 110 || blend.b < 110 {
+                return Err(format!(
+                    "rterm remote draw pixel check failed: (2,2)={blue:?} (12,12)={blend:?}"
+                ));
+            }
+            println!("[{arch}:gui-rio] host rterm --headless-gui remote /mnt/term/dev/draw: ok");
+
+            vm.halt_and_wait(30);
+            let _ = fs::remove_file(&qmp_sock);
+            Ok(())
+        })();
+        match step {
+            Ok(()) => println!("xtask: {name} test: PASS"),
+            Err(e) => {
+                println!("xtask: {name} test: FAIL: {e}");
+                failed.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn test(opts: &Opts) -> Result<(), String> {
     host_tests()?;
     let built = build(opts)?;
@@ -1206,6 +1329,9 @@ fn test(opts: &Opts) -> Result<(), String> {
     }
     if opts.only.as_deref().is_none_or(|n| n == "net-two-vm") {
         run_net_two_vm_test(&built, opts.timeout, &mut failed)?;
+    }
+    if opts.only.as_deref().is_none_or(|n| n == "gui-rio") {
+        run_gui_rio_test(&built, opts.timeout, &mut failed)?;
     }
     if failed.is_empty() {
         Ok(())

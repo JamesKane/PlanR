@@ -68,7 +68,7 @@ impl GuiNode {
             Self::Cursor => (String::from("cursor"), 0o660),
             Self::Kbd => (String::from("kbd"), 0o444),
             Self::DrawDir => (String::from("draw"), DMDIR | 0o555),
-            Self::DrawNew => (String::from("new"), 0o444),
+            Self::DrawNew => (String::from("new"), 0o666),
             Self::DrawDpi => (String::from("dpi"), 0o664),
             Self::ClientDir(id) => (id.to_string(), DMDIR | 0o555),
             Self::ClientCtl(_) => (String::from("ctl"), 0o660),
@@ -296,7 +296,10 @@ impl GuiState {
                 };
                 let info = self.server.ctl_info(cid).ok_or("draw client gone")?;
                 let text = info.format();
-                Ok(copy_slice(text.as_bytes(), offset, buf))
+                let bytes = text.as_bytes();
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
             }
             GuiNode::DrawDpi => {
                 let text = self.server.dpi.format();
@@ -305,7 +308,10 @@ impl GuiState {
             GuiNode::ClientCtl(id) => {
                 let info = self.server.ctl_info(id).ok_or("draw client gone")?;
                 let text = info.format();
-                Ok(copy_slice(text.as_bytes(), offset, buf))
+                let bytes = text.as_bytes();
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
             }
             GuiNode::ClientData(id) => {
                 let reply = self.server.take_reply(id);
@@ -361,12 +367,22 @@ impl GuiState {
         }
     }
 
-    pub(crate) fn write(&mut self, node: GuiNode, data: &[u8]) -> SrvResult<usize> {
+    pub(crate) fn write(&mut self, node: GuiNode, handle: u64, data: &[u8]) -> SrvResult<usize> {
         match node {
             GuiNode::DrawDpi => {
                 let s = std::str::from_utf8(data).map_err(|_| "bad utf8")?;
                 if let Some(dpi) = DpiInfo::parse(s) {
                     self.server.dpi = dpi;
+                }
+                Ok(data.len())
+            }
+            GuiNode::DrawNew => {
+                let Some(&id) = self.new_handles.get(&handle) else {
+                    return Err("bad draw/new handle".into());
+                };
+                if data.len() >= 4 {
+                    let img_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                    let _ = self.server.set_current_image(id, img_id);
                 }
                 Ok(data.len())
             }

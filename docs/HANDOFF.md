@@ -1,9 +1,43 @@
 # Handoff
 
 Where work stands, for picking it up in a new session. Last updated
-2026-12-18: **P5 (Network & distribution, slices 1–16) is complete in QEMU and
-CI** across both `amd64` and `arm64` (zero crates.io dependencies across
-all 41 workspace packages):
+2026-12-18: **P6 (Graphics & interactive, slices 1–13) is complete in QEMU and
+CI** across both `amd64` and `arm64` (zero crates.io dependencies across all
+49 workspace packages):
+- Graphics & fonts: [ADR 0013](adr/0013-draw-protocol.md), `#![forbid(unsafe_code)]`
+  `lib/memdraw` (`DrawServer`, 32-bit premultiplied `RGBA32`/`XRGB32`, 12
+  Porter-Duff ops, `MemLayer`/`MemScreen`, `#i` wire codec, PNG/PPM codecs),
+  bundled SIL OFL 1.1 `LiberationSans-Regular.ttf` & `LiberationMono-Regular.ttf`,
+  and `#![forbid(unsafe_code)]` `lib/ttf` (pure-integer Q24.8 fixed-point
+  TrueType parser & analytic antialiased scanline rasterizer, bit-identical
+  across `amd64`, `arm64`, and host).
+- Kernel display, input & `#i`: unified `DisplayBackend` (GOP fallback with
+  clean `fbtext` suspend/panic-restore), `#![forbid(unsafe_code)]` `virtio-gpu`
+  2D scanout + 64×64 hardware `cursorq`, `#m` `devmouse`, `/dev/kbd` &
+  `/dev/kbdin` (9front rune stream falling back to `/dev/cons`),
+  `#![forbid(unsafe_code)]` `virtio-input` (keyboard/mouse/tablet), `usb/kb`
+  HID mouse & special keys, and kernel `#i` `devdraw`
+  (`/dev/draw/{new,dpi,<n>/{ctl,data,colormap,refresh}}`, `/dev/screen`).
+- Userland graphics & apps: `r::thread::rfork_proc`, `lib/draw` (`Display`,
+  `Font` lazy `#i` subfont upload, `MouseCtl`/`KeyboardCtl`, `menuhit`,
+  `Frame`), async deferred `Tread`/`Tflush` in `lib/9p::srv`, `lib/plumb` +
+  `cmd/plumber` + `plumb`, `cmd/rio` + `/rc/bin/window`, `cmd/acme` +
+  `/mnt/acme` 9P fs, `cmd/sam` (`sam -d` + `samterm`), `stats`, `winwatch`,
+  `/rc/bin/riostart`, and host `tools/rterm` pure-Rust X11 (`--gui`) +
+  `--headless-gui <out.png>` `/mnt/term/dev/{draw,screen,mouse,cursor,kbd}`
+  bridge.
+- Exit verification in `xtask ci`: `gui-rio` boots QEMU (`amd64/q35` and
+  `arm64/el2-vhe`) with `virtio-gpu` + `virtio-keyboard` + `virtio-tablet`,
+  runs `plumber`, `rio -i /sys/test/p6-desktop`, `rc`, `winwatch`, `acme`
+  (plumbed file + `/mnt/acme` edit + `Put`), and `sam -d`, verifies pixel-exact
+  QMP `screendump` match against `oracle/screenshots/p6-rio-acme.png` (0
+  differing pixels across both arches!), and verifies host `tools/rterm
+  --headless-gui` remote `tdraw` over `cpu -R`.
+- **Next up:** **P7 (Real hardware — Ryzen 9 7900X & Orange Pi 6 Plus)** or
+  **P8 (Toolchain & self-hosting)** (both unblocked).
+
+Earlier completed milestone (2026-12-18): **P5 (Network & distribution,
+slices 1–16) is complete in QEMU and CI** across both `amd64` and `arm64`:
 - Entropy & randomness: kernel ChaCha20 CSPRNG (`RDRAND`/`RNDR` + jitter),
   `#![forbid(unsafe_code)]` `virtio-rng`, `#c/random`, and `Sys::Getrandom`.
 - Cryptography & TLS 1.3 (`lib/sec`, pure `no_std`, differentially verified

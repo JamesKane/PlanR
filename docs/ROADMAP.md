@@ -14,10 +14,10 @@ P0 Foundations ✅
      └─ P2 Kernel core (procs, namespaces, Chan/Dev, syscalls) ✅
          ├─ P3 Userland bootstrap (libr, rc, core cmds, lib9p) ✅
          │   ├─ P5 Network & distribution (/net, auth, cpu, TLS) ✅
-         │   │   └─ P6 Graphics & interactive (draw, rio, acme, sam)  ◀ next
-         │   └─ P8 Toolchain (APE2, Rust std port, self-host)
+         │   │   └─ P6 Graphics & interactive (draw, rio, acme, sam) ✅
+         │   └─ P8 Toolchain (APE2, Rust std port, self-host)  ◀ unblocked
          └─ P4 Devices & storage (PCIe, virtio, NVMe, xHCI, gefs) ✅
-             └─ P7 Real hardware (Ryzen, Orange Pi 6 Plus)
+             └─ P7 Real hardware (Ryzen, Orange Pi 6 Plus)  ◀ next
                  └─ P9 Accelerators & SoC (IOMMU, GPU, NPU, DPU, power)
                      └─ P10 Hardening → 1.0
 ```
@@ -32,8 +32,8 @@ P0 Foundations ✅
 | **P3** Userland bootstrap | ✅ Done (QEMU/CI) | `lib/r`, `lib/regexp`, `lib/9p` (codec, server, client), `ramfs`, `rc`, full core file/namespace/text commands (`awk`, `diff`, `mk`, `grep`, `sed`, …), `boot`/`init`/`termrc`/`cpurc`, interactive serial `cons` test, 94-script 9front oracle suite on amd64 & arm64. Pending: manual `test=1` confirmation on physical Ryzen & Orange Pi 6 Plus. |
 | **P4** Devices & storage | ✅ Done (QEMU/CI) | `flate`/`gzip`/`tar`, driver framework (`#$`), AML interpreter (`_S5` power-off), PCIe/ECAM, MSI-X/ITS, DMA, `virtio-blk` (`sdF`), NVMe (`sdN`), AHCI (`sdE`), `#S`/`#u` + xHCI/USB HID, `lib/gpt` + `disk/{parts,gpt}`, `lib/fat` + `dossrv`, Rust `gefs` ([ADR 0011](adr/0011-gefs-disk-fs.md)), persistent `gefs` root across reboot (`gefs-real`). |
 | **P5** Network & distribution | ✅ Done (QEMU/CI) | ChaCha20 CSPRNG + `virtio-rng`, `lib/sec` (SHA-2/3, BLAKE2/3, AES-GCM, ChaCha20-Poly1305, X25519, Ed25519, P-256, RSA, X.509v3, TLS 1.3), `virtio-net` (`#l`), `lib/net` (IPv4/IPv6 + RFC 9293/SACK/CUBIC TCP), `#I` `/net`, `r::thread` + `r::dial`, `lib/ndb`, `ndb/{cs,dns,query}`, `ip/{ipconfig,ping}`, `srv`/`9fs`, `#a` `devtls` + `tlsclient`/`tlssrv`/`hget`, `lib/auth` (`p9r1`, [ADR 0012](adr/0012-auth-protocol.md)) + `#¤` `devcap`, `auth/{factotum,keyfs,authsrv,secstored,secstore}`, `exportfs`/`import`/`srvfs`/`listen`, `aan`, `cpu`, host `tools/rterm`, `tls-interop` & `net-two-vm` exit tests on amd64 & arm64. |
-| **P6** Graphics & interactive | **Next** | `virtio-gpu`, `virtio-input`, `#i` draw + `memdraw`/`memlayer`, vector font rasterizer, `rio`, `acme`, `sam`, `plumber`. |
-| **P7** Real hardware | Unblocked | Ryzen 9 7900X / X870E first, then Orange Pi 6 Plus (NVMe, RTL8125/8126, netboot, `rio`). |
+| **P6** Graphics & interactive | ✅ Done (QEMU/CI) | [ADR 0013](adr/0013-draw-protocol.md), `lib/memdraw` (`DrawServer`, 12 Porter-Duff ops, layers, PNG/PPM), `lib/ttf` (pure-integer Q24.8 antialiased TTF rasterizer + Liberation Sans/Mono), `virtio-gpu` + GOP display, `virtio-input` + `#m` + `/dev/kbd`, `#i` `devdraw`, `lib/draw` (`Display`, `Font`, `Frame`, `menuhit`), `lib/plumb` + `plumber` + `plumb`, `rio` + `window`, `acme` + `/mnt/acme`, `sam` + `samterm`, `stats`, `winwatch`, `tools/rterm` X11 + `--headless-gui`, and `gui-rio` QMP pixel-exact golden PNG CI test on amd64 & arm64. Deferred: `page`, `faces`. |
+| **P7** Real hardware | **Next** | Ryzen 9 7900X / X870E first, then Orange Pi 6 Plus (NVMe, RTL8125/8126, netboot, `rio`). |
 | **P8** Toolchain & self-hosting | Unblocked (parallel) | Custom Rust targets, APE2, Rust `std` port, cross-built LLVM/`rustc`/`cargo`, native reproducible rebuild. |
 | **P9** Accelerators & SoC | Blocked on P7 | IOMMU, `#H` user-space driver framework, `/dev/accel`, GPU/NPU/DPU, ACPI power & heterogeneous scheduler. |
 | **P10** Hardening → 1.0 | Blocked on P7–P9 | Fuzzing, crypto & `unsafe` audits, KASLR, MTE, man pages, installer & update tooling. |
@@ -239,18 +239,67 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
 
 ## P6: Graphics & interactive
 
-- Framebuffer from GOP, plus `virtio-gpu` (2D first) and `virtio-input`
-  built on P4's `virtio-pci` transport.
-- `#i` draw device with `memdraw`/`memlayer` rewritten in Rust; the draw
-  protocol modernized (32-bit color, alpha, high-DPI scale factor).
-- `libdraw`, `libframe`, `libplumb` equivalents in `libr`.
-- Fonts: free vector fonts (the Lucida fonts are not redistributable),
-  with a rasterizer we write that produces Plan 9-style subfonts on demand.
-- `rio`, `acme`, `sam`/`samterm`, `plumber`, `page`, `stats`, `winwatch`,
-  `faces` later.
+- Framebuffer from GOP, plus `virtio-gpu` (2D + 64×64 hardware cursor) and
+  `virtio-input` (keyboard + mouse + absolute tablet) built on P4's
+  `virtio-pci` transport.
+- `#i` draw device ([ADR 0013](adr/0013-draw-protocol.md)) powered by
+  `lib/memdraw` (`DrawServer`, 32-bit premultiplied `RGBA32`/`XRGB32`,
+  12 Porter-Duff ops, `MemLayer`/`MemScreen`, `/dev/draw/dpi`).
+- `lib/ttf` pure-integer Q24.8 fixed-point TrueType outline & analytic
+  antialiased scanline rasterizer (bit-identical across amd64/arm64) with
+  bundled SIL OFL 1.1 `LiberationSans-Regular.ttf` and
+  `LiberationMono-Regular.ttf`.
+- `lib/draw` (`Display`, `Font`, `MouseCtl`/`KeyboardCtl`, `menuhit`,
+  `Frame`) and `lib/plumb` (`PlumbMsg`, `plumb(6)` rules engine).
+- `plumber`/`plumb`, `rio`/`window`, `acme` (with `/mnt/acme` 9P fs),
+  `sam`/`samterm`, `stats`, `winwatch`, and host `tools/rterm` X11 +
+  `--headless-gui` bridge (`page` and `faces` deferred past P6).
 
-**Exit:** a full `rio` session in QEMU with `acme` editing files and the
-plumber routing; screenshots in CI compared against reference images.
+**Exit:** a full `rio` session in QEMU (`amd64` and `arm64`) with `acme`
+editing files, `plumber` routing, `winwatch`, `sam -d`, pixel-exact QMP
+`screendump` comparison against `oracle/screenshots/p6-rio-acme.png`, and
+host `rterm --headless-gui` remote `/mnt/term/dev/draw`.
+
+**Slices** (one commit each; amd64 + arm64 in CI):
+1. ✅ [ADR 0013](adr/0013-draw-protocol.md) and `lib/memdraw` (`#![forbid(unsafe_code)]`,
+   geometry, 12 Porter-Duff ops, `MemImage` raw + Plan 9 `Y` RLE,
+   `MemScreen`/`MemLayer`, `#i` wire codec, PNG/PPM codecs).
+2. ✅ Bundled `LiberationSans-Regular.ttf` + `LiberationMono-Regular.ttf`
+   (SIL OFL 1.1) and `lib/ttf` (`#![forbid(unsafe_code)]`, pure-integer
+   Q24.8 fixed-point `sfnt` parser, analytic antialiased scanline
+   rasterizer, Plan 9 `Subfont` strip builder).
+3. ✅ Kernel display abstraction (`display.rs`, GOP fallback with clean
+   `fbtext` handoff/panic restore) and `#![forbid(unsafe_code)]`
+   `virtio-gpu` 2D scanout + 64×64 BGRA hardware `cursorq`.
+4. ✅ Kernel `#m` (`devmouse`), `/dev/kbd` & `/dev/kbdin` (9front rune
+   stream falling back to `/dev/cons`), `#![forbid(unsafe_code)]`
+   `virtio-input` (keyboard/mouse/tablet), and `usb/kb` HID mouse/special
+   key extensions.
+5. ✅ Shared `memdraw::DrawServer` and kernel `#i` (`devdraw`:
+   `/dev/draw/{new,dpi,<n>/{ctl,data,colormap,refresh}}`, `/dev/screen`),
+   plus `tdraw` guest smoke test on amd64 & arm64.
+6. ✅ `r::thread::rfork_proc` (heap-lock-safe CoW `rfork`) and `lib/draw`
+   (`Display`, `Font` lazy `#i` subfont upload, `MouseCtl`/`KeyboardCtl`,
+   `menuhit`, `Frame`).
+7. ✅ Async deferred `Tread`/`Tflush` in `lib/9p::srv`, `lib/plumb`,
+   `cmd/plumber`, `plumb`, and `/sys/lib/plumb/{basic,fileaddr}`.
+8. ✅ `cmd/rio` multiplexing window system (`#i` public screen/layers,
+   per-window 9P `/dev` overlay, `/mnt/wsys` + `/srv/rio.<pid>`, terminal
+   `Frame`, B2/B3 menus, `rio -i`) and `/rc/bin/window`.
+9. ✅ `cmd/acme` multi-column programmer's editor (yellow/cyan palette,
+   B1/B1+B2/B1+B3/B2/B3 chording, Undo/Redo, external `|`/`<`/`>` +
+   `+Errors`, `/mnt/plumb/edit`, `/mnt/acme` 9P fs).
+10. ✅ `cmd/sam` (`sam -d` structural regexp engine + `samterm` graphical
+    frontend on `lib/draw` with `~~sam~~`, B2/B3 menus, and plumber).
+11. ✅ `stats`, `winwatch`, `/rc/bin/riostart`, and interactive `desktop`
+    profile helper.
+12. ✅ Host `tools/rterm` GUI extension (pure-Rust X11 Unix-socket client
+    with `~/.Xauthority`, `memdraw::DrawServer`-backed `/mnt/term/dev/*`,
+    `--gui` and `--headless-gui <out.png>`).
+13. ✅ P6 exit test (`gui-rio`) in `xtask` (`qmp.rs` QMP `screendump` +
+    `virtio-tablet`, `oracle/screenshots/p6-rio-acme.png` bit-identical
+    across amd64 & arm64, plus `rterm --headless-gui` remote `tdraw`),
+    full `xtask ci --all-profiles`, and doc catch-up.
 
 ## P7: Real hardware
 
@@ -330,6 +379,5 @@ host-tested before the kernel drivers arrive:
 
 | Track | Ready now? | Runs alongside |
 |---|---|---|
-| Graphics & interactive (P6) | Yes (next) | P7, P8 |
-| Real hardware bring-up (P7) | Yes | P6, P8 |
-| Toolchain & self-hosting (P8) | Yes | P6, P7 |
+| Real hardware bring-up (P7) | Yes (next) | P8 |
+| Toolchain & self-hosting (P8) | Yes | P7 |

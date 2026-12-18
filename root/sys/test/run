@@ -110,7 +110,7 @@ fn checkplumb {
 		plumb -w /tmp pfile.txt:2
 		got=`{plumb -r edit}
 		unmount /mnt/plumb
-		rm -f /tmp/pfile.txt
+		rm -f /srv/plumb.eve /tmp/pfile.txt
 		~ $"got 'dst=edit addr=2 data=/tmp/pfile.txt'
 	}
 }

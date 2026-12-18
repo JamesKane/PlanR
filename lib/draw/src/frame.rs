@@ -208,6 +208,9 @@ impl Frame {
 
     /// Ensures character index `pos` is visible inside the viewport.
     pub fn ensure_visible(&mut self, pos: usize, font: &mut Font) {
+        if self.inner_rect().is_empty() {
+            return;
+        }
         let lines = self.layout(font);
         let vis = self.visible_lines(font);
         let line_idx = lines

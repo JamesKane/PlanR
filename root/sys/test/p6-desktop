@@ -1,0 +1,75 @@
+#!/bin/rc
+# Deterministic P6 GUI exit test script launched by `rio -i /sys/test/p6-desktop`.
+# Assumes `ramfs` and `plumber` are already running in this namespace.
+
+echo alpha >/tmp/hello.txt
+echo beta >>/tmp/hello.txt
+echo gamma >>/tmp/hello.txt
+
+echo line1 >/tmp/plumb.txt
+echo line2 >>/tmp/plumb.txt
+echo line3 >>/tmp/plumb.txt
+
+echo alpha >/tmp/samtest.txt
+echo beta >>/tmp/samtest.txt
+echo gamma >>/tmp/samtest.txt
+
+echo p6-script-start >/dev/cons
+
+# 1. Fixed-geometry windows in deterministic order so IDs & labels match on amd64 & arm64.
+window -r 20 20 340 420 rc
+sleep 0.4
+window -r 20 440 340 748 winwatch
+sleep 0.4
+window -r 360 20 1004 748 acme /tmp/hello.txt
+echo p6-windows-sent >/dev/cons
+
+# 2. Wait for acme to post /srv/acme.eve and mount /mnt/acme.
+i=0
+while(! test -e /srv/acme.eve && ! ~ $i 60){
+	sleep 0.2
+	i=`{awk 'BEGIN{print '$i'+1}'}
+}
+if(! test -e /srv/acme.eve){
+	echo p6-fail: acme srv missing >/dev/cons
+	exit fail
+}
+mount /srv/acme.eve /mnt/acme
+
+# 3. Verify plumber -> acme live routing.
+plumb /tmp/plumb.txt:2
+i=0
+while(! grep -s /tmp/plumb.txt /mnt/acme/index && ! ~ $i 40){
+	sleep 0.2
+	i=`{awk 'BEGIN{print '$i'+1}'}
+}
+if(! grep -s /tmp/plumb.txt /mnt/acme/index){
+	echo p6-fail: plumber did not open /tmp/plumb.txt in acme >/dev/cons
+	exit fail
+}
+echo p6-plumb-acme-ok >/dev/cons
+
+# 4. Edit /tmp/hello.txt inside acme via /mnt/acme/1 and Put back to disk.
+echo 2 >/mnt/acme/1/addr
+echo BETA-EDITED >/mnt/acme/1/data
+echo put >/mnt/acme/1/ctl
+if(! grep -s BETA-EDITED /tmp/hello.txt){
+	echo p6-fail: acme Put did not persist edit >/dev/cons
+	exit fail
+}
+echo p6-acme-edit-ok >/dev/cons
+
+# 5. Verify sam -d structural regexp edit.
+echo ',x/beta/c/BETA/
+w
+q' | sam -d /tmp/samtest.txt >/dev/null
+if(! grep -s BETA /tmp/samtest.txt){
+	echo p6-fail: sam -d edit failed >/dev/cons
+	exit fail
+}
+echo p6-sam-ok >/dev/cons
+
+# 6. Focus acme cleanly and let winwatch finish a poll cycle so the frame is settled.
+echo current >/mnt/wsys/3/wctl
+sleep 1.2
+echo p6-desktop-ready >/dev/cons

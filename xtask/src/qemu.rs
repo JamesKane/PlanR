@@ -416,8 +416,24 @@ impl VmSession {
         m: Machine,
         net: &NetMode,
     ) -> Result<Self, String> {
+        Self::spawn_with_qmp(arch, profile, label, img, m, net, None)
+    }
+
+    pub(crate) fn spawn_with_qmp(
+        arch: Arch,
+        profile: &Profile,
+        label: &str,
+        img: &Path,
+        m: Machine,
+        net: &NetMode,
+        qmp_sock: Option<&Path>,
+    ) -> Result<Self, String> {
         let mut c = command_with_net(arch, profile, img, m, net, label)?;
         c.args(["-display", "none", "-serial", "stdio", "-monitor", "none"]);
+        if let Some(sock) = qmp_sock {
+            let _ = std::fs::remove_file(sock);
+            c.args(["-qmp", &format!("unix:{},server=on,wait=off", sock.display())]);
+        }
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         let mut child = c.spawn().map_err(|e| format!("{}: {e}", arch.qemu()))?;
         let stdin = child.stdin.take();

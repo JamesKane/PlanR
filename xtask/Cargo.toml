@@ -16,3 +16,4 @@ fat = { path = "../lib/fat" }
 gefs = { path = "../lib/gefs" }
 gpt = { path = "../lib/gpt" }
 ksyms = { path = "../lib/ksyms" }
+memdraw = { path = "../lib/memdraw" }
