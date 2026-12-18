@@ -528,6 +528,23 @@ mod tests {
             .filter(|d| d.hid.as_deref() == Some("PNP0D10") || d.cid.iter().any(|c| c == "PNP0D10"))
             .count();
         assert!(xhci_count >= 1, "opi6p must expose ACPI xHCI PNP0D10 devices");
+        // Verify DBG2 console \_SB.COM2 (MMIO 0x040d_0000) resolves its IRQ via AML _CRS.
+        let com2 = opi_devs
+            .iter()
+            .find(|d| {
+                d.path.ends_with(".COM2")
+                    || d.crs
+                        .iter()
+                        .any(|r| matches!(r, CrsResource::Mmio { base: 0x040d_0000, .. }))
+            })
+            .expect("opi6p must expose COM2 UART device in AML");
+        assert!(
+            com2.crs
+                .iter()
+                .any(|r| matches!(r, CrsResource::Irq { gsi, .. } if *gsi >= 32)),
+            "opi6p COM2 must expose a GIC SPI IRQ in _CRS, got {:?}",
+            com2.crs
+        );
         let regions = opi
             .iter()
             .filter(|(_, o)| matches!(o, AmlObject::OpRegion { .. }))

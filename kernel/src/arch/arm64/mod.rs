@@ -113,7 +113,8 @@ pub(crate) fn init_interrupts(acpi: Option<&System>, _config: &Config<'_>) -> Re
     let madt = acpi
         .and_then(|s| s.tables.madt())
         .ok_or("no MADT (ACPI is required, ADR 0003)")?;
-    gic::init(&madt)?;
+    let iort = acpi.and_then(|s| s.tables.iort());
+    gic::init(&madt, iort)?;
     let timer = acpi.and_then(|s| s.tables.gtdt()).map(|g| g.virtual_el1);
     let (ppi, edge) = match timer {
         Some(t) if (16..32).contains(&t.gsiv) => (t.gsiv, t.edge),

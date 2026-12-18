@@ -30,9 +30,18 @@ const CPUTYPE: Qid = Qid {
     vers: 0,
     ty: QTFILE,
 };
+const TOPOLOGY: Qid = Qid {
+    path: 2,
+    vers: 0,
+    ty: QTFILE,
+};
 
 fn dirgen(_: &Chan, i: usize) -> Option<Entry> {
-    (i == 0).then(|| Entry::new("cputype", CPUTYPE, 0, 0o444))
+    match i {
+        0 => Some(Entry::new("cputype", CPUTYPE, 0, 0o444)),
+        1 => Some(Entry::new("topology", TOPOLOGY, 0, 0o444)),
+        _ => None,
+    }
 }
 
 impl Dev for Arch {
@@ -58,6 +67,8 @@ impl Dev for Arch {
     fn stat(&self, c: &Chan) -> Result<Vec<u8>> {
         let e = if c.qid.is_dir() {
             Entry::new(chan::last_elem(c.name()), DIR, 0, DMDIR | 0o555)
+        } else if c.qid.path == TOPOLOGY.path {
+            Entry::new("topology", TOPOLOGY, 0, 0o444)
         } else {
             Entry::new("cputype", CPUTYPE, 0, 0o444)
         };
@@ -73,12 +84,21 @@ impl Dev for Arch {
         if c.qid.is_dir() {
             return dev::dirread_gen(c, buf, offset, &dirgen);
         }
-        let text = alloc::format!(
-            "{} {} {}\n",
-            arch::NAME,
-            clock::counter_hz() / 1_000_000,
-            cpu::online().count()
-        );
+        let text = if c.qid.path == TOPOLOGY.path {
+            let topo = crate::port::acpi::topology();
+            if topo.is_empty() {
+                alloc::format!("packages 1 clusters 1 cpus {}\n", cpu::online().count())
+            } else {
+                topo
+            }
+        } else {
+            alloc::format!(
+                "{} {} {}\n",
+                arch::NAME,
+                clock::counter_hz() / 1_000_000,
+                cpu::online().count()
+            )
+        };
         Ok(dev::read_bytes(text.as_bytes(), buf, offset))
     }
 }

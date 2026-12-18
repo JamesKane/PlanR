@@ -9,6 +9,7 @@
 //! The UART is also the console's input, when its interrupt is known
 //! (from SPCR, or the default's); `devcons` reads it.
 
+use alloc::string::String;
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -99,10 +100,14 @@ static HOLDER: AtomicUsize = AtomicUsize::new(NOBODY);
 const NOBODY: usize = usize::MAX;
 /// The UART's interrupt, if known.
 static IRQ: SpinLock<Option<SpcrIrq>> = SpinLock::new(None);
+/// When console came from DBG2 (which carries no IRQ), its ACPI namespace and
+/// MMIO base address so `acpi::init_bus` can resolve the GSI from AML `_CRS`.
+static DBG2_TARGET: SpinLock<Option<(String, u64)>> = SpinLock::new(None);
 
 pub(crate) fn init(acpi: Result<&System, &Unavailable>) -> ConsoleSource {
     let mut chosen = None;
     let mut irq = None;
+    let mut dbg2_target = None;
     if let Ok(sys) = acpi {
         if let Some(s) = sys.tables.spcr()
             && let Some(u) = Uart::from_acpi(s.kind, s.base)
@@ -113,7 +118,10 @@ pub(crate) fn init(acpi: Result<&System, &Unavailable>) -> ConsoleSource {
         if chosen.is_none() {
             chosen = sys.tables.dbg2().find_map(|d| {
                 let kind = d.uart()?;
-                Uart::from_acpi(kind, d.base?).map(|u| (u, ConsoleSource::Dbg2(kind)))
+                let base = d.base?;
+                let u = Uart::from_acpi(kind, base)?;
+                dbg2_target = Some((String::from(d.namespace), base.address));
+                Some((u, ConsoleSource::Dbg2(kind)))
             });
         }
     }
@@ -123,12 +131,23 @@ pub(crate) fn init(acpi: Result<&System, &Unavailable>) -> ConsoleSource {
     }
     CONSOLE.lock().uart = Some(uart);
     *IRQ.lock() = irq;
+    *DBG2_TARGET.lock() = dbg2_target;
     source
 }
 
 /// The console UART's interrupt, if known.
 pub(crate) fn input_irq() -> Option<SpcrIrq> {
     *IRQ.lock()
+}
+
+/// Sets the console UART's interrupt once resolved from AML `_CRS` (for `DBG2`).
+pub(crate) fn set_input_irq(irq: SpcrIrq) {
+    *IRQ.lock() = Some(irq);
+}
+
+/// Returns `(namespace, mmio_base)` if the console UART came from `DBG2`.
+pub(crate) fn dbg2_target() -> Option<(String, u64)> {
+    DBG2_TARGET.lock().clone()
 }
 
 /// Makes the UART interrupt when a byte arrives.

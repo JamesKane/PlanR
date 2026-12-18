@@ -23,6 +23,7 @@ use crate::println;
 // Distributor registers.
 const GICD_CTLR: u64 = 0x0000;
 const GICD_TYPER: u64 = 0x0004;
+const GICD_IIDR: u64 = 0x0008;
 const GICD_IGROUPR: u64 = 0x0080;
 const GICD_ISENABLER: u64 = 0x0100;
 const GICD_ICENABLER: u64 = 0x0180;
@@ -58,12 +59,14 @@ const PRIORITY: u8 = 0xa0;
 const SPURIOUS: u32 = 1020;
 
 static GICD: AtomicU64 = AtomicU64::new(0);
-/// Each CPU's redistributor (RD frame), by CPU index.
+/// Each CPU's redistributor (RD frame) virtual and physical addresses, by CPU index.
 static GICR: [AtomicU64; MAXCPU] = [const { AtomicU64::new(0) }; MAXCPU];
+static GICR_PHYS: [AtomicU64; MAXCPU] = [const { AtomicU64::new(0) }; MAXCPU];
 
-/// The mapped redistributor regions, as (virtual address, length).
+/// The mapped redistributor regions, as (physical base, virtual base, length).
 const MAX_REGIONS: usize = 16;
-static REGIONS: [(AtomicU64, AtomicU64); MAX_REGIONS] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; MAX_REGIONS];
+static REGIONS: [(AtomicU64, AtomicU64, AtomicU64); MAX_REGIONS] =
+    [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; MAX_REGIONS];
 static NREGIONS: AtomicUsize = AtomicUsize::new(0);
 
 fn rd32(addr: u64) -> u32 {
@@ -115,13 +118,14 @@ fn packed_affinity(mpidr: u64) -> u32 {
     ((mpidr >> 8) & 0xff00_0000) as u32 | (mpidr & 0x00ff_ffff) as u32
 }
 
-/// Finds the redistributor for affinity `aff` in a mapped region.
-fn find_redistributor(va: u64, len: u64, aff: u32) -> Option<u64> {
+/// Finds the redistributor for affinity `aff` in a mapped region, returning
+/// `(va, phys)`.
+fn find_redistributor(phys: u64, va: u64, len: u64, aff: u32) -> Option<(u64, u64)> {
     let mut off = 0;
     while off + 2 * SGI_FRAME <= len {
         let typer = rd64(va + off + GICR_TYPER);
         if (typer >> 32) as u32 == aff {
-            return Some(va + off);
+            return Some((va + off, phys + off));
         }
         if typer & GICR_TYPER_LAST != 0 {
             break;
@@ -141,7 +145,7 @@ const GICR_PWRR: u64 = 0x0024;
 /// diagnosing a CPU whose redistributor the walk did not find.
 fn dump_redistributors(aff: u32) {
     crate::println!("gic: no redistributor with affinity {aff:#x}; TYPER/PWRR every 128 KiB:");
-    for (va, len) in &REGIONS[..NREGIONS.load(Ordering::Acquire)] {
+    for (_, va, len) in &REGIONS[..NREGIONS.load(Ordering::Acquire)] {
         let (va, len) = (va.load(Ordering::Relaxed), len.load(Ordering::Relaxed));
         let mut off = 0;
         while off + 2 * SGI_FRAME <= len {
@@ -186,28 +190,45 @@ fn map_redistributors(madt: &Madt<'_>) -> Result<(), &'static str> {
 fn add_region(n: usize, base: u64, len: u64) -> Result<(), &'static str> {
     let slot = REGIONS.get(n).ok_or("too many redistributor regions")?;
     let va = mm::map_phys(base, len, MapKind::Device).ok_or("cannot map a redistributor")?;
-    slot.0.store(va, Ordering::Relaxed);
-    slot.1.store(len, Ordering::Relaxed);
+    slot.0.store(base, Ordering::Relaxed);
+    slot.1.store(va, Ordering::Relaxed);
+    slot.2.store(len, Ordering::Relaxed);
     Ok(())
 }
 
 /// Finds and records the calling CPU's redistributor.
 fn attach_redistributor() -> Result<(), &'static str> {
     let aff = packed_affinity(mpidr());
-    let rd = REGIONS[..NREGIONS.load(Ordering::Acquire)]
+    let (rd_va, rd_phys) = REGIONS[..NREGIONS.load(Ordering::Acquire)]
         .iter()
-        .find_map(|(va, len)| find_redistributor(va.load(Ordering::Relaxed), len.load(Ordering::Relaxed), aff))
+        .find_map(|(phys, va, len)| {
+            find_redistributor(
+                phys.load(Ordering::Relaxed),
+                va.load(Ordering::Relaxed),
+                len.load(Ordering::Relaxed),
+                aff,
+            )
+        })
         .ok_or_else(|| {
             dump_redistributors(aff);
             "no redistributor for this CPU"
         })?;
-    GICR[cpu::current().index()].store(rd, Ordering::Relaxed);
+    let idx = cpu::current().index();
+    GICR[idx].store(rd_va, Ordering::Relaxed);
+    GICR_PHYS[idx].store(rd_phys, Ordering::Relaxed);
     Ok(())
+}
+
+fn midr() -> u64 {
+    let v: u64;
+    // SAFETY: reads an ID register.
+    unsafe { asm!("mrs {}, midr_el1", out(reg) v, options(nomem, nostack)) };
+    v
 }
 
 /// Brings up the distributor, the boot CPU's redistributor and its CPU
 /// interface, with every interrupt disabled.
-pub(crate) fn init(madt: &Madt<'_>) -> Result<(), &'static str> {
+pub(crate) fn init(madt: &Madt<'_>, iort: Option<acpi::Iort<'static>>) -> Result<(), &'static str> {
     let (dist, version) = madt
         .entries()
         .find_map(|e| match e {
@@ -227,12 +248,14 @@ pub(crate) fn init(madt: &Madt<'_>) -> Result<(), &'static str> {
     init_distributor(me);
     init_cpu()?;
     let lines = 32 * ((rd32(va + GICD_TYPER) & 0x1f) + 1);
+    let iidr = rd32(va + GICD_IIDR);
     println!(
-        "gic: v{version} distributor at {dist:#x}, {} SPIs; cpu affinity {:#x}",
+        "gic: v{version} distributor at {dist:#x} (IIDR {iidr:#010x}), {} SPIs; cpu affinity {:#x} (MIDR {:#010x})",
         lines - 32,
-        packed_affinity(me)
+        packed_affinity(me),
+        midr() & 0xffff_ffff
     );
-    init_its(madt);
+    init_its(madt, iort);
     Ok(())
 }
 
@@ -374,6 +397,7 @@ pub(crate) fn disable_spi(id: u32) {
 // --- GICv3 ITS (Interrupt Translation Service) for PCIe MSI/MSI-X ---
 
 const GITS_CTLR: u64 = 0x0000;
+const GITS_IIDR: u64 = 0x0004;
 const GITS_TYPER: u64 = 0x0008;
 const GITS_CBASER: u64 = 0x0080;
 const GITS_CWRITER: u64 = 0x0088;
@@ -381,6 +405,7 @@ const GITS_CREADR: u64 = 0x0090;
 const GITS_BASER: u64 = 0x0100;
 const GITS_TRANSLATER_OFF: u64 = 0x1_0040;
 const GITS_BYTES: u64 = 0x2_0000;
+const GITS_CTLR_QUIESCENT: u32 = 1 << 31;
 
 const GICR_CTLR: u64 = 0x0000;
 const GICR_PROPBASER: u64 = 0x0070;
@@ -389,6 +414,7 @@ const GICR_PENDBASER: u64 = 0x0078;
 const ITS_CMD_SIZE: usize = 32;
 const ITS_QUEUE_PAGES: usize = 16; // 64 KiB command queue (order 4)
 const ITS_QUEUE_BYTES: usize = ITS_QUEUE_PAGES * 4096;
+const ITS_DMA_LIMIT: u64 = 1u64 << 32;
 
 struct ItsState {
     phys: u64,
@@ -397,7 +423,17 @@ struct ItsState {
     cmd_write: usize,
     rd_target: u64,
     next_lpi: u32,
+    device_limit: u32,
+    itt_entry_size: usize,
+    iort: Option<acpi::Iort<'static>>,
     itts: BTreeMap<u32, u64>,
+}
+
+/// Allocates `2^order` zeroed frames for GIC/ITS tables, preferring `<4 GiB`
+/// physical addresses so untranslated DMA works on platforms with high RAM
+/// banks (e.g. CIX Sky1).
+fn alloc_its_frames(order: usize) -> Option<u64> {
+    mm::alloc_frames_below(order, ITS_DMA_LIMIT).or_else(|| mm::alloc_frames(order))
 }
 
 static ITS: SpinLock<Option<ItsState>> = SpinLock::new(None);
@@ -475,7 +511,43 @@ impl ItsState {
     }
 }
 
-fn init_its(madt: &Madt<'_>) {
+/// Programs one `GITS_BASER<n>` with a flat table of at least `bytes`, trying
+/// 4 KiB, 16 KiB, and 64 KiB page sizes until the hardware accepts one.
+fn setup_its_baser(va: u64, idx: u64, baser: u64, bytes: usize) -> bool {
+    let reg = va + GITS_BASER + idx * 8;
+    let ty_bits = baser & (0b111u64 << 56);
+    for (ps_code, page_bytes) in [(0u64, 4096usize), (1u64, 16 * 1024), (2u64, 64 * 1024)] {
+        let pages = bytes.div_ceil(page_bytes).clamp(1, 256);
+        if pages * page_bytes < bytes && ps_code < 2 {
+            continue;
+        }
+        let alloc_bytes = (pages * page_bytes).max(page_bytes);
+        let order = alloc_bytes.div_ceil(4096).next_power_of_two().trailing_zeros() as usize;
+        let Some(tbl_phys) = alloc_its_frames(order) else {
+            return false;
+        };
+        if !tbl_phys.is_multiple_of(page_bytes as u64) {
+            continue;
+        }
+        clean_dcache(phys_to_virt(tbl_phys), 4096 << order);
+        // Valid(63) | RaWaWb(61:59=7) | Type(58:56) | Phys(47:12) | InnerShareable(11:10=1) | PageSize(9:8) | Pages-1
+        let val = (1u64 << 63)
+            | (7u64 << 59)
+            | ty_bits
+            | (tbl_phys & 0x0000_ffff_ffff_f000)
+            | (1u64 << 10)
+            | (ps_code << 8)
+            | ((pages as u64) - 1);
+        wr64(reg, val);
+        let got = rd64(reg);
+        if ((got >> 8) & 0x3) == ps_code && (got & (1u64 << 63)) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn init_its(madt: &Madt<'_>, iort: Option<acpi::Iort<'static>>) {
     let Some(its_phys) = madt.entries().find_map(|e| match e {
         MadtEntry::GicIts { base, .. } => Some(base),
         _ => None,
@@ -486,16 +558,27 @@ fn init_its(madt: &Madt<'_>) {
         return;
     };
 
-    // Disable ITS while programming base registers.
+    // Disable ITS and wait for Quiescent before programming base registers.
     wr32(va + GITS_CTLR, 0);
+    for _ in 0..1_000_000 {
+        if rd32(va + GITS_CTLR) & GITS_CTLR_QUIESCENT != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
     let typer = rd64(va + GITS_TYPER);
     let pta = (typer & (1 << 19)) != 0;
+    let itt_entry_size = ((typer >> 4) & 0xf) as usize + 1;
+    let dev_bits = ((typer >> 13) & 0x1f) as u32 + 1;
+    // Cover up to full 16-bit PCIe requester IDs (65,536 devices, e.g. Sky1
+    // buses 48..255 with RIDs 0x3000..0xffff).
+    let mut device_limit = 1u32 << dev_bits.min(16);
 
     // 1. Set up LPI property & pending tables on boot CPU's redistributor.
-    let Some(prop_phys) = mm::alloc_frames(2) else {
+    let Some(prop_phys) = alloc_its_frames(2) else {
         return;
     }; // 16 KiB
-    let Some(pend_phys) = mm::alloc_frames(4) else {
+    let Some(pend_phys) = alloc_its_frames(4) else {
         return;
     }; // 64 KiB
     let prop_va = phys_to_virt(prop_phys);
@@ -518,17 +601,11 @@ fn init_its(madt: &Madt<'_>) {
     wr32(r + GICR_CTLR, rd32(r + GICR_CTLR) | 1); // EnableLPIs
     dsb_sy();
 
-    // Compute redistributor target for MAPC/SYNC (either physical address or
-    // processor number from GICR_TYPER[23:8]).
+    // Compute redistributor target for MAPC/SYNC: when PTA=1, use the boot
+    // CPU's own matched redistributor physical address (NOT offset 0 of the
+    // GICR region, since e.g. CIX Sky1 boots on MPIDR 0xA00).
     let rd_target = if pta {
-        let rd_phys = madt
-            .entries()
-            .find_map(|e| match e {
-                MadtEntry::Gicr { base, .. } => Some(base),
-                _ => None,
-            })
-            .unwrap_or(0);
-        rd_phys & 0x000f_ffff_ffff_0000
+        GICR_PHYS[0].load(Ordering::Relaxed) & 0x000f_ffff_ffff_0000
     } else {
         let proc_num = (rd64(r + GICR_TYPER) >> 8) & 0xffff;
         proc_num << 16
@@ -539,21 +616,24 @@ fn init_its(madt: &Madt<'_>) {
         let reg = va + GITS_BASER + i * 8;
         let baser = rd64(reg);
         let ty = (baser >> 56) & 0x7;
-        if ty != 1 && ty != 4 {
-            continue;
-        }
-        // Allocate 64 KiB (16 x 4 KiB pages) flat table.
-        let Some(tbl_phys) = mm::alloc_frames(4) else {
-            return;
+        let entry_size = (((baser >> 48) & 0x1f) as usize) + 1;
+        let bytes = match ty {
+            1 => {
+                let most = (256 * 65536) / entry_size.max(1);
+                device_limit = device_limit.min(u32::try_from(most).unwrap_or(u32::MAX));
+                (device_limit as usize).saturating_mul(entry_size)
+            }
+            4 => MAXCPU.saturating_mul(entry_size).max(4096),
+            _ => continue,
         };
-        clean_dcache(phys_to_virt(tbl_phys), 64 * 1024);
-        // Valid(63) | RaWaWb(61:59=7) | InnerShareable(11:10=1) | PageSize=4K(9:8=0) | Pages-1=15
-        let val = (1u64 << 63) | (7u64 << 59) | (1u64 << 10) | (tbl_phys & 0x0000_ffff_ffff_f000) | 0x0f;
-        wr64(reg, val);
+        if !setup_its_baser(va, i, baser, bytes) {
+            println!("gic: ITS BASER[{i}] setup failed ({bytes} bytes); ITS disabled");
+            return;
+        }
     }
 
     // 3. Allocate 64 KiB command queue in GITS_CBASER.
-    let Some(cmd_phys) = mm::alloc_frames(4) else {
+    let Some(cmd_phys) = alloc_its_frames(4) else {
         return;
     };
     let cmd_va = phys_to_virt(cmd_phys);
@@ -564,6 +644,8 @@ fn init_its(madt: &Madt<'_>) {
     wr32(va + GITS_CTLR, 1);
     dsb_sy();
 
+    let has_iort = iort.is_some();
+    let iidr = rd32(va + GITS_IIDR);
     let mut state = ItsState {
         phys: its_phys,
         va,
@@ -571,21 +653,42 @@ fn init_its(madt: &Madt<'_>) {
         cmd_write: 0,
         rd_target,
         next_lpi: 8192,
+        device_limit,
+        itt_entry_size,
+        iort,
         itts: BTreeMap::new(),
     };
     state.cmd_mapc(0);
     state.cmd_invall(0);
     state.cmd_sync();
     *ITS.lock() = Some(state);
-    println!("gic: ITS at {its_phys:#x} ready (LPIs 8192..8448)");
+    println!(
+        "gic: ITS at {its_phys:#x} (IIDR {iidr:#010x}), {dev_bits}-bit devices (limit {device_limit}), LPIs 8192..8448{}",
+        if has_iort { ", IORT" } else { "" }
+    );
 }
 
-/// Allocates one LPI via the `GICv3` ITS for requester `dev_id` and `event_id`.
+/// Allocates one LPI via the `GICv3` ITS for requester `dev_id` (packed as
+/// `(segment << 16) | rid`) and `event_id`.
 pub(crate) fn its_alloc_msi(dev_id: u32, event_id: u32) -> crate::port::error::Result<crate::port::irq::MsiTarget> {
     let mut guard = ITS.lock();
     let Some(its) = guard.as_mut() else {
         return Err("no GICv3 ITS available".into());
     };
+    let segment = dev_id >> 16;
+    let rid = dev_id & 0xffff;
+    let its_dev_id = if let Some(ref iort) = its.iort
+        && let Some(rc) = iort.root_complex(segment)
+        && let Some((_, mapped)) = iort.its_device_id(&rc, rid)
+    {
+        mapped
+    } else {
+        rid
+    };
+    if its_dev_id >= its.device_limit {
+        return Err("ITS device ID exceeds device table limit".into());
+    }
+
     let mut lpi = its.next_lpi;
     while !intr::is_free(lpi as usize) {
         lpi += 1;
@@ -595,14 +698,16 @@ pub(crate) fn its_alloc_msi(dev_id: u32, event_id: u32) -> crate::port::error::R
     }
     its.next_lpi = lpi + 1;
 
-    if !its.itts.contains_key(&dev_id) {
-        let itt_phys = mm::alloc_frame().ok_or("out of memory for ITT")?;
-        clean_dcache(phys_to_virt(itt_phys), 4096);
-        its.cmd_mapd(dev_id, itt_phys, 7); // up to 256 events per device
-        its.itts.insert(dev_id, itt_phys);
+    if !its.itts.contains_key(&its_dev_id) {
+        let itt_bytes = (256usize * its.itt_entry_size).max(4096);
+        let order = itt_bytes.div_ceil(4096).next_power_of_two().trailing_zeros() as usize;
+        let itt_phys = alloc_its_frames(order).ok_or("out of memory for ITT")?;
+        clean_dcache(phys_to_virt(itt_phys), 4096 << order);
+        its.cmd_mapd(its_dev_id, itt_phys, 7); // up to 256 events per device
+        its.itts.insert(its_dev_id, itt_phys);
     }
-    its.cmd_mapti(dev_id, event_id, lpi, 0);
-    its.cmd_inv(dev_id, event_id);
+    its.cmd_mapti(its_dev_id, event_id, lpi, 0);
+    its.cmd_inv(its_dev_id, event_id);
     its.cmd_sync();
 
     Ok(crate::port::irq::MsiTarget {

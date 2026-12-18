@@ -27,11 +27,11 @@ pub(crate) struct PciAddr {
 }
 
 impl PciAddr {
-    /// 16-bit Requester ID (`bus<<8 | dev<<3 | func`), used as `GICv3` ITS
-    /// device ID on arm64.
+    /// Packed `(seg << 16) | (bus << 8) | (dev << 3) | func` requester ID for
+    /// `GICv3` ITS + ACPI `IORT` translation on arm64.
     #[allow(dead_code)]
     pub(crate) const fn requester_id(self) -> u32 {
-        ((self.bus as u32) << 8) | ((self.dev as u32) << 3) | (self.func as u32)
+        ((self.seg as u32) << 16) | ((self.bus as u32) << 8) | ((self.dev as u32) << 3) | (self.func as u32)
     }
 }
 

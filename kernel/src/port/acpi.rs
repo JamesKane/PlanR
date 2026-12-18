@@ -1,15 +1,19 @@
 //! ACPI glue: physical memory access for `lib/acpi`, and the boot report.
 
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use acpi::aml::{AmlContext, CrsResource, NullHost};
-use acpi::{Acpi, CacheKind, Error, Gas, Iort, IortKind, PhysMem, Pptt, PpttNode, Signature};
+use acpi::{Acpi, CacheKind, Error, Gas, Iort, IortKind, PhysMem, Pptt, PpttNode, Signature, SpcrIrq};
 use bootinfo::phys_to_virt;
 use devtree::{BusIdent, Resource};
 
-use crate::port::devmgr;
 use crate::port::lock::SpinLock;
 use crate::port::mm::{self, MapKind};
+use crate::port::{console, devmgr};
 use crate::println;
 
 /// Physical memory as the kernel sees it: the direct map for RAM, and
@@ -69,7 +73,47 @@ pub(crate) struct S5Info {
 
 static S5_INFO: SpinLock<Option<S5Info>> = SpinLock::new(None);
 static RESET_INFO: SpinLock<Option<(Gas, u8)>> = SpinLock::new(None);
+static TOPOLOGY: SpinLock<String> = SpinLock::new(String::new());
 static AML_DEVICES: SpinLock<usize> = SpinLock::new(0);
+
+/// Returns a human-readable CPU topology summary derived from ACPI `PPTT` (if
+/// present), exposed via `#P/topology`.
+pub(crate) fn topology() -> String {
+    TOPOLOGY.lock().clone()
+}
+
+/// Normalizes an ACPI namespace path so `\_SB_.COM2` matches `\_SB.COM2`.
+fn norm_acpi_path(path: &str) -> String {
+    let trimmed = path.trim_start_matches('\\');
+    let mut out = String::with_capacity(trimmed.len());
+    for (i, seg) in trimmed.split('.').enumerate() {
+        if i > 0 {
+            out.push('.');
+        }
+        out.push_str(seg.trim_end_matches('_'));
+    }
+    out
+}
+
+/// Attempts to resolve a `DBG2` console UART's interrupt GSI from an AML
+/// device's `_CRS` by matching either normalized ACPI path or MMIO base.
+fn try_resolve_dbg2_irq(dev: &acpi::aml::AcpiDevice, want_ns: &str, want_base: u64) {
+    let ns_match = !want_ns.is_empty() && norm_acpi_path(&dev.path) == want_ns;
+    let mmio_match = want_base != 0
+        && dev
+            .crs
+            .iter()
+            .any(|r| matches!(r, CrsResource::Mmio { base, .. } if *base == want_base));
+    if (ns_match || mmio_match)
+        && let Some(gsi) = dev.crs.iter().find_map(|r| match r {
+            CrsResource::Irq { gsi, .. } => Some(*gsi),
+            _ => None,
+        })
+    {
+        console::set_input_irq(SpcrIrq::Gsi(gsi));
+        println!("console: resolved DBG2 {} IRQ -> GSI {gsi}", dev.path);
+    }
+}
 
 /// Returns cached ACPI S5 power-off parameters if discovered from FADT + AML.
 #[allow(dead_code)]
@@ -123,11 +167,22 @@ pub(crate) fn init_bus(sys: Option<&System>) {
         });
     }
 
+    let dbg2 = console::input_irq()
+        .is_none()
+        .then(console::dbg2_target)
+        .flatten()
+        .map(|(ns, base)| (norm_acpi_path(&ns), base));
+
     let root = devmgr::root_id();
     let mut added = 0usize;
     for dev in ctx.devices(&mut host) {
         if !dev.is_present() {
             continue;
+        }
+        if console::input_irq().is_none()
+            && let Some((ref want_ns, want_base)) = dbg2
+        {
+            try_resolve_dbg2_irq(&dev, want_ns, want_base);
         }
         let Some(hid) = dev.hid else {
             continue;
@@ -293,18 +348,32 @@ fn dump_bytes(name: &dyn core::fmt::Display, phys: u64, len: usize) {
 fn report_pptt(p: Pptt<'_>) {
     let (mut cpus, mut packages) = (0, 0);
     let mut first = None;
+    let mut clusters: BTreeMap<u32, usize> = BTreeMap::new();
     for n in p.nodes() {
         if let PpttNode::Processor(n) = n {
             if n.flags.leaf() {
                 cpus += 1;
                 first = first.or(Some(n));
+                if let Some(parent) = n.parent {
+                    *clusters.entry(parent).or_insert(0) += 1;
+                }
             }
             if n.flags.physical_package() {
                 packages += 1;
             }
         }
     }
-    crate::print!("pptt: {cpus} processors, {packages} packages");
+    let cluster_count = clusters.len();
+    crate::print!("pptt: {cpus} processors, {packages} packages, {cluster_count} cluster(s)");
+    let mut topo = format!("packages {packages} clusters {cluster_count} cpus {cpus}");
+    if !clusters.is_empty() {
+        topo.push_str(" sizes");
+        for &count in clusters.values() {
+            let _ = write!(topo, " {count}");
+        }
+    }
+    topo.push('\n');
+    *TOPOLOGY.lock() = topo;
     if let Some(cpu) = first {
         crate::print!("; caches of the first:");
         if p.caches(cpu).next().is_none() {
