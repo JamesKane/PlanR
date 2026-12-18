@@ -45,6 +45,7 @@ dependencies = [
  "ninep",
  "r",
  "regexp",
+ "sec",
 ]
 
 [[package]]
@@ -148,6 +149,7 @@ dependencies = [
  "net",
  "ninep",
  "regs",
+ "sec",
 ]
 
 [[package]]

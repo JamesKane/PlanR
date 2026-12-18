@@ -178,6 +178,7 @@ net = { path = "../../lib/net" }
 ninep = { path = "../../lib/9p", features = ["server"] }
 r = { path = "../../lib/r" }
 regexp = { path = "../../lib/regexp" }
+sec = { path = "../../lib/sec" }
 
 [lints]
 workspace = true
@@ -287,5 +288,23 @@ bench = false
 [[bin]]
 name = "srv"
 path = "src/bin/srv.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "tlsclient"
+path = "src/bin/tlsclient.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "tlssrv"
+path = "src/bin/tlssrv.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "hget"
+path = "src/bin/hget.rs"
 test = false
 bench = false

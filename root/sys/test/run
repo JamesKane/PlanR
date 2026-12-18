@@ -107,6 +107,15 @@ fn checknetcmds {
 		status=''
 }
 check netcmds checknetcmds
+fn checktls {
+	tlssrv -1 -e -a 'tcp!127.0.0.1!8443' &
+	srvpid=$apid
+	sleep 0.2
+	got=`{echo 'hello-tls13-devtls' | tlsclient -s localhost 'tcp!127.0.0.1!8443'}
+	wait $srvpid
+	~ $"got hello-tls13-devtls
+}
+check '#a/tls' checktls
 
 # The programs: what each is run as, and the status it should exit
 # with after its name and pid: '' for a normal exit, trap for a trap.

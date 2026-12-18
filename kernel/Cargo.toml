@@ -27,6 +27,7 @@ logring = { path = "../lib/logring" }
 net = { path = "../lib/net" }
 ninep = { path = "../lib/9p" }
 regs = { path = "../lib/regs" }
+sec = { path = "../lib/sec" }
 
 [lints]
 workspace = true

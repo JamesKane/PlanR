@@ -21,7 +21,7 @@ use crate::port::chan::{Chan, Walkqid};
 use crate::port::error::{ENONEXIST, ENOTDIR, EPERM, ESHORT, Result};
 use crate::port::{
     devarch, devcons, devdup, devenv, devether, devip, devmnt, devpipe, devpnp, devproc, devroot, devrtc, devsd,
-    devsrv, devusb,
+    devsrv, devtls, devusb,
 };
 
 /// The host owner, who owns everything until there are other users.
@@ -71,7 +71,7 @@ pub(crate) trait Dev: Sync {
 }
 
 /// Every device, in the order `#c/drivers` lists them.
-pub(crate) fn all() -> [&'static dyn Dev; 15] {
+pub(crate) fn all() -> [&'static dyn Dev; 16] {
     [
         &devroot::ROOT,
         &devcons::CONS,
@@ -88,6 +88,7 @@ pub(crate) fn all() -> [&'static dyn Dev; 15] {
         &devusb::USB,
         &devether::ETHER,
         &devip::IP,
+        &devtls::TLS,
     ]
 }
 

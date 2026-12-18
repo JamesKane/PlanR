@@ -21,6 +21,7 @@ pub mod p256;
 pub mod rsa;
 pub mod sha2;
 pub mod sha3;
+pub mod tls;
 pub mod x509;
 
 #[cfg(test)]
