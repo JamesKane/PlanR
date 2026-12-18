@@ -116,6 +116,37 @@ fn checktls {
 	~ $"got hello-tls13-devtls
 }
 check '#a/tls' checktls
+fn checkauth {
+	@{
+		rfork n
+		mkdir -p /tmp/keys /tmp/factotum /tmp/secvault
+		if(! auth/keyfs -m /tmp/keys -f /tmp/keys.enc -k masterpass)
+			exit keyfs
+		echo 'add alice planr.local alicepass' >/tmp/keys/ctl
+		echo 'add cpu1 planr.local cpupass' >/tmp/keys/ctl
+		if(! test -e /tmp/keys/alice/key)
+			exit keycheck
+		if(! auth/factotum -m /tmp/factotum -a 'tcp!127.0.0.1!1567' -k 'key proto=p9r1 dom=planr.local user=alice !password=alicepass' -k 'key proto=p9r1 dom=planr.local user=cpu1 !password=cpupass')
+			exit factotum
+		if(! grep -s 'user=alice' /tmp/factotum/ctl)
+			exit factctl
+		auth/secstored -1 -d /tmp/secvault -a 'tcp!127.0.0.1!15356' -u eve -p vaultpass &
+		sp1=$apid
+		sleep 0.2
+		echo 'secret-factotum-key' | auth/secstore -s 'tcp!127.0.0.1!15356' -u eve -p vaultpass -P factotum
+		wait $sp1
+		auth/secstored -1 -d /tmp/secvault -a 'tcp!127.0.0.1!15356' -u eve -p vaultpass &
+		sp2=$apid
+		sleep 0.2
+		got=`{auth/secstore -s 'tcp!127.0.0.1!15356' -u eve -p vaultpass -g factotum}
+		wait $sp2
+		unmount /tmp/factotum
+		unmount /tmp/keys
+		rm -rf /tmp/keys /tmp/factotum /tmp/secvault /tmp/keys.enc
+		~ $"got secret-factotum-key
+	}
+}
+check auth checkauth
 
 # The programs: what each is run as, and the status it should exit
 # with after its name and pid: '' for a normal exit, trap for a trap.

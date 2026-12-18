@@ -64,6 +64,7 @@ strip = "debuginfo"
 strip = "debuginfo"
 [profile.dev.package.cmds]
 strip = "debuginfo"
+opt-level = "s"
 [profile.release.package.cmds]
 strip = "debuginfo"
 [profile.dev.package.awk]

@@ -45,6 +45,7 @@ name = "cmds"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "auth",
  "flate",
  "gpt",
  "ndb",

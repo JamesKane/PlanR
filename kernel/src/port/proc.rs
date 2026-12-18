@@ -784,17 +784,20 @@ fn choose_cpu(p: &Proc) -> usize {
 
 fn enqueue(cpu: usize, p: Arc<Proc>) {
     let pri = p.pri();
-    QUEUES[cpu].lock().q[pri].push_back(p);
-    QUEUED[cpu].fetch_add(1, Ordering::Relaxed);
+    let mut q = QUEUES[cpu].lock();
+    q.q[pri].push_back(p);
+    QUEUED[cpu].fetch_add(1, Ordering::Release);
 }
 
 /// The next thread for this CPU at priority `min` or above: from its own
 /// queue, else taken from another CPU's.
 fn pick(me: usize, min: usize) -> Option<Arc<Proc>> {
-    let mine = QUEUES[me].lock().take(min, false);
-    if let Some(p) = mine {
-        QUEUED[me].fetch_sub(1, Ordering::Relaxed);
-        return Some(p);
+    {
+        let mut q = QUEUES[me].lock();
+        if let Some(p) = q.take(min, false) {
+            QUEUED[me].fetch_sub(1, Ordering::Release);
+            return Some(p);
+        }
     }
     for c in cpu::online().map(cpu::Cpu::index).filter(|&c| c != me) {
         if QUEUED[c].load(Ordering::Relaxed) == 0 {

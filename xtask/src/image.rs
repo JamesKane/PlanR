@@ -8,7 +8,7 @@ use gpt::{Guid, Partition, SECTOR};
 use crate::arch::Arch;
 
 /// Whole-disk size. Generous for an ESP; the file is mostly zeros.
-const DISK_BYTES: u64 = 64 << 20;
+const DISK_BYTES: u64 = 128 << 20;
 /// First partition at 1 MiB, the usual alignment.
 const ESP_FIRST_LBA: u64 = 2048;
 
@@ -72,9 +72,9 @@ pub(crate) fn write_gefs(
     files: &[(String, Vec<u8>, u32)],
     out: &Path,
 ) -> Result<(), String> {
-    const GEFS_DISK_BYTES: u64 = 128 << 20;
-    const ESP_SECTORS: u64 = 131_072; // 64 MiB
-    const GEFS_FIRST_LBA: u64 = ESP_FIRST_LBA + ESP_SECTORS; // 65 MiB (16 KiB aligned)
+    const GEFS_DISK_BYTES: u64 = 192 << 20;
+    const ESP_SECTORS: u64 = 196_608; // 96 MiB
+    const GEFS_FIRST_LBA: u64 = ESP_FIRST_LBA + ESP_SECTORS; // 97 MiB (16 KiB aligned)
 
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
     let mut root = Dir::default();
