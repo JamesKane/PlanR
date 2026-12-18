@@ -139,6 +139,37 @@ time. That boot saves the first boot's log to `\planr\last.log` on the
 stick and halts showing `log: … boot 2`. Read the file back on brimstone
 with the stick mounted read-only.
 
+### Installing on a board's own NVMe
+
+Done on the Orange Pi 6 Plus (FreeBSD, 2026-12-18): Plan R booted from its
+own NVMe and reached the `rio` desktop (`hw-desktop.ini`: `root=gefs`,
+`desktop=1`, `net=dhcp`). The disk is found by serial, never by name, and
+the Plan R partitions go into the largest free region of the designated
+NVMe only (the X870E's second NVMe has under 1 GiB free since the FreeBSD
+and ZFS partitions went on it, so it needs space made first).
+
+1. **Partition** (the board's own OS decides which script):
+   `scripts/provision-planr-nvme.sh --machine <m> [--apply]` on Linux,
+   `scripts/provision-planr-nvme-freebsd.sh --machine <m> [--apply]` on
+   FreeBSD. Both are dry runs without `--apply`. They add `planr-esp`
+   (512 MiB FAT32) and `planr-gefs` (16 GiB, Plan 9 type) and touch no
+   other partition. The FreeBSD script formats the ESP with 4 KiB clusters
+   (`-c 8`), since 512 MiB has too few clusters for FAT32 at the default.
+2. **Deploy:** `cargo xtask deploy --machine <m> --host <address> --gefs
+   --config scripts/hw-desktop.ini` (always a release build; `--dry-run`
+   checks the serial and labels and stages nothing). On Linux it installs
+   over `sudo`. On FreeBSD there is no sudo or doas, so it stages the files
+   and a generated `install.sh` in `/tmp/planr-deploy` and the root step is
+   `su -m root -c 'sh /tmp/planr-deploy/install.sh'` on the board.
+3. **Boot entry:** the entry is `Plan R NVMe` (not `Plan R`, which is the
+   USB stick's entry from `boot-once.sh`), and `BootNext` selects it for
+   one boot. FreeBSD's `efibootmgr -c` puts a new entry first in
+   `BootOrder` and inactive; `install.sh` activates it, puts the old order
+   back and exits with an error if it can't. `BootOrder` was identical
+   before and after on the Orange Pi.
+4. Reboot (`shutdown -r now` on the board). The next reset after Plan R
+   returns to the usual OS.
+
 ### Storage safety rule
 
 Any `xtask` command that writes physical media (P7 `deploy`) must refuse

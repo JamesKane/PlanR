@@ -799,8 +799,11 @@ fn images(opts: &Opts) -> Result<Vec<PathBuf>, String> {
 fn run_deploy(opts: &Opts) -> Result<(), String> {
     let machine_name = opts.machine.as_deref().ok_or("deploy requires --machine x870e|opi6p")?;
     let m = deploy::lookup_machine(machine_name)?;
+    // Always a release build: a debug kernel's AML interpreter frames overflow
+    // the 64 KiB kernel stack on the X870E's DSDT (docs/HARDWARE.md).
     let build_opts = Opts {
         arches: vec![m.arch],
+        release: true,
         ..opts.clone()
     };
     let built = build(&build_opts)?.remove(0);

@@ -1362,6 +1362,19 @@ image with `--release`):
      board's network checks ran or skipped with the link still down was not
      checked. The xHCI ktest finds controllers by PCI class only, and the
      board's xHCI hosts are ACPI `PNP0D10`, so it probably skips there.
+   - **Orange Pi 6 Plus booted Plan R from its own NVMe on 2026-12-18**
+     (`nda1`, the Samsung 990 PRO, serial `S7LANU0Y715456L`): `planr-esp`
+     `nda1p10`, `planr-gefs` `nda1p11`, entry `Boot0006 "Plan R NVMe"`,
+     `BootNext` once; `rio` came up on the framebuffer with `stats`,
+     `winwatch`, `rc`, `acme` and a pointer (mouse plugged in at boot).
+     How: `docs/HARDWARE.md`, "Installing on a board's own NVMe". The
+     board runs FreeBSD (the Ubuntu partition goes when the ZFS work ends),
+     so `xtask deploy` and `provision-planr-nvme-freebsd.sh` handle
+     FreeBSD; the root step is a generated `install.sh` run with `su`.
+     Not done: the X870E (its second NVMe has 997 MiB free), a boot with
+     no `BootNext`, netboot on hardware, 9P over Ethernet on hardware.
+     **USB hot-plug does not exist**: the xHCI driver enumerates the root
+     ports once at attach and `usb/usbd` scans `#u/usb` once from `termrc`.
    - `ktest` now repeats each failed test with its reason just before the
      `N passed, M failed` line, since the screen scrolls the first ones
      away.

@@ -107,18 +107,18 @@ if [[ -n "$ESP_PART" ]]; then
 fi
 
 # Register UEFI entry with --create-only (NEVER modifies BootOrder!).
-if ! efibootmgr | grep -q 'Plan R'; then
+if ! efibootmgr | grep -q 'Plan R NVMe'; then
     PART_NUM=""
     if [[ -n "$ESP_PART" ]]; then
         PART_NUM="$(echo "$ESP_PART" | sed -E 's/.*p([0-9]+)$/\1/')"
     fi
-    run efibootmgr --create-only --disk "$DISK" --part "${PART_NUM:-3}" --label "Plan R" --loader "$EFI_LOADER"
+    run efibootmgr --create-only --disk "$DISK" --part "${PART_NUM:-3}" --label "Plan R NVMe" --loader "$EFI_LOADER"
 else
-    echo "UEFI boot entry 'Plan R' already exists"
+    echo "UEFI boot entry 'Plan R NVMe' already exists"
 fi
 
 if [[ "$SET_BOOTNEXT" -eq 1 ]]; then
-    BOOTNUM="$(efibootmgr | awk '/Plan R/{sub(/^Boot/,"",$1); sub(/\*$/,"",$1); print $1; exit}')"
+    BOOTNUM="$(efibootmgr | awk '/Plan R NVMe/{sub(/^Boot/,"",$1); sub(/\*$/,"",$1); print $1; exit}')"
     if [[ -n "$BOOTNUM" ]]; then
         run efibootmgr -n "$BOOTNUM"
     fi
