@@ -130,10 +130,16 @@ impl File<'_> {
         unsafe { ((*self.ptr()).set_info)(self.ptr(), &raw const guid, len, buf.as_ptr().cast()) }.to_result()
     }
 
-    /// Writes all of `buf` at the current position.
+    /// Writes all of `buf` at the current position in at most 32 KiB chunks.
+    ///
+    /// Some AMI UEFI firmware (observed on Gigabyte X870E BIOS F2) returns
+    /// `EFI_UNSUPPORTED` when asked to write a large buffer (e.g. ~180 KiB from
+    /// above 4 GiB) in a single `EFI_FILE_PROTOCOL.Write` call, leaving a
+    /// zero-length file with orphaned clusters. Chunking to 32 KiB avoids this.
     pub fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+        const MAX_CHUNK: usize = 32 * 1024;
         while !buf.is_empty() {
-            let mut len = buf.len();
+            let mut len = buf.len().min(MAX_CHUNK);
             // SAFETY: valid buffer and length.
             unsafe { ((*self.ptr()).write)(self.ptr(), &raw mut len, buf.as_ptr().cast()) }.to_result()?;
             if len == 0 {

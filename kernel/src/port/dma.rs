@@ -149,14 +149,23 @@ pub(crate) struct DmaBuf {
     owner: Option<DeviceId>,
 }
 
+/// 4 GiB physical address boundary for 32-bit DMA rings and untranslated
+/// physical `PCIe` DMA (avoids CIX Sky1's `0x80_0000_0000` high-RAM hang prior
+/// to `SMMUv3` in P9).
+pub(crate) const DMA_LIMIT_4G: u64 = 1u64 << 32;
+/// 64 GiB fallback limit when no usable RAM remains below 4 GiB (still strictly
+/// below Sky1's `0x80_0000_0000` bank).
+const DMA_LIMIT_FALLBACK: u64 = 1u64 << 36;
+
 impl DmaBuf {
     /// Allocates at least `bytes` of zeroed, physically contiguous,
-    /// page-aligned DMA memory and records the grant for `owner`.
-    pub(crate) fn alloc(owner: Option<DeviceId>, bytes: usize) -> Result<Self> {
+    /// page-aligned DMA memory strictly below `max_phys` and records the grant
+    /// for `owner`.
+    pub(crate) fn alloc_below(owner: Option<DeviceId>, bytes: usize, max_phys: u64) -> Result<Self> {
         const PAGE_SZ: usize = 4096;
         let pages = bytes.max(1).div_ceil(PAGE_SZ);
         let order = pages.next_power_of_two().trailing_zeros() as usize;
-        let phys = mm::alloc_frames(order).ok_or(ENOMEM)?;
+        let phys = mm::alloc_frames_below(order, max_phys).ok_or(ENOMEM)?;
         let virt = phys_to_virt(phys);
         if let Some(id) = owner {
             devmgr::ledger_add_dma(id);
@@ -168,6 +177,13 @@ impl DmaBuf {
             len: PAGE_SZ << order,
             owner,
         })
+    }
+
+    /// Allocates at least `bytes` of zeroed, physically contiguous,
+    /// page-aligned DMA memory (preferring `< 4 GiB`, falling back to `< 64 GiB`)
+    /// and records the grant for `owner`.
+    pub(crate) fn alloc(owner: Option<DeviceId>, bytes: usize) -> Result<Self> {
+        Self::alloc_below(owner, bytes, DMA_LIMIT_4G).or_else(|_| Self::alloc_below(owner, bytes, DMA_LIMIT_FALLBACK))
     }
 
     /// Physical (DMA) base address of this buffer.
@@ -250,6 +266,9 @@ pub(crate) mod ktests {
             let mut buf = DmaBuf::alloc(None, 6000).map_err(|_| "dma alloc failed")?;
             if buf.phys() % PAGE != 0 || buf.len() != 8192 {
                 return Err("dma buffer not 8 KiB page-aligned".into());
+            }
+            if buf.phys().saturating_add(buf.len() as u64) > super::DMA_LIMIT_4G {
+                return Err("dma buffer exceeded 4 GiB limit".into());
             }
             if buf.as_slice().iter().any(|&b| b != 0) {
                 return Err("dma buffer not zeroed".into());

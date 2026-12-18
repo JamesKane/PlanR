@@ -127,6 +127,15 @@ pub(crate) fn alloc_frames(order: usize) -> Option<u64> {
     Some(frame)
 }
 
+/// Allocates `2^order` zeroed, contiguous physical pages strictly below
+/// physical address `max_phys`.
+pub(crate) fn alloc_frames_below(order: usize, max_phys: u64) -> Option<u64> {
+    let frame = FRAMES.lock().alloc_below(order, max_phys)?;
+    // SAFETY: the block is usable RAM, inside the direct map, and ours.
+    unsafe { core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, PAGE_BYTES << order) };
+    Some(frame)
+}
+
 /// Frees what [`alloc_frames`] returned. Freeing anything else is a kernel
 /// bug, and panics.
 ///

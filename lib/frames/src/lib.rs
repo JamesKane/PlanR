@@ -214,6 +214,44 @@ impl Frames {
         Some(block)
     }
 
+    /// Allocates a block of `2^order` pages, aligned to its size, whose entire
+    /// physical range `[phys, phys + (PAGE << order))` lies strictly below
+    /// `max_phys` (i.e. `end <= max_phys`).
+    ///
+    /// Used for 32-bit DMA descriptor rings (e.g. `RTL8125`/`RTL8126`, `xHCI`
+    /// with `AC64=0`) and to keep untranslated `PCIe` DMA below high RAM banks
+    /// (such as CIX Sky1's `0x80_0000_0000` region prior to `SMMUv3`).
+    pub fn alloc_below(&mut self, order: usize, max_phys: u64) -> Option<u64> {
+        if order >= ORDERS {
+            return None;
+        }
+        let want_bytes = PAGE << order;
+        let mut chosen = None;
+        'outer: for k in order..ORDERS {
+            let mut cur = self.heads[k];
+            while cur != NIL {
+                if cur.checked_add(want_bytes).is_some_and(|e| e <= max_phys) {
+                    chosen = Some((k, cur));
+                    break 'outer;
+                }
+                // SAFETY: `cur` is a free block on order `k`'s list.
+                cur = unsafe { (*self.link(cur)).next };
+            }
+        }
+        let (found, block) = chosen?;
+        let arena = *self.arena(block, PAGE << found)?;
+        // SAFETY: `block` is a free block on order `found`'s list.
+        unsafe { self.unlink(&arena, block, found) };
+        // Splitting keeps the lower half `block`, so `[block, block + want_bytes)`
+        // stays guaranteed `<= max_phys`.
+        for k in (order..found).rev() {
+            // SAFETY: the upper half is in the arena and now free.
+            unsafe { self.push(&arena, block + (PAGE << k), k) };
+        }
+        self.free_pages -= 1 << order;
+        Some(block)
+    }
+
     /// Frees a block [`alloc`](Frames::alloc) returned, merging it with its
     /// free buddies.
     ///
@@ -479,5 +517,34 @@ mod tests {
             free(&mut f, b, o).unwrap();
         }
         assert_eq!(f.free_pages(), n);
+    }
+
+    #[test]
+    fn alloc_below_respects_limit_and_splits_low_half() {
+        let mut ram = Ram::new(256);
+        let mut f = ram.frames();
+        // Low arena: [BASE, BASE + 128*PAGE), high arena: [BASE + 128*PAGE, BASE + 256*PAGE).
+        let mid = BASE + 128 * PAGE;
+        let low_n = add(&mut f, BASE, mid);
+        let high_n = add(&mut f, mid, ram.end());
+        assert_eq!(f.free_pages(), low_n + high_n);
+
+        // Request strictly below `mid`: must only return blocks from the low arena,
+        // even though high arena blocks sit at the front of the free lists!
+        let mut low_blocks = Vec::new();
+        while let Some(p) = f.alloc_below(2, mid) {
+            assert!(p + (PAGE << 2) <= mid, "block {p:#x} exceeded limit {mid:#x}");
+            low_blocks.push(p);
+        }
+        assert!(!low_blocks.is_empty());
+        // Remaining free pages in the high arena are still allocatable with no limit.
+        let hi = f.alloc(2).unwrap();
+        assert!(hi >= mid);
+
+        free(&mut f, hi, 2).unwrap();
+        for p in low_blocks {
+            free(&mut f, p, 2).unwrap();
+        }
+        assert_eq!(f.free_pages(), low_n + high_n);
     }
 }
