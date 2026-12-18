@@ -8,7 +8,9 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use r::{Access, OpenFlags, OpenMode};
@@ -17,6 +19,8 @@ r::main!(run);
 
 const MOD_CTRL: u8 = 0x11;
 const MOD_SHIFT: u8 = 0x22;
+const MOD_ALT: u8 = 0x44;
+const KEY_TAB: u8 = 0x2b;
 
 /// Translates a USB HID Usage Page 0x07 scancode and modifier mask into a byte.
 fn decode_hid_key(mods: u8, code: u8) -> Option<u8> {
@@ -60,6 +64,11 @@ fn decode_hid_key(mods: u8, code: u8) -> Option<u8> {
         _ => return None,
     };
     Some(if shift { shifted } else { plain })
+}
+
+/// Alt+Tab is not a character: rio takes it as a request to change windows.
+fn is_alt_tab(mods: u8, code: u8) -> bool {
+    code == KEY_TAB && mods & MOD_ALT != 0
 }
 
 /// Translates USB HID navigation/function scancodes to Plan 9 PUA runes.
@@ -108,13 +117,236 @@ fn decode_mouse_report(report: &[u8]) -> Option<alloc::string::String> {
     Some(format!("m {dx} {dy} {b}"))
 }
 
+/// Where one field sits in an input report: bit offset from the start of the report (the report
+/// ID's byte included), width in bits, and whether it is signed.
+#[derive(Clone, Copy, Default)]
+struct Field {
+    off: u32,
+    size: u32,
+    signed: bool,
+    present: bool,
+}
+
+/// A mouse's input report, as its report descriptor lays it out. `id` is 0 when the report has no
+/// Report ID, else the first byte of every report of this kind.
+#[derive(Default)]
+struct MouseMap {
+    id: u8,
+    buttons: Field,
+    x: Field,
+    y: Field,
+    wheel: Field,
+}
+
+/// Reads the bits `size` wide at bit `off` of `report` (little-endian, LSB first); bits past the
+/// end of the report read as 0.
+fn extract(report: &[u8], off: u32, size: u32, signed: bool) -> i32 {
+    let mut v: u32 = 0;
+    for k in 0..size.min(32) {
+        let bit = off + k;
+        let byte = (bit / 8) as usize;
+        if byte < report.len() && (report[byte] >> (bit % 8)) & 1 == 1 {
+            v |= 1 << k;
+        }
+    }
+    if signed && size > 0 && size < 32 && v & (1 << (size - 1)) != 0 {
+        v |= !0u32 << size;
+    }
+    v.cast_signed()
+}
+
+/// The state a report descriptor's items build up while it is read.
+#[derive(Default)]
+struct DescState {
+    page: u32,
+    logical_min: i32,
+    size: u32,
+    count: u32,
+    id: u8,
+    /// The usages named since the last main item, each as page << 16 | usage.
+    usages: Vec<u32>,
+    depth: u32,
+    in_mouse: bool,
+    found: bool,
+    /// Bit position in the next input item, per report ID.
+    pos: BTreeMap<u8, u32>,
+    map: MouseMap,
+}
+
+impl DescState {
+    /// An Input item with `flags` (bit 0 set: constant): records where the mouse's fields are.
+    fn input(&mut self, flags: u32) {
+        let start = *self.pos.entry(self.id).or_insert(if self.id == 0 { 0 } else { 8 });
+        if self.in_mouse && flags & 1 == 0 {
+            if self.page == 9 {
+                self.map.id = self.id;
+                self.map.buttons = Field {
+                    off: start,
+                    size: self.count * self.size,
+                    signed: false,
+                    present: true,
+                };
+            } else if self.page == 1 {
+                for n in 0..self.count {
+                    let usage = self
+                        .usages
+                        .get(n as usize)
+                        .or(self.usages.last())
+                        .map_or(0, |u| u & 0xffff);
+                    let field = Field {
+                        off: start + n * self.size,
+                        size: self.size,
+                        signed: self.logical_min < 0,
+                        present: true,
+                    };
+                    match usage {
+                        0x30 => {
+                            self.map.id = self.id;
+                            self.map.x = field;
+                        }
+                        0x31 => self.map.y = field,
+                        0x38 => self.map.wheel = field,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.pos.insert(self.id, start + self.size * self.count);
+    }
+
+    /// A main item other than Input: collections open and close; the usages are used up.
+    fn main_item(&mut self, tag: u8) {
+        match tag {
+            0xa => {
+                if self.depth == 0 {
+                    self.in_mouse = !self.found && self.page == 1 && self.usages.last() == Some(&((1 << 16) | 2));
+                }
+                self.depth += 1;
+            }
+            0xc => {
+                self.depth = self.depth.saturating_sub(1);
+                if self.depth == 0 && self.in_mouse {
+                    self.in_mouse = false;
+                    self.found = self.map.x.present && self.map.y.present;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Finds the first Generic Desktop Mouse application collection in a HID report descriptor and
+/// where its buttons, X, Y and wheel are in the input report. None if it has no mouse with X and Y.
+fn parse_mouse(desc: &[u8]) -> Option<MouseMap> {
+    let mut st = DescState::default();
+    let mut at = 0usize;
+    while at < desc.len() {
+        let prefix = desc[at];
+        if prefix == 0xfe {
+            // A long item: length byte, tag byte, then the data.
+            at += 3 + usize::from(*desc.get(at + 1)?);
+            continue;
+        }
+        let len = match prefix & 3 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        if at + 1 + len > desc.len() {
+            break;
+        }
+        let mut raw = [0u8; 4];
+        raw[..len].copy_from_slice(&desc[at + 1..at + 1 + len]);
+        let value = u32::from_le_bytes(raw);
+        let signed = match len {
+            1 => i32::from(raw[0].cast_signed()),
+            2 => i32::from(i16::from_le_bytes([raw[0], raw[1]])),
+            4 => i32::from_le_bytes(raw),
+            _ => 0,
+        };
+        at += 1 + len;
+        let tag = prefix >> 4;
+        match (prefix >> 2) & 3 {
+            1 => match tag {
+                0 => st.page = value,
+                1 => st.logical_min = signed,
+                7 => st.size = value,
+                8 => st.id = raw[0],
+                9 => st.count = value,
+                _ => {}
+            },
+            2 if tag == 0 => st.usages.push((st.page << 16) | (value & 0xffff)),
+            0 => {
+                if tag == 0x8 {
+                    st.input(value);
+                } else {
+                    st.main_item(tag);
+                }
+                st.usages.clear();
+            }
+            _ => {}
+        }
+    }
+    st.found.then_some(st.map)
+}
+
+/// A report from a mouse with a report descriptor, as a `#m/mousein` line; None for a report of
+/// another ID (a mouse's consumer-control or vendor reports share its endpoint).
+fn decode_mouse_map(m: &MouseMap, r: &[u8]) -> Option<String> {
+    if m.id != 0 && r.first() != Some(&m.id) {
+        return None;
+    }
+    let raw = if m.buttons.present {
+        extract(r, m.buttons.off, m.buttons.size, false)
+    } else {
+        0
+    };
+    let mut b = 0u32;
+    if raw & 1 != 0 {
+        b |= 1;
+    }
+    if raw & 4 != 0 {
+        b |= 2;
+    }
+    if raw & 2 != 0 {
+        b |= 4;
+    }
+    let dx = extract(r, m.x.off, m.x.size, m.x.signed);
+    let dy = extract(r, m.y.off, m.y.size, m.y.signed);
+    if m.wheel.present {
+        let w = extract(r, m.wheel.off, m.wheel.size, m.wheel.signed);
+        if w > 0 {
+            b |= 8;
+        } else if w < 0 {
+            b |= 16;
+        }
+    }
+    Some(format!("m {dx} {dy} {b}"))
+}
+
+/// `hex` ("05010902…") as bytes; a bad digit ends it.
+fn unhex(hex: &[u8]) -> Vec<u8> {
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    hex.as_chunks::<2>()
+        .0
+        .iter()
+        .map_while(|pair| Some(nib(pair[0])? << 4 | nib(pair[1])?))
+        .collect()
+}
+
 /// Decodes newly pressed keys from an 8-byte USB HID boot keyboard report
 /// compared to the previous report's 6-key array.
 fn decode_report(prev: [u8; 6], report: [u8; 8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mods = report[0];
     for &code in &report[2..8] {
-        if code < 4 || prev.contains(&code) {
+        if code < 4 || prev.contains(&code) || is_alt_tab(mods, code) {
             continue;
         }
         if let Some(ch) = decode_hid_key(mods, code) {
@@ -139,19 +371,155 @@ fn self_test() -> Result<(), &'static str> {
     if decode_report(prev, r2) != b"i\r" {
         return Err("hid i+Enter failed");
     }
+    if decode_report([0; 6], [0x04, 0, 0x2b, 0, 0, 0, 0, 0]) != b"" || !is_alt_tab(0x40, 0x2b) {
+        return Err("hid Alt+Tab failed");
+    }
+    if decode_report([0; 6], [0, 0, 0x2b, 0, 0, 0, 0, 0]) != b"\t" {
+        return Err("hid Tab failed");
+    }
     if decode_hid_special(0x52) != Some('\u{F00E}') {
         return Err("hid Kup failed");
     }
     if decode_mouse_report(&[0x03, 0x05, 0xfb]).as_deref() != Some("m 5 -5 5") {
         return Err("hid mouse decode failed");
     }
+    // A Corsair mouse's second interface: Report ID 1, 32 buttons, 16-bit X and Y, 8-bit wheel.
+    let corsair = unhex(
+        b"05010902a10185010901a1000509190129201500250195207501810205010930\
+          093116018026ff7f75109502810609381581257f750895018106c0c0050c0901\
+          a1018502150025017501950409e209cd09b509b6816275019504810175089506\
+          8101c006c1ff0902a1018503150026ff000902953f75088102c006c2ff0903a1\
+          01850e150026ff00953f750809038102c0",
+    );
+    if corsair.len() != 145 {
+        return Err("hid unhex failed");
+    }
+    let Some(m) = parse_mouse(&corsair) else {
+        return Err("hid mouse descriptor not found");
+    };
+    if m.id != 1 || (m.buttons.off, m.buttons.size) != (8, 32) || (m.x.off, m.x.size) != (40, 16) {
+        return Err("hid mouse descriptor layout wrong");
+    }
+    if (m.y.off, m.wheel.off, m.wheel.size) != (56, 72, 8) {
+        return Err("hid mouse descriptor layout wrong (y, wheel)");
+    }
+    // Left button, +5, -5, wheel up; and a report of another ID.
+    let rep = [0x01, 0x01, 0, 0, 0, 0x05, 0x00, 0xfb, 0xff, 0x01];
+    if decode_mouse_map(&m, &rep).as_deref() != Some("m 5 -5 9") {
+        return Err("hid corsair report decode failed");
+    }
+    if decode_mouse_map(&m, &[0x03, 0, 0]).is_some() {
+        return Err("hid foreign report id not skipped");
+    }
+    // The same mouse's boot interface: no Report ID, 5 buttons, 8-bit X, Y and wheel.
+    let boot = unhex(
+        b"05010902a1010901a10005091901290515002501950575018102950175038101\
+          05010930093109381581257f750895038106950375088101c0c0",
+    );
+    let Some(m) = parse_mouse(&boot) else {
+        return Err("hid boot mouse descriptor not found");
+    };
+    if m.id != 0 || (m.buttons.off, m.buttons.size) != (0, 5) || (m.x.off, m.y.off, m.wheel.off) != (8, 16, 24) {
+        return Err("hid boot mouse descriptor layout wrong");
+    }
+    if decode_mouse_map(&m, &[0x01, 0x05, 0xfb, 0x00, 0, 0, 0]).as_deref() != Some("m 5 -5 1") {
+        return Err("hid boot report decode failed");
+    }
     Ok(())
+}
+
+/// Adds a line to the kernel's kept console output (`cat /dev/kmesg`), where a
+/// driver with no terminal of its own can say what it sees.
+fn klog(msg: &str) {
+    let Ok(path) = r::cstr(b"#c/kmesg") else {
+        return;
+    };
+    let Ok(fd) = r::open(
+        &path,
+        OpenMode {
+            access: Access::Write,
+            flags: OpenFlags::empty(),
+        },
+    ) else {
+        return;
+    };
+    let line = format!("usb/kb: {msg}\n");
+    let _ = r::write(fd, line.as_bytes());
+    let _ = r::close(fd);
+}
+
+/// `bytes` as hex, for the log.
+fn hex(bytes: &[u8]) -> alloc::string::String {
+    use core::fmt::Write as _;
+    let mut s = alloc::string::String::new();
+    for b in bytes {
+        let _ = write!(s, "{b:02x} ");
+    }
+    s
+}
+
+fn run_mouse(ep_fd: r::Fd, map: Option<&MouseMap>) -> Result<(), &'static str> {
+    let c_min = r::cstr(b"#m/mousein").map_err(|_| "bad mousein path")?;
+    let min_fd = r::open(
+        &c_min,
+        OpenMode {
+            access: Access::Write,
+            flags: OpenFlags::empty(),
+        },
+    )
+    .map_err(|_| "cannot open #m/mousein")?;
+    let mut buf = [0u8; 64];
+    let mut last_buttons = 0u8;
+    let mut reports = 0u32;
+    match map {
+        Some(m) => klog(&format!(
+            "mouse: report id {}, buttons {}+{}, x {}+{}, y {}+{}, wheel {}+{}",
+            m.id, m.buttons.off, m.buttons.size, m.x.off, m.x.size, m.y.off, m.y.size, m.wheel.off, m.wheel.size
+        )),
+        None => klog("mouse: boot protocol layout"),
+    }
+    klog("mouse: reading reports");
+    loop {
+        match r::read(ep_fd, &mut buf) {
+            Ok(n) if n >= 3 => {
+                last_buttons = buf[0];
+                reports += 1;
+                // The first few raw reports show what a real mouse sends.
+                if reports <= 3 {
+                    klog(&format!("mouse: report {reports}: {}", hex(&buf[..n])));
+                }
+                let msg = match map {
+                    Some(m) => decode_mouse_map(m, &buf[..n]),
+                    None => decode_mouse_report(&buf[..n]),
+                };
+                if let Some(msg) = msg {
+                    let _ = r::write(min_fd, msg.as_bytes());
+                } else if reports <= 3 {
+                    klog("mouse: report not decoded");
+                }
+            }
+            Ok(_) => {
+                let _ = r::sleep(10);
+            }
+            Err(e) => {
+                klog(&format!("mouse: read ended after {reports} report(s): {e}"));
+                if last_buttons != 0 {
+                    let _ = r::write(min_fd, b"m 0 0 0");
+                }
+                let _ = r::close(min_fd);
+                let _ = r::close(ep_fd);
+                return Ok(());
+            }
+        }
+    }
 }
 
 fn run(args: r::Args) -> Result<(), &'static str> {
     let mut ep_dir = None;
     let mut mouse_mode = false;
-    for arg in args.iter().skip(1) {
+    let mut report_desc: Option<Vec<u8>> = None;
+    let mut it = args.iter().skip(1);
+    while let Some(arg) = it.next() {
         if arg == b"-t" {
             return self_test();
         }
@@ -159,10 +527,15 @@ fn run(args: r::Args) -> Result<(), &'static str> {
             mouse_mode = true;
             continue;
         }
+        if arg == b"-d" {
+            // The device's report descriptor, in hex, as `usb/usbd` read it.
+            report_desc = it.next().map(unhex);
+            continue;
+        }
         ep_dir = core::str::from_utf8(arg).ok();
     }
     let Some(dir) = ep_dir else {
-        r::eprintln!("usage: usb/kb [-t] [-m] <ep_dir>");
+        r::eprintln!("usage: usb/kb [-t] [-m [-d <report descriptor hex>]] <ep_dir>");
         return Err("usage");
     };
 
@@ -175,34 +548,15 @@ fn run(args: r::Args) -> Result<(), &'static str> {
             flags: OpenFlags::empty(),
         },
     )
-    .map_err(|_| "cannot open usb ep data")?;
+    .map_err(|_| {
+        klog(&format!("cannot open {data_path}"));
+        "cannot open usb ep data"
+    })?;
+    klog(&format!("{} on {dir}", if mouse_mode { "mouse" } else { "keyboard" }));
 
     if mouse_mode {
-        let c_min = r::cstr(b"#m/mousein").map_err(|_| "bad mousein path")?;
-        let min_fd = r::open(
-            &c_min,
-            OpenMode {
-                access: Access::Write,
-                flags: OpenFlags::empty(),
-            },
-        )
-        .map_err(|_| "cannot open #m/mousein")?;
-        let mut buf = [0u8; 8];
-        loop {
-            match r::read(ep_fd, &mut buf) {
-                Ok(n) if n >= 3 => {
-                    if let Some(msg) = decode_mouse_report(&buf[..n]) {
-                        let _ = r::write(min_fd, msg.as_bytes());
-                    }
-                }
-                Ok(_) => {
-                    let _ = r::sleep(10);
-                }
-                Err(_) => {
-                    let _ = r::sleep(20);
-                }
-            }
-        }
+        let map = report_desc.as_deref().and_then(parse_mouse);
+        return run_mouse(ep_fd, map.as_ref());
     }
 
     let c_kbdin = r::cstr(b"#c/kbdin").map_err(|_| "bad kbdin path")?;
@@ -228,7 +582,11 @@ fn run(args: r::Args) -> Result<(), &'static str> {
                 for &code in &buf[2..8] {
                     if code >= 4
                         && !prev.contains(&code)
-                        && let Some(sp) = decode_hid_special(code)
+                        && let Some(sp) = if is_alt_tab(buf[0], code) {
+                            Some('\u{F0A7}') // KALTTAB
+                        } else {
+                            decode_hid_special(code)
+                        }
                     {
                         let mut msg = [0u8; 8];
                         msg[0] = b'c';
@@ -243,7 +601,9 @@ fn run(args: r::Args) -> Result<(), &'static str> {
                 let _ = r::sleep(10);
             }
             Err(_) => {
-                let _ = r::sleep(20);
+                let _ = r::close(kbdin_fd);
+                let _ = r::close(ep_fd);
+                return Ok(());
             }
         }
     }

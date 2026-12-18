@@ -37,6 +37,7 @@ const FILES: &[(&str, u64, u64, u32)] = &[
     ("drivers", 2, 0, 0o444),
     ("kbd", 15, 0, 0o444),
     ("kbdin", 16, 0, 0o220),
+    ("kmesg", 18, 0, 0o662),
     ("kbin", 13, 0, 0o220),
     ("null", 3, 0, 0o666),
     ("osversion", 4, 0, 0o444),
@@ -67,6 +68,7 @@ const QRANDOM: u64 = 14;
 const QKBD: u64 = 15;
 const QKBDIN: u64 = 16;
 const QWATCHDOG: u64 = 17;
+const QKMESG: u64 = 18;
 
 /// The longest `sysname` buffer in 9front (`devcons.c`: `char tmp[256]`).
 const SYSNAME_MAX: usize = 256;
@@ -203,6 +205,7 @@ impl Dev for Cons {
                 KBD_QUEUE.read(&s, buf)
             }
             QNULL => Ok(0),
+            QKMESG => Ok(console::klog_read(offset, buf)),
             QZERO => {
                 buf.fill(0);
                 Ok(buf.len())
@@ -246,6 +249,10 @@ impl Dev for Cons {
             }
             QWATCHDOG => {
                 crate::port::watchdog::ctl(buf)?;
+                Ok(buf.len())
+            }
+            QKMESG => {
+                console::klog_append(buf);
                 Ok(buf.len())
             }
             _ => Err(EPERM.into()),

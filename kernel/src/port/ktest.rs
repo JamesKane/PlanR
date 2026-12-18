@@ -148,6 +148,10 @@ const TESTS: &[(&str, TestFn)] = &[
         "console: output kept in the log ring",
         console::ktests::ring_records_output,
     ),
+    (
+        "console: output kept for /dev/kmesg",
+        console::ktests::klog_records_output,
+    ),
     ("clock: counter advances", clock::ktests::counter_advances),
     ("intr: self-IPI delivered", intr::ktests::self_ipi_delivered),
     ("clock: ticks arrive at HZ", clock::ktests::ticks_arrive),

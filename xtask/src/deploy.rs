@@ -249,8 +249,9 @@ check() {{ # provider label
 check "$ESP" planr-esp
 [ -z "$GEFS" ] || check "$GEFS" planr-gefs
 
+# -v: entries outside BootOrder (the ones we make) are listed only with it.
 bootnum() {{
-	efibootmgr | awk -v l="* $LABEL" '{{ s = $0; sub(/^[+ ]*/, "", s) }}
+	efibootmgr -v | awk -v l="* $LABEL" '{{ s = $0; sub(/^[+ ]*/, "", s) }}
 		s ~ /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/ && index(s, l) {{ print substr(s, 5, 4); exit }}'
 }}
 bootorder() {{ efibootmgr | sed -n 's/^BootOrder *: *//p' | tr -d ' '; }}
@@ -617,6 +618,10 @@ Providers:\n\
             let _ = std::fs::remove_file(&path);
             assert!(st.success(), "sh -n failed on:\n{sh}");
             assert!(sh.contains("SERIAL=S7LANU0Y715456L"));
+            assert!(
+                sh.contains("efibootmgr -v | awk"),
+                "bootnum must list unreferenced entries"
+            );
             assert!(sh.contains("check \"$ESP\" planr-esp"));
             assert_eq!(sh.contains("efibootmgr -o \"$old\""), boot);
             assert_eq!(sh.contains("bs=1m"), gefs.is_some());

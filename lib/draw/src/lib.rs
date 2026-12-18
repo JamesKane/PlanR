@@ -19,7 +19,7 @@ pub use display::{
     Display,
 };
 pub use event::{
-    KBS, KDEL, KDOWN, KEND, KEOF, KESC, KHOME, KINS, KLEFT, KNAK, KPGDOWN, KPGUP, KRIGHT, KSOH, KUP, KWORD,
+    KALTTAB, KBS, KDEL, KDOWN, KEND, KEOF, KESC, KHOME, KINS, KLEFT, KNAK, KPGDOWN, KPGUP, KRIGHT, KSOH, KUP, KWORD,
     KeyboardCtl, Mouse, MouseCtl, parse_kbd_msg, parse_mouse_msg, read_snarf, set_cursor, warp_mouse, write_snarf,
 };
 pub use font::{DEFAULT_MONO_PATH, DEFAULT_SANS_PATH, Font};

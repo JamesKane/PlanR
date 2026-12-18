@@ -1,0 +1,7 @@
+#!/bin/rc
+# Kernel and driver log (usbd, usb/kb, ...) in a window of its own, then a shell.
+# On a board with no serial this is where a hot-plug can be followed. The wait
+# lets the USB drivers finish first, so the first dump has their lines.
+sleep 10
+cat /dev/kmesg
+rc -i

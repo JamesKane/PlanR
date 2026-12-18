@@ -26,6 +26,8 @@ pub const KPGDOWN: char = '\u{F013}';
 pub const KINS: char = '\u{F014}';
 pub const KEND: char = '\u{F018}';
 pub const KDOWN: char = '\u{F800}';
+/// Alt-Tab: rio takes it and moves focus to the next window; no window sees it.
+pub const KALTTAB: char = '\u{F0A7}';
 
 /// Decoded mouse event from `/dev/mouse`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

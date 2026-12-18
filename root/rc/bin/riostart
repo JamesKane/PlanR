@@ -3,4 +3,6 @@
 window -r 16 16 336 160 stats -lm
 window -r 16 172 336 420 winwatch
 window -r 16 432 336 752 rc
+# Under acme; Alt-Tab brings it up (rio cycles the lowest window to the top).
+window -r 348 16 1008 752 klogwin
 window -r 348 16 1008 752 acme

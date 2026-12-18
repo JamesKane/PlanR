@@ -18,8 +18,8 @@ use alloc::vec::Vec;
 
 use abi::{BindFlags, RforkFlags as F};
 use draw::{
-    COL_GREY_BG, COL_RIO_ACTIVE, COL_RIO_INACTIVE, COL_WHITE, Display, Font, KBS, KDEL, KDOWN, KEOF, KNAK, KPGDOWN,
-    KPGUP, KUP, Menu, Mouse, MouseCtl, Point, Rectangle, menuhit, parse_kbd_msg, parse_mouse_msg,
+    COL_GREY_BG, COL_RIO_ACTIVE, COL_RIO_INACTIVE, COL_WHITE, Display, Font, KALTTAB, KBS, KDEL, KDOWN, KEOF, KNAK,
+    KPGDOWN, KPGUP, KUP, Menu, Mouse, MouseCtl, Point, Rectangle, menuhit, parse_kbd_msg, parse_mouse_msg,
 };
 use ninep::srv::Srv;
 use plumb::PlumbMsg;
@@ -393,7 +393,27 @@ impl RioApp {
         }
     }
 
+    /// Alt-Tab: raises and focuses the lowest visible window, so repeated
+    /// presses walk through every window. The way to change windows with no
+    /// working mouse.
+    fn cycle_focus(&mut self) {
+        let next = {
+            let st = self.state.lock();
+            st.z_order
+                .iter()
+                .copied()
+                .find(|id| st.windows.get(id).is_some_and(|w| !w.hidden))
+        };
+        if let Some(id) = next {
+            self.focus_window(id);
+        }
+    }
+
     fn handle_kbd(&mut self, ch: char) {
+        if ch == KALTTAB {
+            self.cycle_focus();
+            return;
+        }
         let Some(fid) = self.state.lock().focused else {
             return;
         };

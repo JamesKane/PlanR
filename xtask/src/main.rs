@@ -1427,6 +1427,129 @@ const NETBOOT_INPUT: &[qemu::Typed] = &[qemu::Typed {
     send: b"echo p7-netboot-^ok && echo halt >/dev/reboot\r",
 }];
 
+/// USB hot-plug CI test via QMP (`device_add` / `device_del` / `input-send-event`):
+/// verifies root-port hot-plug + live HID mouse movement into `/dev/mousein`,
+/// root-port hot-unplug + `usb/kb -m` exit, USB hub + downstream mouse hot-plug
+/// and live movement, recursive hub teardown on unplug, and hardware slot reuse
+/// on re-plug.
+#[allow(clippy::too_many_lines)]
+fn run_usb_hotplug_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) -> Result<(), String> {
+    const CONFIG_USB_HP: &str = "# Plan R USB hot-plug CI test\n";
+    let imgs = write_images(built, "planr-usb-hotplug.img", CONFIG_USB_HP)?;
+
+    for (b, img) in built.iter().zip(&imgs) {
+        let arch = b.arch;
+        let profile = &arch.profiles()[0];
+        let name = format!("{arch}/{} usb-hotplug", profile.name);
+        let step = (|| -> Result<(), String> {
+            let m = qemu::Machine {
+                cpus: qemu::CPUS,
+                reboot: false,
+                nvme: false,
+                ahci: false,
+                xhci: true,
+                net: false,
+                gpu: false,
+                input: false,
+            };
+            let bdir = build_dir(arch);
+            let qmp_sock = bdir.join("qmp-usb-hotplug.sock");
+            let mut vm = qemu::VmSession::spawn_with_qmp(
+                arch,
+                profile,
+                "usb-hotplug",
+                img,
+                m,
+                &qemu::NetMode::None,
+                Some(&qmp_sock),
+            )?;
+            vm.wait_for("init: starting /bin/rc", timeout)?;
+
+            let mut qmp = qmp::QmpClient::connect(&qmp_sock, std::time::Duration::from_secs(10))?;
+
+            // Start usbd (enumerates initial usb-kbd synchronously, then forks hot-plug daemon).
+            vm.send(b"usb/usbd && echo hp-usbd-^ready\r")?;
+            vm.wait_for("hp-usbd-ready", timeout)?;
+
+            // Verify initial keyboard is present and no mouse or `kb -m` exists yet.
+            vm.send(
+                b"if(usb/usbd -l | grep -s 03/01/01 && ! { usb/usbd -l | grep -s 03/01/02 } && ! { ps -a | grep -s '[k]b -m' }) echo hp-init-^ok\r",
+            )?;
+            vm.wait_for("hp-init-ok", timeout)?;
+
+            // 1. Hot-plug a USB mouse onto the root xHCI bus and verify live input.
+            qmp.device_add("usb-mouse", "hotmouse", "xhci0.0", None)?;
+            vm.wait_for("class=03/01/02", timeout)?;
+            vm.send(
+                b"done=0; for(i in 1 2 3 4 5 6 7 8 9 10){ if(~ $done 0){ if(usb/usbd -l | grep -s 03/01/02 && ps -a | grep -s '[k]b -m'){ done=1; echo 'A 100 100 0' >/dev/mousein; echo hp-plug-^ok }; if not sleep 0.2 } }\r",
+            )?;
+            vm.wait_for("hp-plug-ok", timeout)?;
+            qmp.move_rel_mouse(25, 15)?;
+            vm.send(
+                b"done=0; for(i in 1 2 3 4 5 6 7 8 9 10){ if(~ $done 0){ got=`{cat /dev/mousein}; if(~ $got(2) 125 && ~ $got(3) 115){ done=1; echo hp-move-^ok }; if not sleep 0.2 } }\r",
+            )?;
+            vm.wait_for("hp-move-ok", timeout)?;
+
+            // 2. Hot-unplug the mouse and verify endpoints vanish, `kb -m` exits, and kbd survives.
+            qmp.device_del("hotmouse")?;
+            vm.send(
+                b"done=0; for(i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15){ if(~ $done 0){ if(! { usb/usbd -l | grep -s 03/01/02 } && ! { ps -a | grep -s '[k]b -m' } && { usb/usbd -l | grep -s 03/01/01 }){ done=1; echo hp-unplug-^ok }; if not sleep 0.2 } }\r",
+            )?;
+            vm.wait_for("hp-unplug-ok", timeout)?;
+
+            // 3. Hot-plug a USB hub on root port 3, then a USB mouse on port 3.1 behind the hub, and verify live input.
+            qmp.device_add("usb-hub", "hothub", "xhci0.0", Some("3"))?;
+            vm.wait_for("class=09/", timeout)?;
+            qmp.device_add("usb-mouse", "hubmouse", "xhci0.0", Some("3.1"))?;
+            vm.wait_for("class=03/01/02", timeout)?;
+            vm.send(
+                b"done=0; for(i in 1 2 3 4 5 6 7 8 9 10){ if(~ $done 0){ if(usb/usbd -l | grep -s 'class=09/' && usb/usbd -l | grep -s 03/01/02 && ps -a | grep -s '[k]b -m'){ done=1; echo 'A 200 200 0' >/dev/mousein; echo hp-hub-plug-^ok }; if not sleep 0.2 } }\r",
+            )?;
+            vm.wait_for("hp-hub-plug-ok", timeout)?;
+            qmp.move_rel_mouse(-30, 20)?;
+            vm.send(
+                b"done=0; for(i in 1 2 3 4 5 6 7 8 9 10){ if(~ $done 0){ got=`{cat /dev/mousein}; if(~ $got(2) 170 && ~ $got(3) 220){ done=1; echo hp-hub-move-^ok }; if not sleep 0.2 } }\r",
+            )?;
+            vm.wait_for("hp-hub-move-ok", timeout)?;
+
+            // 4. Hot-unplug the hub while the child mouse is still attached (recursive teardown).
+            qmp.device_del("hothub")?;
+            vm.send(
+                b"done=0; for(i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15){ if(~ $done 0){ if(! { usb/usbd -l | grep -s 'class=09/' } && ! { usb/usbd -l | grep -s 03/01/02 } && ! { ps -a | grep -s '[k]b -m' }){ done=1; echo hp-hub-unplug-^ok }; if not sleep 0.2 } }\r",
+            )?;
+            vm.wait_for("hp-hub-unplug-ok", timeout)?;
+
+            // 5. Re-plug a mouse to verify freed xHCI hardware slots can be cleanly reused.
+            qmp.device_add("usb-mouse", "hotmouse2", "xhci0.0", None)?;
+            vm.wait_for("class=03/01/02", timeout)?;
+            qmp.device_del("hotmouse2")?;
+            vm.send(
+                b"done=0; for(i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15){ if(~ $done 0){ if(! { usb/usbd -l | grep -s 03/01/02 } && ! { ps -a | grep -s '[k]b -m' }){ done=1; echo hp-replug-^ok }; if not sleep 0.2 } }\r",
+            )?;
+            vm.wait_for("hp-replug-ok", timeout)?;
+
+            // 6. The kernel's kept console output (`/dev/kmesg`) says what happened:
+            // the xHCI poller's connect/removal lines and the drivers' own.
+            vm.send(
+                b"if(cat /dev/kmesg | grep -s 'device connected' && cat /dev/kmesg | grep -s 'device removed' && cat /dev/kmesg | grep -s 'usbd: ep.*open_ep' && cat /dev/kmesg | grep -s 'usb/kb: mouse: reading reports') echo hp-kmesg-^ok\r",
+            )?;
+            vm.wait_for("hp-kmesg-ok", timeout)?;
+
+            vm.halt_and_wait(30);
+            let _ = fs::remove_file(&qmp_sock);
+            Ok(())
+        })();
+        match step {
+            Ok(()) => println!("xtask: {name} test: PASS"),
+            Err(e) => {
+                println!("xtask: {name} test: FAIL: {e}");
+                failed.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Automated diskless UEFI PXE/TFTP netboot CI test on both `amd64` and `arm64`.
 fn run_netboot_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) -> Result<(), String> {
     const CONFIG_NETBOOT: &str = "# Plan R P7 diskless PXE/TFTP netboot test\ntest=cons\n";
@@ -1506,6 +1629,9 @@ fn test(opts: &Opts) -> Result<(), String> {
     }
     if opts.only.as_deref().is_none_or(|n| n == "gui-rio") {
         run_gui_rio_test(&built, opts.timeout, &mut failed)?;
+    }
+    if opts.only.as_deref().is_none_or(|n| n == "usb-hotplug") {
+        run_usb_hotplug_test(&built, opts.timeout, &mut failed)?;
     }
     if opts.only.as_deref().is_none_or(|n| n == "netboot") {
         run_netboot_test(&built, opts.timeout, &mut failed)?;

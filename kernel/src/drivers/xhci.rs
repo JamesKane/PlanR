@@ -10,18 +10,19 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 
 use devtree::{DeviceId, DriverSpec, MatchEntry, Naming, PciMatch, Rank, Resource};
 use regs::MmioSpace as _;
 
 use crate::port::clock;
-use crate::port::devmgr::{self, AttachCx, DriverBinding, StopCx};
-use crate::port::devusb::{self, EpKind, UsbEndpointOps};
+use crate::port::devmgr::{self, AttachCx, DriverBinding, Gate, StopCx};
+use crate::port::devusb::{self, EpKind, UsbEndpoint, UsbEndpointOps};
 use crate::port::dma::{DmaBuf, KernelMmio};
 use crate::port::error::Result;
 use crate::port::lock::SpinLock;
 use crate::port::pci;
+use crate::port::proc::{self, Rendez, Sleepable, Spawn};
 
 const TRB_NORMAL: u32 = 1;
 const TRB_SETUP: u32 = 2;
@@ -29,9 +30,13 @@ const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEV: u32 = 11;
 const TRB_CONFIG_EP: u32 = 12;
 const TRB_EVAL_CTX: u32 = 13;
+const TRB_RESET_EP: u32 = 14;
+const TRB_STOP_EP: u32 = 15;
+const TRB_SET_TR_DEQ: u32 = 16;
 const TRB_EVT_TRANSFER: u32 = 32;
 const TRB_EVT_CMD_COMP: u32 = 33;
 
@@ -40,6 +45,7 @@ const CC_SHORT_PKT: u32 = 13;
 
 const RING_TRBS: usize = 256;
 const MAX_HUB_DEPTH: u8 = 3;
+const POLL_INTERVAL_NS: u64 = 200_000_000;
 
 const USBCMD_RS: u32 = 1 << 0;
 const USBCMD_HCRST: u32 = 1 << 1;
@@ -50,7 +56,24 @@ const PORTSC_CCS: u32 = 1 << 0;
 const PORTSC_PED: u32 = 1 << 1;
 const PORTSC_PR: u32 = 1 << 4;
 const PORTSC_PP: u32 = 1 << 9;
+const PORTSC_CSC: u32 = 1 << 17;
+const PORTSC_PEC: u32 = 1 << 18;
+const PORTSC_WRC: u32 = 1 << 19;
+const PORTSC_OCC: u32 = 1 << 20;
 const PORTSC_PRC: u32 = 1 << 21;
+const PORTSC_PLC: u32 = 1 << 22;
+const PORTSC_CEC: u32 = 1 << 23;
+const PORTSC_W1C: u32 = PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
+
+/// Failed interrupt transfers logged so far (capped, so a dead device cannot flood the log).
+static INTR_ERRS: AtomicU32 = AtomicU32::new(0);
+/// Interrupt completions logged so far, whatever their code (capped).
+static INTR_EVENTS: AtomicU32 = AtomicU32::new(0);
+
+/// Chatty USB diagnostics, off: the first interrupt completions, a silent interrupt endpoint,
+/// full-speed EP0 packet-size updates, and the EP0 dump with its stop/reset/set-dequeue recovery
+/// after a control timeout. Turn on to debug a device on a board with only a serial cable.
+const USB_DEBUG: bool = false;
 
 /// Global unique USB device numbering across all xHCI controllers (`ep{id}.M`).
 static NEXT_USB_DEV: AtomicU32 = AtomicU32::new(1);
@@ -66,10 +89,6 @@ fn wait_ms(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
         }
         core::hint::spin_loop();
     }
-}
-
-fn delay_ms(ms: u64) {
-    clock::spin_until(|| false, ms.saturating_mul(1_000_000));
 }
 
 struct TrbRing {
@@ -116,6 +135,22 @@ impl TrbRing {
     }
 }
 
+/// The endpoint context at byte `off` of a device context: its state (the low 3 bits of the
+/// first word) and its TR dequeue pointer.
+fn endpoint_state(dev_ctx: &DmaBuf, off: usize) -> (u32, u64) {
+    dev_ctx.sync_for_cpu();
+    let bytes = dev_ctx.as_slice();
+    let word = |at: usize| {
+        u32::from_le_bytes([
+            bytes[off + at],
+            bytes[off + at + 1],
+            bytes[off + at + 2],
+            bytes[off + at + 3],
+        ])
+    };
+    (word(0) & 7, u64::from(word(8)) | (u64::from(word(12)) << 32))
+}
+
 struct IntrEp {
     dci: u8,
     max_pkt: u16,
@@ -123,7 +158,15 @@ struct IntrEp {
     buf: DmaBuf,
     armed: bool,
     armed_len: usize,
+    /// When the transfer was armed (ns), and whether its silence has been logged.
+    armed_at: u64,
+    warned: bool,
     queue: VecDeque<Vec<u8>>,
+}
+
+struct RootPortState {
+    present: bool,
+    slot: Option<u8>,
 }
 
 struct SlotState {
@@ -136,7 +179,11 @@ struct SlotState {
     tt_port: u8,
     max_dci: u8,
     hub_ports: u8,
-    _dev_ctx: DmaBuf,
+    hub_depth: u8,
+    hub_children: BTreeMap<u8, u8>,
+    hub_port_present: BTreeMap<u8, bool>,
+    ep_names: Vec<String>,
+    dev_ctx: DmaBuf,
     in_ctx: DmaBuf,
     ep0_ring: TrbRing,
     data_buf: DmaBuf,
@@ -145,11 +192,14 @@ struct SlotState {
 
 struct Controller {
     owner: DeviceId,
+    unit_name: String,
     mmio: KernelMmio,
     op_off: usize,
     rt_off: usize,
     db_off: usize,
     ctx_sz: usize,
+    max_ports: usize,
+    root_ports: Vec<RootPortState>,
     dcbaa: DmaBuf,
     _scratch_arr: Option<DmaBuf>,
     _scratch_pages: Vec<DmaBuf>,
@@ -260,6 +310,15 @@ impl Controller {
                     {
                         ep.armed = false;
                         let cc = (status >> 24) & 0xff;
+                        if USB_DEBUG && INTR_EVENTS.fetch_add(1, Ordering::Relaxed) < 12 {
+                            ep.buf.sync_for_cpu();
+                            crate::println!(
+                                "usb: slot {slot_id} ep dci {ep_dci}: interrupt event, completion code {cc}, residual {} of {} bytes, buffer {:02x?}",
+                                status & 0x00ff_ffff,
+                                ep.armed_len,
+                                &ep.buf.as_slice()[..ep.armed_len.min(16)]
+                            );
+                        }
                         if cc == CC_SUCCESS || cc == CC_SHORT_PKT {
                             let residual = (status & 0x00ff_ffff) as usize;
                             let got = ep.armed_len.saturating_sub(residual);
@@ -267,6 +326,16 @@ impl Controller {
                                 ep.buf.sync_for_cpu();
                                 ep.queue.push_back(ep.buf.as_slice()[..got].to_vec());
                             }
+                        } else if INTR_ERRS.fetch_add(1, Ordering::Relaxed) < 16 {
+                            // An error on an interrupt endpoint halts it (a babble, a stall,
+                            // a transaction error), and nothing here resets it: say so, since
+                            // otherwise the device just goes quiet.
+                            crate::println!(
+                                "usb: slot {slot_id} ep dci {ep_dci}: interrupt transfer failed, completion code {cc} \
+                                 (armed {} bytes, max packet {})",
+                                ep.armed_len,
+                                ep.max_pkt
+                            );
                         }
                     }
                 }
@@ -330,6 +399,20 @@ impl Controller {
         Self::write_ctx_dw(ctx, 1, ctx_sz, 2, dw2);
     }
 
+    fn check_slot_dev(&self, slot_id: u8, dev_id: u32) -> Result<()> {
+        match self.slots.get(&slot_id) {
+            Some(st) if st.dev_id == dev_id => Ok(()),
+            _ => Err("xhci device detached".into()),
+        }
+    }
+
+    fn disable_slot_hw(&mut self, slot_id: u8) {
+        let _ = self.run_cmd(0, 0, (u32::from(slot_id) << 24) | (TRB_DISABLE_SLOT << 10));
+        let d_off = usize::from(slot_id) * 8;
+        self.dcbaa.as_mut_slice()[d_off..d_off + 8].fill(0);
+        self.dcbaa.sync_for_device();
+    }
+
     fn address_device(
         &mut self,
         speed: u8,
@@ -349,46 +432,57 @@ impl Controller {
             return Err("xhci returned slot 0".into());
         }
 
-        let dev_ctx = DmaBuf::alloc(Some(self.owner), 4096)?;
-        let mut in_ctx = DmaBuf::alloc(Some(self.owner), 4096)?;
-        let ep0_ring = TrbRing::alloc(self.owner)?;
-        let data_buf = DmaBuf::alloc(Some(self.owner), 4096)?;
+        let init = (|| -> Result<(DmaBuf, DmaBuf, TrbRing, DmaBuf)> {
+            let dev_ctx = DmaBuf::alloc(Some(self.owner), 4096)?;
+            let mut in_ctx = DmaBuf::alloc(Some(self.owner), 4096)?;
+            let ep0_ring = TrbRing::alloc(self.owner)?;
+            let data_buf = DmaBuf::alloc(Some(self.owner), 4096)?;
 
-        let d_off = usize::from(slot_id) * 8;
-        self.dcbaa.as_mut_slice()[d_off..d_off + 8].copy_from_slice(&dev_ctx.phys().to_le_bytes());
-        self.dcbaa.sync_for_device();
+            let d_off = usize::from(slot_id) * 8;
+            self.dcbaa.as_mut_slice()[d_off..d_off + 8].copy_from_slice(&dev_ctx.phys().to_le_bytes());
+            self.dcbaa.sync_for_device();
 
-        // Input Control Context (idx 0): Add Slot (bit 0) + EP0 (bit 1).
-        Self::write_ctx_dw(&mut in_ctx, 0, self.ctx_sz, 1, 0x3);
-        Self::write_slot_ctx(
-            &mut in_ctx,
-            self.ctx_sz,
-            1,
-            speed,
-            root_port,
-            route_string,
-            tt_hub_slot,
-            tt_port,
-            0,
-        );
-        // EP0 Context (idx 2, DCI 1): CErr=3, EPType=4 (Control), MaxPacketSize.
-        Self::write_ctx_dw(
-            &mut in_ctx,
-            2,
-            self.ctx_sz,
-            1,
-            (3 << 1) | (4 << 3) | (u32::from(max_pkt0) << 16),
-        );
-        let tr_deq = ep0_ring.phys() | 1;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            Self::write_ctx_dw(&mut in_ctx, 2, self.ctx_sz, 2, tr_deq as u32);
-            Self::write_ctx_dw(&mut in_ctx, 2, self.ctx_sz, 3, (tr_deq >> 32) as u32);
-        }
-        Self::write_ctx_dw(&mut in_ctx, 2, self.ctx_sz, 4, 8);
-        in_ctx.sync_for_device();
+            // Input Control Context (idx 0): Add Slot (bit 0) + EP0 (bit 1).
+            Self::write_ctx_dw(&mut in_ctx, 0, self.ctx_sz, 1, 0x3);
+            Self::write_slot_ctx(
+                &mut in_ctx,
+                self.ctx_sz,
+                1,
+                speed,
+                root_port,
+                route_string,
+                tt_hub_slot,
+                tt_port,
+                0,
+            );
+            // EP0 Context (idx 2, DCI 1): CErr=3, EPType=4 (Control), MaxPacketSize.
+            Self::write_ctx_dw(
+                &mut in_ctx,
+                2,
+                self.ctx_sz,
+                1,
+                (3 << 1) | (4 << 3) | (u32::from(max_pkt0) << 16),
+            );
+            let tr_deq = ep0_ring.phys() | 1;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                Self::write_ctx_dw(&mut in_ctx, 2, self.ctx_sz, 2, tr_deq as u32);
+                Self::write_ctx_dw(&mut in_ctx, 2, self.ctx_sz, 3, (tr_deq >> 32) as u32);
+            }
+            Self::write_ctx_dw(&mut in_ctx, 2, self.ctx_sz, 4, 8);
+            in_ctx.sync_for_device();
 
-        self.run_cmd(in_ctx.phys(), 0, (u32::from(slot_id) << 24) | (TRB_ADDRESS_DEV << 10))?;
+            self.run_cmd(in_ctx.phys(), 0, (u32::from(slot_id) << 24) | (TRB_ADDRESS_DEV << 10))?;
+            Ok((dev_ctx, in_ctx, ep0_ring, data_buf))
+        })();
+
+        let (dev_ctx, in_ctx, ep0_ring, data_buf) = match init {
+            Ok(v) => v,
+            Err(e) => {
+                self.disable_slot_hw(slot_id);
+                return Err(e);
+            }
+        };
 
         let dev_id = NEXT_USB_DEV.fetch_add(1, Ordering::Relaxed);
         self.slots.insert(
@@ -403,7 +497,11 @@ impl Controller {
                 tt_port,
                 max_dci: 1,
                 hub_ports: 0,
-                _dev_ctx: dev_ctx,
+                hub_depth: 0,
+                hub_children: BTreeMap::new(),
+                hub_port_present: BTreeMap::new(),
+                ep_names: Vec::new(),
+                dev_ctx,
                 in_ctx,
                 ep0_ring,
                 data_buf,
@@ -413,174 +511,146 @@ impl Controller {
         Ok(slot_id)
     }
 
-    fn enumerate_port(&mut self, port: usize) -> Result<Option<u8>> {
-        let port_reg = 0x400 + port * 0x10;
-        let sc = self.op_r32(port_reg)?;
-        if sc == u32::MAX || sc & PORTSC_CCS == 0 {
-            return Ok(None);
-        }
-        // Reset USB2 ports so PED becomes 1; USB3 ports are enabled automatically.
-        if sc & PORTSC_PED == 0 {
-            self.op_w32(port_reg, PORTSC_PP | PORTSC_PR)?;
-            let ok = wait_ms(200, || {
-                self.op_r32(port_reg)
-                    .is_ok_and(|cur| cur & PORTSC_PR == 0 && cur & PORTSC_PED != 0)
-            });
-            if !ok {
-                return Ok(None);
-            }
-            let _ = self.op_w32(port_reg, PORTSC_PP | PORTSC_PRC);
-            delay_ms(10);
-        }
-        let sc = self.op_r32(port_reg)?;
-        #[allow(clippy::cast_possible_truncation)]
-        let speed = ((sc >> 10) & 0x0f) as u8;
-        #[allow(clippy::cast_possible_truncation)]
-        let root_port = (port as u8) + 1;
-        let slot_id = self.address_device(speed, root_port, 0, 0, 0)?;
-        Ok(Some(slot_id))
-    }
-
-    /// If `slot_id` is a USB 2.0/3.0 hub (`bDeviceClass == 9`), powers its
-    /// ports and recursively enumerates connected downstream devices.
-    #[allow(clippy::too_many_lines)]
-    fn maybe_enumerate_hub(&mut self, hub_slot: u8, depth: u8, out: &mut Vec<u8>) {
-        if depth >= MAX_HUB_DEPTH {
-            return;
-        }
-        let mut dev_desc = [0u8; 18];
-        let Ok(n) = self.control_xfer(hub_slot, [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00], &mut dev_desc) else {
+    /// For Full-Speed devices, probes the initial 8-byte device descriptor and
+    /// updates EP0 `MaxPacketSize` via `Evaluate Context` when `bMaxPacketSize0`
+    /// is 16, 32, or 64 (xHCI §4.3).
+    fn maybe_update_ep0_mps(&mut self, slot_id: u8) {
+        let Some((speed, cur_mps)) = self.slots.get(&slot_id).map(|s| (s.speed, s.max_pkt0)) else {
             return;
         };
-        if n < 8 || dev_desc[4] != 0x09 {
+        if speed != 1 {
             return;
         }
-        let (hub_speed, root_port, parent_route, parent_tt_hub, parent_tt_port) = {
-            let Some(st) = self.slots.get(&hub_slot) else {
-                return;
-            };
-            (st.speed, st.root_port, st.route_string, st.tt_hub_slot, st.tt_port)
-        };
-
-        // SET_CONFIGURATION(1)
-        let mut empty = [];
-        if self
-            .control_xfer(hub_slot, [0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00], &mut empty)
-            .is_err()
-        {
-            return;
-        }
-        // GET_DESCRIPTOR(Hub: 0x2a for USB3 SuperSpeed, 0x29 for USB2)
-        let desc_ty = if hub_speed >= 4 { 0x2au8 } else { 0x29u8 };
-        let mut hub_desc = [0u8; 16];
-        let Ok(hn) = self.control_xfer(
-            hub_slot,
-            [0xa0, 0x06, 0x00, desc_ty, 0x00, 0x00, 16, 0x00],
-            &mut hub_desc,
-        ) else {
+        let mut dev8 = [0u8; 8];
+        let Ok(n) = self.control_xfer(slot_id, [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 8, 0x00], &mut dev8) else {
             return;
         };
-        if hn < 6 {
+        if n < 8 || dev8[1] != 1 {
             return;
         }
-        let nports = hub_desc[2].min(15);
-        let pwr_ms = (u64::from(hub_desc[5]) * 2).clamp(20, 200);
-        if nports == 0 {
+        let actual_mps = u16::from(dev8[7]);
+        if USB_DEBUG {
+            crate::println!(
+                "usb: {}: slot {slot_id}: full-speed device, bMaxPacketSize0 {actual_mps}, controller has {cur_mps}",
+                self.unit_name
+            );
+        }
+        if !matches!(actual_mps, 16 | 32 | 64) || actual_mps == cur_mps {
             return;
         }
-
-        // Update hub Slot Context so xHCI knows Hub=1 and Number of Ports.
         let in_ctx_phys = {
-            let Some(st) = self.slots.get_mut(&hub_slot) else {
+            let Some(st) = self.slots.get_mut(&slot_id) else {
                 return;
             };
-            st.hub_ports = nports;
             st.in_ctx.as_mut_slice().fill(0);
-            Self::write_ctx_dw(&mut st.in_ctx, 0, self.ctx_sz, 1, 0x1);
-            Self::write_slot_ctx(
+            // Input Control Context: Add EP0 (bit 1).
+            Self::write_ctx_dw(&mut st.in_ctx, 0, self.ctx_sz, 1, 0x2);
+            Self::write_ctx_dw(
                 &mut st.in_ctx,
+                2,
                 self.ctx_sz,
-                st.max_dci,
-                st.speed,
-                st.root_port,
-                st.route_string,
-                st.tt_hub_slot,
-                st.tt_port,
-                nports,
+                1,
+                (3 << 1) | (4 << 3) | (u32::from(actual_mps) << 16),
             );
             st.in_ctx.sync_for_device();
             st.in_ctx.phys()
         };
-        let _ = self.run_cmd(in_ctx_phys, 0, (u32::from(hub_slot) << 24) | (TRB_EVAL_CTX << 10));
-
-        // Power on all hub ports.
-        for p in 1..=nports {
-            let _ = self.control_xfer(hub_slot, [0x23, 0x03, 0x08, 0x00, p, 0x00, 0x00, 0x00], &mut empty);
-        }
-        delay_ms(pwr_ms);
-
-        for p in 1..=nports {
-            let mut st_buf = [0u8; 4];
-            if self
-                .control_xfer(hub_slot, [0xa3, 0x00, 0x00, 0x00, p, 0x00, 0x04, 0x00], &mut st_buf)
-                .unwrap_or(0)
-                < 4
-            {
-                continue;
-            }
-            let port_status = u16::from_le_bytes([st_buf[0], st_buf[1]]);
-            if port_status & 0x0001 == 0 {
-                continue; // not connected
-            }
-            // Reset port (PORT_RESET = 4).
-            if self
-                .control_xfer(hub_slot, [0x23, 0x03, 0x04, 0x00, p, 0x00, 0x00, 0x00], &mut empty)
-                .is_err()
-            {
-                continue;
-            }
-            delay_ms(50);
-            let mut cur_status = 0u16;
-            let ready = wait_ms(200, || {
-                let mut sb = [0u8; 4];
-                if self
-                    .control_xfer(hub_slot, [0xa3, 0x00, 0x00, 0x00, p, 0x00, 0x04, 0x00], &mut sb)
-                    .unwrap_or(0)
-                    >= 4
-                {
-                    cur_status = u16::from_le_bytes([sb[0], sb[1]]);
-                    cur_status & 0x0010 == 0 && cur_status & 0x0002 != 0
-                } else {
-                    false
+        match self.run_cmd(in_ctx_phys, 0, (u32::from(slot_id) << 24) | (TRB_EVAL_CTX << 10)) {
+            Ok((cc, _)) => {
+                if USB_DEBUG {
+                    crate::println!(
+                        "usb: {}: slot {slot_id}: evaluate context for ep0 max packet {actual_mps}: {cc:?}",
+                        self.unit_name
+                    );
                 }
-            });
-            // Clear C_PORT_RESET (feature 20).
-            let _ = self.control_xfer(hub_slot, [0x23, 0x01, 20, 0x00, p, 0x00, 0x00, 0x00], &mut empty);
-            if !ready {
-                continue;
+                if let Some(st) = self.slots.get_mut(&slot_id) {
+                    st.max_pkt0 = actual_mps;
+                }
             }
-            delay_ms(10);
+            Err(e) => crate::println!(
+                "usb: {}: slot {slot_id}: evaluate context for ep0 max packet failed: {e}",
+                self.unit_name
+            ),
+        }
+    }
 
-            let child_speed = if hub_speed >= 4 {
-                4
-            } else if cur_status & (1 << 9) != 0 {
-                2 // Low Speed
-            } else if cur_status & (1 << 10) != 0 {
-                3 // High Speed
-            } else {
-                1 // Full Speed
-            };
-            let child_route = parent_route | ((u32::from(p) & 0x0f) << (u32::from(depth) * 4));
-            let (tt_hub, tt_port) = if hub_speed == 3 && (child_speed == 1 || child_speed == 2) {
-                (hub_slot, p)
-            } else {
-                (parent_tt_hub, parent_tt_port)
-            };
-            if let Ok(child_slot) = self.address_device(child_speed, root_port, child_route, tt_hub, tt_port) {
-                out.push(child_slot);
-                self.maybe_enumerate_hub(child_slot, depth + 1, out);
+    /// Recursively tears down `slot_id` and any downstream hub children:
+    /// issues `Disable Slot`, clears `DCBAA`, drops slot DMA buffers, and
+    /// unpublishes all `#u/usb` endpoints into `gates` so the caller can close
+    /// the gates after releasing the controller lock.
+    fn teardown_slot(&mut self, slot_id: u8, gates: &mut Vec<Arc<Gate<UsbEndpoint>>>) {
+        let children: Vec<u8> = self
+            .slots
+            .get_mut(&slot_id)
+            .map(|st| core::mem::take(&mut st.hub_children).into_values().collect())
+            .unwrap_or_default();
+        for child in children {
+            self.teardown_slot(child, gates);
+        }
+
+        self.pending_ep0.remove(&slot_id);
+        self.disable_slot_hw(slot_id);
+
+        if let Some(st) = self.slots.remove(&slot_id) {
+            crate::println!("usb: {}: detached ep{}.0", self.unit_name, st.dev_id);
+            for name in &st.ep_names {
+                self.published_eps.retain(|e| e != name);
+                if let Some(gate) = devusb::take_ep(name) {
+                    gates.push(gate);
+                }
             }
         }
+    }
+
+    fn clear_hub_port_changes(&mut self, hub_slot: u8, hub_port: u8, port_change: u16) {
+        let mut empty = [];
+        // C_PORT_CONNECTION (16), C_PORT_ENABLE (17), C_PORT_RESET (20)
+        for (bit, feature) in [(0x0001u16, 16u8), (0x0002, 17), (0x0010, 20)] {
+            if port_change & bit != 0 {
+                let _ = self.control_xfer(
+                    hub_slot,
+                    [0x23, 0x01, feature, 0x00, hub_port, 0x00, 0x00, 0x00],
+                    &mut empty,
+                );
+            }
+        }
+    }
+
+    /// After a control transfer produced no event: says what the controller thinks EP0 is doing
+    /// (state and dequeue pointer from the output device context, against this ring's enqueue
+    /// pointer), then stops the endpoint and points its dequeue pointer at the ring's enqueue
+    /// pointer, so the stuck transfer does not hold up every request after it. A device that
+    /// `NAK`s for ever gives no event, and nothing else would clear the transfer.
+    fn recover_ep0(&mut self, slot_id: u8) {
+        let ctx_sz = self.ctx_sz;
+        let Some(slot) = self.slots.get(&slot_id) else {
+            return;
+        };
+        let (state, dequeue) = endpoint_state(&slot.dev_ctx, ctx_sz);
+        let ring = slot.ep0_ring.phys();
+        let (enq, cycle) = (slot.ep0_ring.enq, slot.ep0_ring.cycle);
+        let usbsts = self.op_r32(0x04).unwrap_or(u32::MAX);
+        // The root port this device hangs off: a status change during a transfer (the port
+        // reset or the link bouncing) would leave the device not answering the data stage.
+        let root_port = usize::from(slot.root_port).saturating_sub(1);
+        let portsc = self.op_r32(0x400 + root_port * 0x10).unwrap_or(u32::MAX);
+        crate::println!(
+            "usb: {}: slot {slot_id}: ep0 state {state} dequeue {dequeue:x}, ring {ring:x} enqueue {:x} cycle {cycle}, USBSTS {usbsts:08x}, PORTSC {portsc:08x}",
+            self.unit_name,
+            ring + (enq as u64) * 16
+        );
+        let base = u32::from(slot_id) << 24 | 1 << 16;
+        let r1 = self.run_cmd(0, 0, base | (TRB_STOP_EP << 10));
+        let r2 = self.run_cmd(0, 0, base | (TRB_RESET_EP << 10));
+        let deq = (ring + (enq as u64) * 16) | u64::from(cycle);
+        let r3 = self.run_cmd(deq, 0, base | (TRB_SET_TR_DEQ << 10));
+        crate::println!(
+            "usb: {}: slot {slot_id}: ep0 recovery: stop {}, reset {}, set dequeue {}",
+            self.unit_name,
+            if r1.is_ok() { "ok" } else { "failed" },
+            if r2.is_ok() { "ok" } else { "failed" },
+            if r3.is_ok() { "ok" } else { "failed" }
+        );
     }
 
     fn control_xfer(&mut self, slot_id: u8, setup: [u8; 8], data: &mut [u8]) -> Result<usize> {
@@ -627,12 +697,24 @@ impl Controller {
                 break ev;
             }
             if clock::now_ns() >= deadline {
+                crate::println!(
+                    "usb: {}: slot {slot_id}: control transfer timed out, no event (setup {setup:02x?}, ep0 max packet {})",
+                    self.unit_name,
+                    self.slots.get(&slot_id).map_or(0, |s| s.max_pkt0)
+                );
+                if USB_DEBUG {
+                    self.recover_ep0(slot_id);
+                }
                 return Err("xhci control transfer timeout".into());
             }
             core::hint::spin_loop();
         };
         let cc = (ev.1 >> 24) & 0xff;
         if cc != CC_SUCCESS && cc != CC_SHORT_PKT {
+            crate::println!(
+                "usb: {}: slot {slot_id}: control transfer failed, completion code {cc} (setup {setup:02x?})",
+                self.unit_name
+            );
             return Err("xhci control transfer failed".into());
         }
         let residual = (ev.1 & 0x00ff_ffff) as usize;
@@ -704,6 +786,8 @@ impl Controller {
                     buf,
                     armed: false,
                     armed_len: 0,
+                    armed_at: 0,
+                    warned: false,
                     queue: VecDeque::new(),
                 },
             );
@@ -712,6 +796,32 @@ impl Controller {
 
         self.run_cmd(in_ctx_phys, 0, (u32::from(slot_id) << 24) | (TRB_CONFIG_EP << 10))?;
         Ok(dci)
+    }
+
+    /// Says once, for an interrupt endpoint whose transfer has been armed for 3 s with no event,
+    /// what the controller thinks the endpoint is doing: a running endpoint with the dequeue
+    /// pointer still at our TRB is a device sending `NAK`s (a mouse that is not moving does that too);
+    /// a halted or stopped one needs a reset.
+    fn note_silent_intr(&mut self, slot_id: u8, ep_num: u8) {
+        let ctx_sz = self.ctx_sz;
+        let Some(slot) = self.slots.get_mut(&slot_id) else {
+            return;
+        };
+        let Some(ep) = slot.intr_eps.get_mut(&ep_num) else {
+            return;
+        };
+        if !ep.armed || ep.warned || clock::now_ns().saturating_sub(ep.armed_at) < 3_000_000_000 {
+            return;
+        }
+        ep.warned = true;
+        let (dci, ring, enq, cycle) = (usize::from(ep.dci), ep.ring.phys(), ep.ring.enq, ep.ring.cycle);
+        // The device context has no control context in front: the endpoint is at its DCI.
+        let (state, dequeue) = endpoint_state(&slot.dev_ctx, ctx_sz * dci);
+        crate::println!(
+            "usb: {}: slot {slot_id} ep dci {dci}: no report for 3 s: state {state} (0 disabled, 1 running, 2 halted, 3 stopped, 4 error), dequeue {dequeue:x}, ring {ring:x} enqueue {:x} cycle {cycle}",
+            self.unit_name,
+            ring + (enq as u64) * 16
+        );
     }
 
     /// Non-blocking interrupt IN read: drains completed events, returns any
@@ -729,14 +839,20 @@ impl Controller {
                 return Ok(n);
             }
             if !ep.armed {
-                let len = out.len().min(usize::from(ep.max_pkt)).min(4096);
+                // The endpoint's whole packet, not the caller's buffer: a packet longer than the TRB is a
+                // babble error, which halts the endpoint. The copy below truncates to `out`.
+                let len = usize::from(ep.max_pkt).clamp(1, 4096);
                 ep.buf.sync_for_device();
                 #[allow(clippy::cast_possible_truncation)]
                 ep.ring.push(ep.buf.phys(), len as u32, (TRB_NORMAL << 10) | (1 << 5));
                 ep.armed = true;
                 ep.armed_len = len;
+                ep.armed_at = clock::now_ns();
                 need_doorbell = Some(ep.dci);
             }
+        }
+        if USB_DEBUG {
+            self.note_silent_intr(slot_id, ep_num);
         }
         if let Some(dci) = need_doorbell {
             self.ring_db(slot_id, u32::from(dci))?;
@@ -760,6 +876,612 @@ impl Controller {
 
 struct XhciHost {
     inner: SpinLock<Option<Controller>>,
+    stopped: AtomicBool,
+    poll_wait: Rendez,
+}
+
+impl XhciHost {
+    fn pause_ms(&self, ms: u64, sleepable: Option<&Sleepable>) {
+        let ns = ms.saturating_mul(1_000_000);
+        if let Some(s) = sleepable {
+            let _ = self.poll_wait.tsleep(
+                s,
+                || self.stopped.load(Ordering::Acquire),
+                clock::now_ns().saturating_add(ns),
+                false,
+            );
+        } else {
+            clock::spin_until(|| self.stopped.load(Ordering::Acquire), ns);
+        }
+    }
+
+    fn publish_slot_ep0(self: &Arc<Self>, ctrl: &mut Controller, slot_id: u8) {
+        let Some(st) = ctrl.slots.get_mut(&slot_id) else {
+            return;
+        };
+        let dev_id = st.dev_id;
+        let speed_str = speed_name(st.speed);
+        let max_pkt = st.max_pkt0;
+        let ep_name = format!("ep{dev_id}.0");
+        if !st.ep_names.contains(&ep_name) {
+            st.ep_names.push(ep_name.clone());
+        }
+        if !ctrl.published_eps.contains(&ep_name) {
+            ctrl.published_eps.push(ep_name.clone());
+        }
+        let ops = Arc::new(XhciEpOps {
+            host: Arc::clone(self),
+            dev_id,
+            slot_id,
+            ep_num: 0,
+            speed_str,
+            max_pkt,
+        });
+        let _ = devusb::register_ep(&ep_name, EpKind::Control, ops);
+    }
+
+    /// Enumerates a root port (if connected), releasing `host.inner` across
+    /// port-reset and recovery delays so active devices are never stalled.
+    #[allow(clippy::too_many_lines)]
+    fn enumerate_root_port(self: &Arc<Self>, port: usize, sleepable: Option<&Sleepable>, log_hotplug: bool) -> usize {
+        let port_reg = 0x400 + port * 0x10;
+        let need_reset = {
+            let mut g = self.inner.lock();
+            let Some(ctrl) = g.as_mut() else {
+                return 0;
+            };
+            let Ok(sc) = ctrl.op_r32(port_reg) else {
+                return 0;
+            };
+            if sc == u32::MAX {
+                return 0;
+            }
+            if sc & PORTSC_W1C != 0 {
+                let _ = ctrl.op_w32(port_reg, PORTSC_PP | (sc & PORTSC_W1C));
+            }
+            let ccs = (sc & PORTSC_CCS) != 0;
+            ctrl.root_ports[port].present = ccs;
+            if !ccs {
+                return 0;
+            }
+            if sc & PORTSC_PED == 0 {
+                if ctrl.op_w32(port_reg, PORTSC_PP | PORTSC_PR).is_err() {
+                    crate::println!("usb: {}: port {}: reset write failed", ctrl.unit_name, port + 1);
+                    return 0;
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        if need_reset {
+            let deadline = clock::now_ns().saturating_add(200_000_000);
+            let mut reset_ok = false;
+            while !self.stopped.load(Ordering::Acquire) {
+                let done = {
+                    let g = self.inner.lock();
+                    let Some(ctrl) = g.as_ref() else {
+                        return 0;
+                    };
+                    match ctrl.op_r32(port_reg) {
+                        Ok(cur) if cur == u32::MAX || cur & PORTSC_CCS == 0 => return 0,
+                        Ok(cur) if cur & PORTSC_PR == 0 && cur & PORTSC_PED != 0 => {
+                            if cur & PORTSC_W1C != 0 {
+                                let _ = ctrl.op_w32(port_reg, PORTSC_PP | (cur & PORTSC_W1C));
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if done {
+                    reset_ok = true;
+                    break;
+                }
+                if clock::now_ns() >= deadline {
+                    break;
+                }
+                self.pause_ms(5, sleepable);
+            }
+            if !reset_ok || self.stopped.load(Ordering::Acquire) {
+                if !reset_ok {
+                    let unit = self
+                        .inner
+                        .lock()
+                        .as_ref()
+                        .map(|c| c.unit_name.clone())
+                        .unwrap_or_default();
+                    crate::println!(
+                        "usb: {unit}: port {}: reset did not enable the port within 200 ms",
+                        port + 1
+                    );
+                }
+                return 0;
+            }
+            self.pause_ms(10, sleepable);
+        }
+
+        let slot_id = {
+            let mut g = self.inner.lock();
+            let Some(ctrl) = g.as_mut() else {
+                return 0;
+            };
+            let Ok(sc) = ctrl.op_r32(port_reg) else {
+                return 0;
+            };
+            if sc == u32::MAX || sc & PORTSC_CCS == 0 || sc & PORTSC_PED == 0 {
+                crate::println!(
+                    "usb: {}: port {}: not connected and enabled after reset (PORTSC {sc:#010x})",
+                    ctrl.unit_name,
+                    port + 1
+                );
+                return 0;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let speed = ((sc >> 10) & 0x0f) as u8;
+            #[allow(clippy::cast_possible_truncation)]
+            let root_port = (port as u8) + 1;
+            let slot_id = match ctrl.address_device(speed, root_port, 0, 0, 0) {
+                Ok(id) => id,
+                Err(e) => {
+                    crate::println!(
+                        "usb: {}: port {root_port}: addressing a {} speed device failed: {e}",
+                        ctrl.unit_name,
+                        speed_name(speed)
+                    );
+                    return 0;
+                }
+            };
+            ctrl.maybe_update_ep0_mps(slot_id);
+            ctrl.root_ports[port].slot = Some(slot_id);
+            ctrl.root_ports[port].present = true;
+            self.publish_slot_ep0(ctrl, slot_id);
+            if log_hotplug && let Some(st) = ctrl.slots.get(&slot_id) {
+                crate::println!(
+                    "usb: {}: attached ep{}.0 ({} speed) on port {}",
+                    ctrl.unit_name,
+                    st.dev_id,
+                    speed_name(st.speed),
+                    root_port
+                );
+            }
+            slot_id
+        };
+
+        1 + self.maybe_init_hub(slot_id, 0, sleepable, log_hotplug)
+    }
+
+    /// If `hub_slot` is a USB 2.0/3.0 hub (`bDeviceClass == 9`), configures it,
+    /// powers its ports (without holding `host.inner` during power-on delay),
+    /// and recursively enumerates connected downstream devices.
+    #[allow(clippy::too_many_lines)]
+    fn maybe_init_hub(
+        self: &Arc<Self>,
+        hub_slot: u8,
+        depth: u8,
+        sleepable: Option<&Sleepable>,
+        log_hotplug: bool,
+    ) -> usize {
+        if depth >= MAX_HUB_DEPTH || self.stopped.load(Ordering::Acquire) {
+            return 0;
+        }
+        let hub_info = {
+            let mut g = self.inner.lock();
+            let Some(ctrl) = g.as_mut() else {
+                return 0;
+            };
+            let mut dev_desc = [0u8; 18];
+            let Ok(n) = ctrl.control_xfer(hub_slot, [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00], &mut dev_desc)
+            else {
+                return 0;
+            };
+            if n < 8 || dev_desc[4] != 0x09 {
+                return 0;
+            }
+            let Some(hub_speed) = ctrl.slots.get(&hub_slot).map(|st| st.speed) else {
+                return 0;
+            };
+
+            // SET_CONFIGURATION(1)
+            let mut empty = [];
+            if ctrl
+                .control_xfer(hub_slot, [0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00], &mut empty)
+                .is_err()
+            {
+                return 0;
+            }
+            if hub_speed >= 4 {
+                // SET_HUB_DEPTH for SuperSpeed hubs.
+                let _ = ctrl.control_xfer(hub_slot, [0x20, 0x0c, depth, 0x00, 0x00, 0x00, 0x00, 0x00], &mut empty);
+            }
+            // GET_DESCRIPTOR(Hub: 0x2a for USB3 SuperSpeed, 0x29 for USB2)
+            let desc_ty = if hub_speed >= 4 { 0x2au8 } else { 0x29u8 };
+            let mut hub_desc = [0u8; 16];
+            let Ok(hn) = ctrl.control_xfer(
+                hub_slot,
+                [0xa0, 0x06, 0x00, desc_ty, 0x00, 0x00, 16, 0x00],
+                &mut hub_desc,
+            ) else {
+                return 0;
+            };
+            if hn < 6 {
+                return 0;
+            }
+            let nports = hub_desc[2].min(15);
+            let pwr_ms = (u64::from(hub_desc[5]) * 2).clamp(20, 200);
+            if nports == 0 {
+                return 0;
+            }
+
+            // Update hub Slot Context so xHCI knows Hub=1 and Number of Ports.
+            let in_ctx_phys = {
+                let Some(st) = ctrl.slots.get_mut(&hub_slot) else {
+                    return 0;
+                };
+                st.hub_ports = nports;
+                st.hub_depth = depth;
+                st.in_ctx.as_mut_slice().fill(0);
+                Controller::write_ctx_dw(&mut st.in_ctx, 0, ctrl.ctx_sz, 1, 0x1);
+                Controller::write_slot_ctx(
+                    &mut st.in_ctx,
+                    ctrl.ctx_sz,
+                    st.max_dci,
+                    st.speed,
+                    st.root_port,
+                    st.route_string,
+                    st.tt_hub_slot,
+                    st.tt_port,
+                    nports,
+                );
+                st.in_ctx.sync_for_device();
+                st.in_ctx.phys()
+            };
+            let _ = ctrl.run_cmd(in_ctx_phys, 0, (u32::from(hub_slot) << 24) | (TRB_EVAL_CTX << 10));
+
+            // Power on all hub ports.
+            for p in 1..=nports {
+                let _ = ctrl.control_xfer(hub_slot, [0x23, 0x03, 0x08, 0x00, p, 0x00, 0x00, 0x00], &mut empty);
+            }
+            Some((nports, pwr_ms))
+        };
+
+        let Some((nports, pwr_ms)) = hub_info else {
+            return 0;
+        };
+        self.pause_ms(pwr_ms, sleepable);
+        if self.stopped.load(Ordering::Acquire) {
+            return 0;
+        }
+
+        let mut count = 0;
+        for p in 1..=nports {
+            count += self.enumerate_hub_port(hub_slot, p, depth, sleepable, log_hotplug);
+        }
+        count
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn enumerate_hub_port(
+        self: &Arc<Self>,
+        hub_slot: u8,
+        p: u8,
+        depth: u8,
+        sleepable: Option<&Sleepable>,
+        log_hotplug: bool,
+    ) -> usize {
+        if self.stopped.load(Ordering::Acquire) {
+            return 0;
+        }
+        let reset_issued = {
+            let mut g = self.inner.lock();
+            let Some(ctrl) = g.as_mut() else {
+                return 0;
+            };
+            if !ctrl.slots.contains_key(&hub_slot) {
+                return 0;
+            }
+            let mut st_buf = [0u8; 4];
+            if ctrl
+                .control_xfer(hub_slot, [0xa3, 0x00, 0x00, 0x00, p, 0x00, 0x04, 0x00], &mut st_buf)
+                .unwrap_or(0)
+                < 4
+            {
+                return 0;
+            }
+            let port_status = u16::from_le_bytes([st_buf[0], st_buf[1]]);
+            let port_change = u16::from_le_bytes([st_buf[2], st_buf[3]]);
+            ctrl.clear_hub_port_changes(hub_slot, p, port_change);
+            let connected = (port_status & 0x0001) != 0;
+            if let Some(hub) = ctrl.slots.get_mut(&hub_slot) {
+                hub.hub_port_present.insert(p, connected);
+            }
+            if !connected {
+                return 0;
+            }
+            let mut empty = [];
+            ctrl.control_xfer(hub_slot, [0x23, 0x03, 0x04, 0x00, p, 0x00, 0x00, 0x00], &mut empty)
+                .is_ok()
+        };
+        if !reset_issued {
+            return 0;
+        }
+
+        self.pause_ms(50, sleepable);
+        let deadline = clock::now_ns().saturating_add(200_000_000);
+        let mut cur_status = 0u16;
+        let mut ready = false;
+        while !self.stopped.load(Ordering::Acquire) {
+            let step = {
+                let mut g = self.inner.lock();
+                let Some(ctrl) = g.as_mut() else {
+                    return 0;
+                };
+                if !ctrl.slots.contains_key(&hub_slot) {
+                    return 0;
+                }
+                let mut sb = [0u8; 4];
+                if ctrl
+                    .control_xfer(hub_slot, [0xa3, 0x00, 0x00, 0x00, p, 0x00, 0x04, 0x00], &mut sb)
+                    .unwrap_or(0)
+                    >= 4
+                {
+                    let ps = u16::from_le_bytes([sb[0], sb[1]]);
+                    cur_status = ps;
+                    if ps & 0x0001 == 0 {
+                        Some(false) // unplugged during reset
+                    } else if ps & 0x0010 == 0 && ps & 0x0002 != 0 {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            match step {
+                Some(true) => {
+                    ready = true;
+                    break;
+                }
+                Some(false) => break,
+                None => {}
+            }
+            if clock::now_ns() >= deadline {
+                break;
+            }
+            self.pause_ms(5, sleepable);
+        }
+
+        {
+            let mut g = self.inner.lock();
+            if let Some(ctrl) = g.as_mut()
+                && ctrl.slots.contains_key(&hub_slot)
+            {
+                let mut empty = [];
+                // Clear C_PORT_RESET (20) and C_PORT_CONNECTION (16).
+                let _ = ctrl.control_xfer(hub_slot, [0x23, 0x01, 20, 0x00, p, 0x00, 0x00, 0x00], &mut empty);
+                let _ = ctrl.control_xfer(hub_slot, [0x23, 0x01, 16, 0x00, p, 0x00, 0x00, 0x00], &mut empty);
+            }
+        }
+        if !ready || self.stopped.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.pause_ms(10, sleepable);
+
+        let child_slot = {
+            let mut g = self.inner.lock();
+            let Some(ctrl) = g.as_mut() else {
+                return 0;
+            };
+            let Some((hub_speed, root_port, parent_route, parent_tt_hub, parent_tt_port)) = ctrl
+                .slots
+                .get(&hub_slot)
+                .map(|st| (st.speed, st.root_port, st.route_string, st.tt_hub_slot, st.tt_port))
+            else {
+                return 0;
+            };
+            let child_speed = if hub_speed >= 4 {
+                4
+            } else if cur_status & (1 << 9) != 0 {
+                2 // Low Speed
+            } else if cur_status & (1 << 10) != 0 {
+                3 // High Speed
+            } else {
+                1 // Full Speed
+            };
+            let child_route = parent_route | ((u32::from(p) & 0x0f) << (u32::from(depth) * 4));
+            let (tt_hub, tt_port) = if hub_speed == 3 && (child_speed == 1 || child_speed == 2) {
+                (hub_slot, p)
+            } else {
+                (parent_tt_hub, parent_tt_port)
+            };
+            let Ok(child_slot) = ctrl.address_device(child_speed, root_port, child_route, tt_hub, tt_port) else {
+                return 0;
+            };
+            ctrl.maybe_update_ep0_mps(child_slot);
+            if let Some(hub) = ctrl.slots.get_mut(&hub_slot) {
+                hub.hub_children.insert(p, child_slot);
+                hub.hub_port_present.insert(p, true);
+            }
+            self.publish_slot_ep0(ctrl, child_slot);
+            if log_hotplug && let Some(st) = ctrl.slots.get(&child_slot) {
+                crate::println!(
+                    "usb: {}: attached ep{}.0 ({} speed) on hub slot {} port {}",
+                    ctrl.unit_name,
+                    st.dev_id,
+                    speed_name(st.speed),
+                    hub_slot,
+                    p
+                );
+            }
+            child_slot
+        };
+
+        1 + self.maybe_init_hub(child_slot, depth + 1, sleepable, log_hotplug)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn poll_once(self: &Arc<Self>, s: &Sleepable) -> bool {
+        let max_ports = {
+            let mut g = self.inner.lock();
+            let Some(ctrl) = g.as_mut() else {
+                return false;
+            };
+            let _ = ctrl.drain_events();
+            ctrl.max_ports
+        };
+
+        // 1. Poll root ports for connect/disconnect changes.
+        for port in 0..max_ports {
+            if self.stopped.load(Ordering::Acquire) {
+                return false;
+            }
+            let mut gates = Vec::new();
+            let should_enum = {
+                let mut g = self.inner.lock();
+                let Some(ctrl) = g.as_mut() else {
+                    return false;
+                };
+                let port_reg = 0x400 + port * 0x10;
+                let Ok(sc) = ctrl.op_r32(port_reg) else {
+                    return false;
+                };
+                if sc == u32::MAX {
+                    return false;
+                }
+                let ccs = (sc & PORTSC_CCS) != 0;
+                let csc = (sc & PORTSC_CSC) != 0;
+                let old_present = ctrl.root_ports[port].present;
+                if !csc && ccs == old_present {
+                    false
+                } else {
+                    if sc & PORTSC_W1C != 0 {
+                        let _ = ctrl.op_w32(port_reg, PORTSC_PP | (sc & PORTSC_W1C));
+                    }
+                    crate::println!(
+                        "usb: {}: port {}: {} (PORTSC {sc:#010x})",
+                        ctrl.unit_name,
+                        port + 1,
+                        if ccs { "device connected" } else { "device removed" },
+                    );
+                    ctrl.root_ports[port].present = ccs;
+                    if let Some(old_slot) = ctrl.root_ports[port].slot.take() {
+                        ctrl.teardown_slot(old_slot, &mut gates);
+                    }
+                    ccs
+                }
+            };
+            for gate in gates {
+                gate.close();
+            }
+            if should_enum {
+                let _ = self.enumerate_root_port(port, Some(s), true);
+            }
+        }
+
+        // 2. Poll active hubs (outermost first) for downstream port changes.
+        let mut hubs: Vec<(u8, u8, u8)> = {
+            let g = self.inner.lock();
+            let Some(ctrl) = g.as_ref() else {
+                return false;
+            };
+            ctrl.slots
+                .iter()
+                .filter(|(_, st)| st.hub_ports > 0)
+                .map(|(&slot_id, st)| (st.hub_depth, slot_id, st.hub_ports))
+                .collect()
+        };
+        hubs.sort_by_key(|&(depth, slot_id, _)| (depth, slot_id));
+
+        for (depth, hub_slot, nports) in hubs {
+            for p in 1..=nports {
+                if self.stopped.load(Ordering::Acquire) {
+                    return false;
+                }
+                let mut gates = Vec::new();
+                let mut hub_gone = false;
+                let should_enum = {
+                    let mut g = self.inner.lock();
+                    let Some(ctrl) = g.as_mut() else {
+                        return false;
+                    };
+                    if ctrl.slots.contains_key(&hub_slot) {
+                        let mut st_buf = [0u8; 4];
+                        if ctrl
+                            .control_xfer(hub_slot, [0xa3, 0x00, 0x00, 0x00, p, 0x00, 0x04, 0x00], &mut st_buf)
+                            .unwrap_or(0)
+                            < 4
+                        {
+                            hub_gone = true;
+                            false
+                        } else {
+                            let port_status = u16::from_le_bytes([st_buf[0], st_buf[1]]);
+                            let port_change = u16::from_le_bytes([st_buf[2], st_buf[3]]);
+                            let ccs = (port_status & 0x0001) != 0;
+                            let csc = (port_change & 0x0001) != 0;
+                            let old_present = ctrl
+                                .slots
+                                .get(&hub_slot)
+                                .and_then(|h| h.hub_port_present.get(&p).copied())
+                                .unwrap_or(false);
+                            if csc || ccs != old_present {
+                                crate::println!(
+                                    "usb: {}: hub slot {hub_slot} port {p}: {} (status {port_status:#06x}, change {port_change:#06x})",
+                                    ctrl.unit_name,
+                                    if ccs { "device connected" } else { "device removed" },
+                                );
+                                ctrl.clear_hub_port_changes(hub_slot, p, port_change);
+                                let old_child = ctrl.slots.get_mut(&hub_slot).and_then(|h| {
+                                    h.hub_port_present.insert(p, ccs);
+                                    h.hub_children.remove(&p)
+                                });
+                                if let Some(child_slot) = old_child {
+                                    ctrl.teardown_slot(child_slot, &mut gates);
+                                }
+                                ccs
+                            } else {
+                                false
+                            }
+                        }
+                    } else {
+                        hub_gone = true;
+                        false
+                    }
+                };
+                for gate in gates {
+                    gate.close();
+                }
+                if hub_gone {
+                    break;
+                }
+                if should_enum {
+                    let _ = self.enumerate_hub_port(hub_slot, p, depth, Some(s), true);
+                }
+            }
+        }
+        true
+    }
+
+    fn poll_kproc(self: &Arc<Self>) {
+        let Some(s) = proc::sleepable() else {
+            return;
+        };
+        while !self.stopped.load(Ordering::Acquire) {
+            let _ = self.poll_wait.tsleep(
+                &s,
+                || self.stopped.load(Ordering::Acquire),
+                clock::now_ns().saturating_add(POLL_INTERVAL_NS),
+                false,
+            );
+            if self.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            if !self.poll_once(&s) {
+                break;
+            }
+        }
+    }
 }
 
 struct XhciEpOps {
@@ -783,34 +1505,51 @@ impl UsbEndpointOps for XhciEpOps {
     fn control_xfer(&self, setup: [u8; 8], data: &mut [u8]) -> Result<usize> {
         let mut g = self.host.inner.lock();
         let ctrl = g.as_mut().ok_or("xhci detached")?;
+        ctrl.check_slot_dev(self.slot_id, self.dev_id)?;
         ctrl.control_xfer(self.slot_id, setup, data)
     }
 
     fn intr_read(&self, buf: &mut [u8]) -> Result<usize> {
         let mut g = self.host.inner.lock();
         let ctrl = g.as_mut().ok_or("xhci detached")?;
+        ctrl.check_slot_dev(self.slot_id, self.dev_id)?;
         ctrl.intr_read(self.slot_id, self.ep_num, buf)
     }
 
     fn open_intr_in(&self, ep_num: u8, max_pkt: u16, interval: u8) -> Result<String> {
         let name = format!("ep{}.{ep_num}", self.dev_id);
-        {
-            let mut g = self.host.inner.lock();
-            let ctrl = g.as_mut().ok_or("xhci detached")?;
+        let mut g = self.host.inner.lock();
+        let ctrl = g.as_mut().ok_or("xhci detached")?;
+        ctrl.check_slot_dev(self.slot_id, self.dev_id)?;
+        let already_open = ctrl
+            .slots
+            .get(&self.slot_id)
+            .is_some_and(|st| st.intr_eps.contains_key(&ep_num));
+        if !already_open {
             ctrl.open_intr_in(self.slot_id, ep_num, max_pkt, interval)?;
+        }
+        let need_register = ctrl.slots.get_mut(&self.slot_id).is_some_and(|st| {
+            if st.ep_names.contains(&name) {
+                false
+            } else {
+                st.ep_names.push(name.clone());
+                true
+            }
+        });
+        if need_register {
             if !ctrl.published_eps.contains(&name) {
                 ctrl.published_eps.push(name.clone());
             }
+            let ops = Arc::new(XhciEpOps {
+                host: Arc::clone(&self.host),
+                dev_id: self.dev_id,
+                slot_id: self.slot_id,
+                ep_num,
+                speed_str: self.speed_str,
+                max_pkt,
+            });
+            let _ = devusb::register_ep(&name, EpKind::InterruptIn, ops);
         }
-        let ops = Arc::new(XhciEpOps {
-            host: Arc::clone(&self.host),
-            dev_id: self.dev_id,
-            slot_id: self.slot_id,
-            ep_num,
-            speed_str: self.speed_str,
-            max_pkt,
-        });
-        let _ = devusb::register_ep(&name, EpKind::InterruptIn, ops);
         Ok(name)
     }
 }
@@ -821,13 +1560,19 @@ struct XhciBinding {
 
 impl DriverBinding for XhciBinding {
     fn stop(&mut self, _cx: &mut StopCx) {
-        let mut eps = Vec::new();
+        self.host.stopped.store(true, Ordering::Release);
+        self.host.poll_wait.wakeup_all();
+        let mut gates = Vec::new();
         if let Some(mut ctrl) = self.host.inner.lock().take() {
-            eps.append(&mut ctrl.published_eps);
+            for name in ctrl.published_eps.drain(..) {
+                if let Some(gate) = devusb::take_ep(&name) {
+                    gates.push(gate);
+                }
+            }
             ctrl.halt();
         }
-        for name in eps {
-            devusb::unregister_ep(&name);
+        for gate in gates {
+            gate.close();
         }
     }
 }
@@ -973,13 +1718,23 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     erst.as_mut_slice()[8..12].copy_from_slice(&(RING_TRBS as u32).to_le_bytes());
     erst.sync_for_device();
 
-    let mut ctrl = Controller {
+    let root_ports = (0..max_ports)
+        .map(|_| RootPortState {
+            present: false,
+            slot: None,
+        })
+        .collect();
+
+    let ctrl = Controller {
         owner: cx.id,
+        unit_name: cx.unit_name.clone(),
         mmio,
         op_off: caplen,
         rt_off: rtsoff,
         db_off: dboff,
         ctx_sz,
+        max_ports,
+        root_ports,
         dcbaa,
         _scratch_arr: scratch_arr,
         _scratch_pages: scratch_pages,
@@ -1005,46 +1760,24 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         return Err("xhci failed to start (HCH stayed set)".into());
     }
 
-    let mut slots_found = Vec::new();
-    for port in 0..max_ports {
-        if let Ok(Some(slot_id)) = ctrl.enumerate_port(port) {
-            slots_found.push(slot_id);
-            ctrl.maybe_enumerate_hub(slot_id, 0, &mut slots_found);
-        }
-    }
-
-    let attached: Vec<(u32, u8, &'static str, u16)> = slots_found
-        .iter()
-        .filter_map(|&slot_id| {
-            let st = ctrl.slots.get(&slot_id)?;
-            Some((st.dev_id, slot_id, speed_name(st.speed), st.max_pkt0))
-        })
-        .collect();
-
     let host = Arc::new(XhciHost {
         inner: SpinLock::new(Some(ctrl)),
+        stopped: AtomicBool::new(false),
+        poll_wait: Rendez::new(),
     });
-    for (dev_id, slot_id, spd, max_pkt) in &attached {
-        let ep_name = format!("ep{dev_id}.0");
-        if let Some(c) = host.inner.lock().as_mut() {
-            c.published_eps.push(ep_name.clone());
-        }
-        let ops = Arc::new(XhciEpOps {
-            host: Arc::clone(&host),
-            dev_id: *dev_id,
-            slot_id: *slot_id,
-            ep_num: 0,
-            speed_str: spd,
-            max_pkt: *max_pkt,
-        });
-        let _ = devusb::register_ep(&ep_name, EpKind::Control, ops);
+
+    let mut attached_count = 0usize;
+    for port in 0..max_ports {
+        attached_count += host.enumerate_root_port(port, None, false);
     }
 
+    let host_for_kproc = Arc::clone(&host);
+    let _ = proc::spawn(Spawn::kproc("xhcid"), move || host_for_kproc.poll_kproc());
+
     crate::println!(
-        "usb: {}: xHCI {:#x}, {max_ports} ports, {} device(s)",
+        "usb: {}: xHCI {:#x}, {max_ports} ports, {attached_count} device(s)",
         cx.unit_name,
-        hciversion,
-        attached.len()
+        hciversion
     );
     Ok(Box::new(XhciBinding { host }))
 }

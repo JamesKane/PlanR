@@ -140,9 +140,16 @@ pub(crate) fn register_ep(name: &str, kind: EpKind, ops: Arc<dyn UsbEndpointOps>
     gate
 }
 
+/// Removes an endpoint from `#u/usb/` and returns its gate so callers can
+/// revoke it outside their own locks (preventing lock-order deadlocks).
+pub(crate) fn take_ep(name: &str) -> Option<Arc<Gate<UsbEndpoint>>> {
+    ENDPOINTS.lock().remove(name)
+}
+
 /// Removes and closes a USB endpoint on detach.
+#[allow(dead_code)]
 pub(crate) fn unregister_ep(name: &str) {
-    if let Some(gate) = ENDPOINTS.lock().remove(name) {
+    if let Some(gate) = take_ep(name) {
         gate.close();
     }
 }

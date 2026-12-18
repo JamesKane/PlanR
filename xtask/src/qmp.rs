@@ -108,6 +108,36 @@ impl QmpClient {
         self.exec_raw(&cmd)?;
         Ok(())
     }
+
+    /// Injects a relative pointer movement `(dx, dy)` (e.g. for `usb-mouse`).
+    pub(crate) fn move_rel_mouse(&mut self, dx: i32, dy: i32) -> Result<(), String> {
+        let cmd = format!(
+            r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"rel","data":{{"axis":"x","value":{dx}}}}},{{"type":"rel","data":{{"axis":"y","value":{dy}}}}}]}}}}"#
+        );
+        self.exec_raw(&cmd)?;
+        Ok(())
+    }
+
+    /// Hot-plugs a QEMU device (`driver`, `id`) onto `bus` (e.g. `"xhci0.0"`),
+    /// optionally at a specific `port` (e.g. `"3"` for a hub, `"3.1"` behind it).
+    pub(crate) fn device_add(&mut self, driver: &str, id: &str, bus: &str, port: Option<&str>) -> Result<(), String> {
+        let cmd = if let Some(p) = port {
+            format!(
+                r#"{{"execute":"device_add","arguments":{{"driver":"{driver}","id":"{id}","bus":"{bus}","port":"{p}"}}}}"#
+            )
+        } else {
+            format!(r#"{{"execute":"device_add","arguments":{{"driver":"{driver}","id":"{id}","bus":"{bus}"}}}}"#)
+        };
+        self.exec_raw(&cmd)?;
+        Ok(())
+    }
+
+    /// Hot-unplugs a QEMU device by `id`.
+    pub(crate) fn device_del(&mut self, id: &str) -> Result<(), String> {
+        let cmd = format!(r#"{{"execute":"device_del","arguments":{{"id":"{id}"}}}}"#);
+        self.exec_raw(&cmd)?;
+        Ok(())
+    }
 }
 
 /// Converts `actual_ppm` → PNG at `actual_png` and compares pixel-by-pixel against

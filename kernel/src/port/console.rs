@@ -82,15 +82,71 @@ pub(crate) enum ConsoleSource {
     Default(UartKind),
 }
 
+/// How much console output `/dev/kmesg` keeps.
+const KLOG_SIZE: usize = 64 * 1024;
+
+/// The last [`KLOG_SIZE`] bytes of console output, always kept (the persistent
+/// ring needs 9boot to have set one up, and the screen is the window system's
+/// once `rio` runs), and readable as `#c/kmesg`. Positions are counted from
+/// boot, so a reader that falls behind skips ahead instead of seeing garbage.
+struct KLog {
+    buf: [u8; KLOG_SIZE],
+    /// Bytes ever written.
+    total: u64,
+}
+
+impl KLog {
+    // Only ever built as the initialiser of the `CONSOLE` static, never on a stack.
+    #[allow(clippy::large_stack_arrays)]
+    const fn new() -> Self {
+        Self {
+            buf: [0; KLOG_SIZE],
+            total: 0,
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            let i = usize::try_from(self.total % KLOG_SIZE as u64).unwrap_or(0);
+            self.buf[i] = b;
+            self.total += 1;
+        }
+    }
+
+    /// Copies what is at position `offset` (or the oldest byte still kept)
+    /// into `out`; 0 at the end.
+    fn read(&self, offset: u64, out: &mut [u8]) -> usize {
+        let oldest = self.total.saturating_sub(KLOG_SIZE as u64);
+        let mut pos = offset.max(oldest);
+        let mut n = 0;
+        while n < out.len() && pos < self.total {
+            out[n] = self.buf[usize::try_from(pos % KLOG_SIZE as u64).unwrap_or(0)];
+            n += 1;
+            pos += 1;
+        }
+        n
+    }
+}
+
+impl fmt::Debug for KLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KLog")
+            .field("total", &self.total)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Where output goes.
 #[derive(Debug)]
 struct Outputs {
+    klog: KLog,
     ring: Option<Ring>,
     screen: Option<fbtext::Console<'static>>,
     uart: Option<Uart>,
 }
 
 static CONSOLE: SpinLock<Outputs> = SpinLock::new(Outputs {
+    klog: KLog::new(),
     ring: None,
     screen: None,
     uart: None,
@@ -238,6 +294,7 @@ struct Writer<'a>(&'a mut Outputs);
 impl Writer<'_> {
     fn write_bytes(&mut self, bytes: &[u8]) {
         let o = &mut *self.0;
+        o.klog.write(bytes);
         if let Some(r) = o.ring.as_mut() {
             r.write(bytes);
         }
@@ -292,6 +349,28 @@ const PANIC_PATIENCE: u32 = 10_000_000;
 pub(crate) fn print(args: fmt::Arguments<'_>) {
     with_outputs(|o| {
         let _ = Writer(o).write_fmt(args);
+    });
+}
+
+/// Reads the kept console output from position `offset` (`#c/kmesg`).
+pub(crate) fn klog_read(offset: u64, out: &mut [u8]) -> usize {
+    CONSOLE.lock().klog.read(offset, out)
+}
+
+/// Adds `bytes` to the kept console output and the UART, not to the screen
+/// (`rio` owns it) or the log ring (`#c/kmesg` written by a program, such as
+/// `usb/usbd`). The UART is how a board with a serial cable is followed.
+pub(crate) fn klog_append(bytes: &[u8]) {
+    with_outputs(|o| {
+        o.klog.write(bytes);
+        if let Some(u) = o.uart.as_mut() {
+            for &b in bytes {
+                if b == b'\n' {
+                    u.putc(b'\r');
+                }
+                u.putc(b);
+            }
+        }
     });
 }
 
@@ -377,6 +456,30 @@ pub(crate) mod ktests {
         } else {
             Err("line not at the end of the ring".into())
         }
+    }
+
+    /// A line printed now can be read back through `#c/kmesg`'s buffer, and a
+    /// reader far behind skips to the oldest byte kept.
+    pub(crate) fn klog_records_output() -> TestResult {
+        println!("ktest: checking kmesg");
+        // Other CPUs may print too, so look in what came last, not at its end.
+        let total = CONSOLE.lock().klog.total;
+        let mut got = [0u8; 1024];
+        let n = super::klog_read(total.saturating_sub(1024), &mut got);
+        if !got[..n].windows(21).any(|w| w == b"ktest: checking kmesg") {
+            return Err("line not in the kmesg buffer".into());
+        }
+        // A position before the oldest kept byte starts at the oldest.
+        let n = super::klog_read(0, &mut got);
+        if n == 0 {
+            return Err("nothing readable from position 0".into());
+        }
+        // Past the end reads nothing.
+        if super::klog_read(u64::MAX, &mut got) != 0 {
+            return Err("read past the end gave bytes".into());
+        }
+        super::klog_append(b"");
+        Ok(())
     }
 
     /// True if `a` followed by `b` ends with `want`.
