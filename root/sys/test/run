@@ -147,6 +147,33 @@ fn checkauth {
 	}
 }
 check auth checkauth
+fn checkdist {
+	@{
+		rfork n
+		mkdir -p /tmp/srvsrc /tmp/srvmnt /tmp/rnet
+		echo 'from-srvfs' >/tmp/srvsrc/hello.txt
+		srvfs tsrvfs /tmp/srvsrc
+		mount /srv/tsrvfs /tmp/srvmnt
+		sval=`{cat /tmp/srvmnt/hello.txt}
+		unmount /tmp/srvmnt
+		rm -f /srv/tsrvfs
+		if(! ~ $"sval from-srvfs)
+			exit srvfs
+		listen -1 'tcp!127.0.0.1!17007' exportfs -p planr &
+		lpid=$apid
+		sleep 0.2
+		if(! import -p planr 'tcp!127.0.0.1!17007' /net /tmp/rnet)
+			exit import
+		ok=()
+		if(grep -s 127.0.0.1 /tmp/rnet/ipifc/0/status)
+			ok=1
+		unmount /tmp/rnet
+		wait $lpid
+		rm -rf /tmp/srvsrc /tmp/srvmnt /tmp/rnet
+		~ $#ok 1
+	}
+}
+check distns checkdist
 
 # The programs: what each is run as, and the status it should exit
 # with after its name and pid: '' for a normal exit, trap for a trap.

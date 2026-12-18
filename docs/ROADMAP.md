@@ -225,7 +225,7 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
     and 9P `Tauth`/`Tattach(afid)` hooks.
 12. ✅ Auth servers: `auth/factotum`, `auth/keyfs`, `auth/authsrv`, and
     `auth/secstore`/`secstored`.
-13. Distributed namespace tools: `exportfs` (multi-threaded 9P exporter),
+13. ✅ Distributed namespace tools: `exportfs` (multi-threaded 9P exporter),
     `import`, `srvfs`, and `listen`.
 14. `aan` (Always-Available Network reconnectable stream proxy) and `cpu`
     (TLS 1.3 + `p9r1` PAKE client & server mounting `/mnt/term`).

@@ -339,3 +339,27 @@ name = "secstore"
 path = "src/bin/secstore.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "exportfs"
+path = "src/bin/exportfs.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "import"
+path = "src/bin/import.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "srvfs"
+path = "src/bin/srvfs.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "listen"
+path = "src/bin/listen.rs"
+test = false
+bench = false
