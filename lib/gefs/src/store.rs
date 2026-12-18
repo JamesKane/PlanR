@@ -42,8 +42,22 @@ pub struct GefsStore<B: BlockIo> {
     cache: BTreeMap<u64, [u8; BLKSZ]>,
     dirty: BTreeSet<u64>,
     alloc_rr: usize,
+    /// An arena's log is compacted at a sync when it has more blocks than this.
+    pub log_compress_at: usize,
     /// Blocks retired from older generations that may belong to snapshots.
     pub dead_blocks: BTreeMap<i64, Vec<Bptr>>,
+    /// Blocks replaced during the current tree update: `(tree gen, block)`.
+    retired: Vec<(i64, Bptr)>,
+    /// Blocks the current tree update allocated.
+    txn_allocs: Vec<u64>,
+    /// The current tree update is on a tree nobody cloned.
+    txn_exclusive: bool,
+    /// The current tree update is on the snapshot tree, which is never
+    /// shared: every block it replaces is garbage once committed.
+    reclaim_all: bool,
+    /// Committed blocks no longer reachable from the live roots. They are
+    /// freed once a superblock that does not name them is durable.
+    pending_free: Vec<u64>,
 }
 
 impl<B: BlockIo> GefsStore<B> {
@@ -118,7 +132,13 @@ impl<B: BlockIo> GefsStore<B> {
             cache: BTreeMap::new(),
             dirty: BTreeSet::new(),
             alloc_rr: 0,
+            log_compress_at: 16,
             dead_blocks: BTreeMap::new(),
+            retired: Vec::new(),
+            txn_allocs: Vec::new(),
+            txn_exclusive: false,
+            reclaim_all: false,
+            pending_free: Vec::new(),
         };
 
         // 1. Main / empty root leaf.
@@ -195,7 +215,13 @@ impl<B: BlockIo> GefsStore<B> {
             cache: BTreeMap::new(),
             dirty: BTreeSet::new(),
             alloc_rr: 0,
+            log_compress_at: 16,
             dead_blocks: BTreeMap::new(),
+            retired: Vec::new(),
+            txn_allocs: Vec::new(),
+            txn_exclusive: false,
+            reclaim_all: false,
+            pending_free: Vec::new(),
         })
     }
 
@@ -237,8 +263,7 @@ impl<B: BlockIo> GefsStore<B> {
         let sval = t.pack().to_vec();
         let mut st = self.snap_tree;
         st.tgen = self.sb.nextgen;
-        tree::upsert(
-            self,
+        self.upsert_snap_tree(
             &mut st,
             alloc::vec![Msg {
                 op: OINSERT,
@@ -308,7 +333,7 @@ impl<B: BlockIo> GefsStore<B> {
         ];
         let mut st = self.snap_tree;
         st.tgen = self.sb.nextgen;
-        tree::upsert(self, &mut st, core::mem::take(&mut msgs))?;
+        self.upsert_snap_tree(&mut st, core::mem::take(&mut msgs))?;
         self.snap_tree = st;
         self.sb.snap_bp = st.bp;
         self.sb.snap_ht = st.ht;
@@ -336,11 +361,18 @@ impl<B: BlockIo> GefsStore<B> {
         ];
         let mut st = self.snap_tree;
         st.tgen = self.sb.nextgen;
-        tree::upsert(self, &mut st, core::mem::take(&mut msgs))?;
+        self.upsert_snap_tree(&mut st, core::mem::take(&mut msgs))?;
         self.snap_tree = st;
         self.sb.snap_bp = st.bp;
         self.sb.snap_ht = st.ht;
         Ok(())
+    }
+
+    fn upsert_snap_tree(&mut self, st: &mut TreeMeta, msgs: Vec<Msg>) -> Result<(), GefsError> {
+        self.reclaim_all = true;
+        let res = tree::upsert(self, st, msgs);
+        self.reclaim_all = false;
+        res
     }
 
     /// Commits all dirty blocks, arena logs/headers, and dual superblocks to
@@ -353,6 +385,8 @@ impl<B: BlockIo> GefsStore<B> {
                 self.io.write_block(addr, blk)?;
             }
         }
+        // Data and tree blocks must be on media before anything points at them.
+        self.io.flush()?;
         self.dirty.clear();
 
         // 2. Bump qgen, append LogSync(qgen) barrier to every arena, flush arenas.
@@ -360,22 +394,48 @@ impl<B: BlockIo> GefsStore<B> {
         let qgen = self.sb.qgen;
         let mut new_arenabp = Vec::with_capacity(self.arenas.len());
         for a in &mut self.arenas {
-            if a.nlog > 16 {
+            if a.nlog > self.log_compress_at {
                 a.compress_log(&mut self.io)?;
             }
             a.log_barrier(&mut self.io, qgen)?;
             let abp = a.flush(&mut self.io)?;
             new_arenabp.push(abp);
         }
+        // Arena logs and headers before the superblock that names them.
+        self.io.flush()?;
         self.sb.arenabp = new_arenabp;
         self.sb.snap_bp = self.snap_tree.bp;
         self.sb.snap_ht = self.snap_tree.ht;
 
         // 3. Flush primary and backup superblocks.
         let sb_raw = self.sb.pack();
+        // One copy is made durable before the other is touched, so a torn
+        // write can damage at most one of them.
         self.io.write_block(0, &sb_raw)?;
+        self.io.flush()?;
         self.io.write_block(self.sb1_addr, &sb_raw)?;
         self.io.flush()?;
+
+        // The superblock no longer references replaced log chains: free them.
+        // Blocks replaced since the last commit are now unreachable.
+        let pending = core::mem::take(&mut self.pending_free);
+        for (i, &addr) in pending.iter().enumerate() {
+            let freed = match self.arenas.iter_mut().find(|a| a.contains(addr)) {
+                Some(a) => a.free_blk(&mut self.io, addr),
+                None => Ok(()),
+            };
+            if freed.is_err() {
+                self.pending_free.extend_from_slice(&pending[i..]);
+                break;
+            }
+        }
+        // Best effort: the commit is already durable, and anything left in
+        // `deferred_free` is retried at the next sync.
+        for a in &mut self.arenas {
+            if a.release_deferred(&mut self.io).is_err() {
+                break;
+            }
+        }
 
         // Bound cache size (~4 MiB = 256 blocks) so long-running servers stay lean.
         if self.cache.len() > 256 {
@@ -458,7 +518,11 @@ impl<B: BlockIo> GefsStore<B> {
         for a in &self.arenas {
             let mut cur = a.loghd;
             let mut raw = [0u8; BLKSZ];
-            while !cur.is_nil() {
+            // Only the committed part of the chain: blocks chained on after the
+            // last commit are not part of this state and may be free.
+            let mut left = a.nlog;
+            while !cur.is_nil() && left > 0 {
+                left -= 1;
                 let addr = u64::try_from(cur.addr).map_err(|_| GefsError::Corrupt(String::from("bad log addr")))?;
                 if a.is_free(addr) {
                     return Err(GefsError::Corrupt(format!("arena log block {addr:#x} marked free")));
@@ -619,6 +683,7 @@ impl<B: BlockIo> TreeStore for GefsStore<B> {
         let hash = blkhash(blk);
         self.cache.insert(addr, *blk);
         self.dirty.insert(addr);
+        self.txn_allocs.push(addr);
         Ok(Bptr {
             #[allow(clippy::cast_possible_wrap)]
             addr: addr as i64,
@@ -627,20 +692,70 @@ impl<B: BlockIo> TreeStore for GefsStore<B> {
         })
     }
 
-    fn retire_block(&mut self, tree_gen: i64, bp: Bptr) -> Result<(), GefsError> {
-        if bp.is_nil() {
-            return Ok(());
+    fn begin_txn(&mut self, exclusive: bool) {
+        self.retired.clear();
+        self.txn_allocs.clear();
+        self.txn_exclusive = exclusive;
+    }
+
+    fn end_txn(&mut self, ok: bool) {
+        let allocs = core::mem::take(&mut self.txn_allocs);
+        let retired = core::mem::take(&mut self.retired);
+        if !ok {
+            // The new tree was never installed: give back what it took.
+            for addr in allocs {
+                if self.dirty.remove(&addr) {
+                    self.cache.remove(&addr);
+                    if let Some(a) = self.arenas.iter_mut().find(|a| a.contains(addr)) {
+                        // Failing to log the free only leaks the block.
+                        let _ = a.free_blk(&mut self.io, addr);
+                    }
+                }
+            }
+            return;
         }
+        for (tree_gen, bp) in retired {
+            let _ = self.reclaim(tree_gen, bp);
+        }
+    }
+
+    fn retire_block(&mut self, tree_gen: i64, bp: Bptr) -> Result<(), GefsError> {
+        if !bp.is_nil() {
+            self.retired.push((tree_gen, bp));
+        }
+        Ok(())
+    }
+}
+
+impl<B: BlockIo> GefsStore<B> {
+    /// Gives back a data block that a committed-in-memory update of `tree`
+    /// no longer references. Safe to call only after that update succeeded.
+    pub fn retire_data_block(&mut self, tree: &TreeMeta, bp: Bptr) {
+        if bp.is_nil() {
+            return;
+        }
+        self.txn_exclusive = tree.nref == 0;
+        self.reclaim_all = false;
+        // A failure to log the free only leaks the block.
+        let _ = self.reclaim(tree.tgen, bp);
+    }
+
+    /// Disposes of a block a successful tree update replaced.
+    fn reclaim(&mut self, tree_gen: i64, bp: Bptr) -> Result<(), GefsError> {
         let addr = u64::try_from(bp.addr).map_err(|_| GefsError::Corrupt(String::from("negative retire addr")))?;
-        // Only free blocks allocated in the same generation that are not yet
-        // referenced by any committed snapshot; older blocks go to dead_blocks.
         if bp.bgen == tree_gen && self.dirty.contains(&addr) {
+            // Written since the last commit: no committed root names it.
             self.dirty.remove(&addr);
             self.cache.remove(&addr);
             if let Some(a) = self.arenas.iter_mut().find(|a| a.contains(addr)) {
                 a.free_blk(&mut self.io, addr)?;
             }
+        } else if self.reclaim_all || (self.txn_exclusive && bp.bgen == tree_gen) {
+            // Named only by the last committed root: free it after the next commit.
+            self.cache.remove(&addr);
+            self.pending_free.push(addr);
         } else {
+            // May belong to a snapshot; deadlist reclamation does not exist yet.
             self.dead_blocks.entry(tree_gen).or_default().push(bp);
         }
         Ok(())

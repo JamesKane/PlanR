@@ -26,6 +26,9 @@ pub struct Arena {
     pub nlog: usize,
     /// Coalesced free extents: `start_byte_offset -> byte_length` (all `BLKSZ`-aligned).
     pub free: BTreeMap<u64, u64>,
+    /// Old log blocks that the committed superblock still references. They
+    /// are freed only after the next superblock commit (`release_deferred`).
+    pub deferred_free: Vec<u64>,
 }
 
 impl Arena {
@@ -93,6 +96,7 @@ impl Arena {
                 logtl_dirty: false,
                 nlog: 1,
                 free,
+                deferred_free: Vec::new(),
             },
             hdr_bp,
         ))
@@ -127,6 +131,7 @@ impl Arena {
             logtl_dirty: false,
             nlog: 0,
             free: BTreeMap::new(),
+            deferred_free: Vec::new(),
         };
         arena.replay_log(io, meta.loghd, qgen)?;
         Ok(arena)
@@ -171,7 +176,13 @@ impl Arena {
                         } else {
                             BLKSZ_U64
                         };
-                        self.grab_range(off, len)?;
+                        self.grab_range(off, len).map_err(|e| {
+                            GefsError::Corrupt(format!(
+                                "{e}: log block {} at {addr:#x}, byte {i} of {}",
+                                self.nlog,
+                                blk.payload.len()
+                            ))
+                        })?;
                         self.used = self.used.saturating_add(len);
                     }
                     LOG_FREE | LOG_FREE1 => {
@@ -334,9 +345,12 @@ impl Arena {
         if self.is_free(addr) {
             return Err(GefsError::Corrupt(format!("double free of block {addr:#x}")));
         }
+        // Log first: logging may chain on a new log block taken from the free
+        // list, and it must not take this very block before its FREE entry.
+        self.append_log(io, LOG_FREE, addr, BLKSZ_U64)?;
         self.free_range(addr, BLKSZ_U64);
         self.used = self.used.saturating_sub(BLKSZ_U64);
-        self.append_log(io, LOG_FREE, addr, BLKSZ_U64)
+        Ok(())
     }
 
     /// Appends a `LogSync(qgen)` commit barrier to the allocation log.
@@ -376,13 +390,18 @@ impl Arena {
 
     /// Compacts a long allocation log chain into a fresh minimal log chain
     /// describing the current free extents.
+    ///
+    /// The old chain is left intact on disk: the committed superblock still
+    /// refers to it. Its blocks are queued in `deferred_free` and released by
+    /// `release_deferred` once the new superblock is durable. On error the
+    /// arena is left unchanged.
     pub fn compress_log<B: BlockIo>(&mut self, io: &mut B) -> Result<(), GefsError> {
-        if self.nlog <= 2 {
+        if self.nlog <= 1 {
             return Ok(());
         }
-        // Collect all old log block addresses so they can be freed after compaction.
+        let mut work = self.clone();
         let mut old_logs = Vec::new();
-        let mut cur = self.loghd;
+        let mut cur = work.loghd;
         let mut raw = [0u8; BLKSZ];
         while !cur.is_nil() {
             let addr = u64::try_from(cur.addr).map_err(|_| GefsError::Corrupt(String::from("bad log addr")))?;
@@ -391,30 +410,39 @@ impl Arena {
             let lb = LogBlock::unpack(&raw, TLOG)?;
             cur = lb.logp;
         }
-        for &a in &old_logs {
-            self.free_range(a, BLKSZ_U64);
-            self.used = self.used.saturating_sub(BLKSZ_U64);
-        }
 
-        let new_hd = self.take_one_free().ok_or(GefsError::NoSpace)?;
-        let snapshot_free: Vec<(u64, u64)> = self.free.iter().map(|(&k, &v)| (k, v)).collect();
-        self.loghd = Bptr {
+        // The old log blocks stay allocated, so the new head cannot land on one.
+        let new_hd = work.take_one_free().ok_or(GefsError::NoSpace)?;
+        let snapshot_free: Vec<(u64, u64)> = work.free.iter().map(|(&k, &v)| (k, v)).collect();
+        work.loghd = Bptr {
             #[allow(clippy::cast_possible_wrap)]
             addr: new_hd as i64,
             hash: u64::MAX,
             bgen: -1,
         };
-        self.logtl_addr = new_hd;
-        self.logtl = LogBlock {
+        work.logtl_addr = new_hd;
+        work.logtl = LogBlock {
             ty: TLOG,
             logp: Bptr::ZERO,
             payload: Vec::new(),
         };
-        self.nlog = 1;
+        work.nlog = 1;
         for (off, len) in snapshot_free {
-            self.append_log(io, LOG_FREE, off, len)?;
+            work.append_log(io, LOG_FREE, off, len)?;
         }
-        self.logtl_dirty = true;
+        work.logtl_dirty = true;
+        work.deferred_free.extend(old_logs);
+        *self = work;
+        Ok(())
+    }
+
+    /// Frees the blocks of log chains replaced since the last commit. Call
+    /// only after the superblock that no longer references them is durable.
+    pub fn release_deferred<B: BlockIo>(&mut self, io: &mut B) -> Result<(), GefsError> {
+        while let Some(&addr) = self.deferred_free.last() {
+            self.free_blk(io, addr)?;
+            self.deferred_free.pop();
+        }
         Ok(())
     }
 }

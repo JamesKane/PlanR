@@ -325,4 +325,66 @@ mod tests {
         let n = gfs2.read(&df, 0, &mut small).unwrap();
         assert_eq!(&small[..n], b"mutated");
     }
+
+    /// Overwriting a file over and over must not eat the disk: replaced tree
+    /// and data blocks are given back once the next commit makes that safe.
+    #[test]
+    fn rewriting_a_file_reclaims_blocks() {
+        let mem = MemBlockIo::new(16 * 1024 * 1024);
+        let gfs = GefsFs::ream(mem, "eve").unwrap();
+        let srv = RefCell::new(Srv::new(Gefs9p::new(gfs), 16384));
+        let mut cli = Client::new(
+            Pipe {
+                srv: &srv,
+                out: Vec::new(),
+            },
+            16384,
+        );
+        cli.version().unwrap();
+        let (root, _) = cli.attach(None, "eve", "main").unwrap();
+        let f = cli.clone_fid(root).unwrap();
+        cli.create(f, "log", 0o644, ninep::ORDWR).unwrap();
+        cli.clunk(f).unwrap();
+
+        // 400 saves of 64 KiB would need ~50 MiB if nothing were reclaimed.
+        let mut free_after_first = 0;
+        for round in 0..400u32 {
+            let payload = vec![u8::try_from(round & 0xff).unwrap(); 64 * 1024];
+            let (f, _) = cli.walk(root, &["log"]).unwrap();
+            cli.open(f, ninep::OWRITE | ninep::OTRUNC).unwrap();
+            let mut off = 0;
+            while off < payload.len() {
+                off += cli.write(f, off as u64, &payload[off..off + 8192]).unwrap();
+            }
+            cli.clunk(f).unwrap();
+            let free = srv.borrow().fs.fs.store.space_stats().2;
+            {
+                let raw = srv.borrow().fs.fs.store.io.data.clone();
+                if let Err(e) = GefsFs::load(MemBlockIo::from_vec(raw)) {
+                    panic!("round {round}: committed image does not reload: {e}");
+                }
+            }
+            if round == 3 {
+                free_after_first = free;
+            }
+            if round > 3 {
+                // Allow a little slack for log growth and deferred frees.
+                assert!(
+                    free + 40 * 16384 >= free_after_first,
+                    "round {round}: free {free} fell far below {free_after_first}"
+                );
+            }
+        }
+        let (f, _) = cli.walk(root, &["log"]).unwrap();
+        cli.open(f, ninep::OREAD).unwrap();
+        let mut got = vec![0u8; 8192];
+        let n = cli.read(f, 0, &mut got).unwrap();
+        assert_eq!(&got[..n], &vec![143u8; n][..]);
+        cli.clunk(f).unwrap();
+        cli.clunk(root).unwrap();
+        drop(cli);
+        let raw = srv.into_inner().fs.fs.store.io.data;
+        let mut again = GefsFs::load(MemBlockIo::from_vec(raw)).unwrap();
+        again.store.check().unwrap();
+    }
 }

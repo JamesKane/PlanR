@@ -453,6 +453,7 @@ impl<B: BlockIo> GefsFs<B> {
         let mut xdir = Xdir::unpack_kv(&key, &val)?;
 
         let mut msgs = Vec::new();
+        let mut replaced: Vec<Bptr> = Vec::new();
         let mut done = 0usize;
         while done < data.len() {
             let cur = offset + done as u64;
@@ -462,14 +463,17 @@ impl<B: BlockIo> GefsFs<B> {
             let take = (data.len() - done).min(BLKSZ - in_blk);
 
             let dk = pack_dat_key(*qpath, blk_off);
+            let old = lookup(&mut self.store, &tree, &dk)?
+                .map(|b| Bptr::unpack(&b))
+                .transpose()?;
             let mut blk = if in_blk == 0 && take == BLKSZ {
                 [0u8; BLKSZ]
-            } else if let Some(bp_bytes) = lookup(&mut self.store, &tree, &dk)? {
-                let bp = Bptr::unpack(&bp_bytes)?;
+            } else if let Some(bp) = old {
                 self.store.read_data_block(bp)?
             } else {
                 [0u8; BLKSZ]
             };
+            replaced.extend(old);
             blk[in_blk..in_blk + take].copy_from_slice(&data[done..done + take]);
             let new_bp = self.store.write_data_block(tree.tgen, &blk)?;
             msgs.push(Msg {
@@ -494,6 +498,9 @@ impl<B: BlockIo> GefsFs<B> {
 
         upsert(&mut self.store, &mut tree, msgs)?;
         self.store.save_tree(&tree)?;
+        for bp in replaced {
+            self.store.retire_data_block(&tree, bp);
+        }
 
         if *qpath == QADMUSER {
             let _ = self.reload_users();
@@ -533,6 +540,7 @@ impl<B: BlockIo> GefsFs<B> {
         let mut xdir = Xdir::unpack_kv(&key, &val)?;
 
         let mut msgs = Vec::new();
+        let mut replaced: Vec<Bptr> = Vec::new();
         if new_len < xdir.length {
             // Delete all data blocks starting at or past new_len.
             let mut pfx = [0u8; 9];
@@ -545,6 +553,7 @@ impl<B: BlockIo> GefsFs<B> {
                 if k.len() == 17 {
                     let boff = u64::from_be_bytes(k[9..17].try_into().expect("8"));
                     if boff > keep_blk || (boff == keep_blk && tail_rem == 0) {
+                        replaced.push(Bptr::unpack(&v)?);
                         msgs.push(Msg {
                             op: ODELETE,
                             k,
@@ -552,6 +561,7 @@ impl<B: BlockIo> GefsFs<B> {
                         });
                     } else if boff == keep_blk && tail_rem > 0 {
                         let bp = Bptr::unpack(&v)?;
+                        replaced.push(bp);
                         let mut blk = self.store.read_data_block(bp)?;
                         blk[tail_rem..].fill(0);
                         let new_bp = self.store.write_data_block(tree.tgen, &blk)?;
@@ -574,6 +584,9 @@ impl<B: BlockIo> GefsFs<B> {
         });
         upsert(&mut self.store, &mut tree, msgs)?;
         self.store.save_tree(&tree)?;
+        for bp in replaced {
+            self.store.retire_data_block(&tree, bp);
+        }
         Ok(())
     }
 
@@ -608,6 +621,7 @@ impl<B: BlockIo> GefsFs<B> {
         }
 
         let key = pack_dkey(*parent_qpath, Some(name));
+        let mut replaced: Vec<Bptr> = Vec::new();
         let mut msgs = vec![Msg {
             op: ODELETE,
             k: key,
@@ -623,7 +637,10 @@ impl<B: BlockIo> GefsFs<B> {
             let mut pfx = [0u8; 9];
             pfx[0] = crate::format::KDAT;
             pfx[1..9].copy_from_slice(&qpath.to_be_bytes());
-            for (k, _) in scan_prefix(&mut self.store, &tree, &pfx)? {
+            for (k, v) in scan_prefix(&mut self.store, &tree, &pfx)? {
+                if let Ok(bp) = Bptr::unpack(&v) {
+                    replaced.push(bp);
+                }
                 msgs.push(Msg {
                     op: ODELETE,
                     k,
@@ -633,6 +650,9 @@ impl<B: BlockIo> GefsFs<B> {
         }
         upsert(&mut self.store, &mut tree, msgs)?;
         self.store.save_tree(&tree)?;
+        for bp in replaced {
+            self.store.retire_data_block(&tree, bp);
+        }
         Ok(())
     }
 

@@ -456,14 +456,21 @@ impl AcmeApp {
                 }
             }
             "Putall" => {
+                let mut failures: Vec<String> = Vec::new();
                 let mut st = self.state.lock();
                 for col in &mut st.cols {
                     for w in &mut col.windows {
-                        if w.dirty && !w.name.is_empty() && !w.is_dir {
-                            let _ = w.put_to_disk();
+                        if w.dirty
+                            && !w.name.is_empty()
+                            && !w.is_dir
+                            && let Err(e) = w.put_to_disk()
+                        {
+                            failures.push(format!("{}: {e}\n", w.name));
                         }
                     }
                 }
+                drop(st);
+                self.report_errors(&failures);
             }
             "Del" => {
                 if let Target::WinTag(id) | Target::WinBody(id) = target {
@@ -473,16 +480,24 @@ impl AcmeApp {
             "Get" => {
                 if let Target::WinTag(id) | Target::WinBody(id) = target {
                     let mut st = self.state.lock();
-                    if let Some(w) = st.find_win_mut(id) {
-                        let _ = w.load_from_disk();
+                    let failure = st
+                        .find_win_mut(id)
+                        .and_then(|w| w.load_from_disk().err().map(|e| format!("{}: {e}\n", w.name)));
+                    drop(st);
+                    if let Some(f) = failure {
+                        self.report_errors(&[f]);
                     }
                 }
             }
             "Put" => {
                 if let Target::WinTag(id) | Target::WinBody(id) = target {
                     let mut st = self.state.lock();
-                    if let Some(w) = st.find_win_mut(id) {
-                        let _ = w.put_to_disk();
+                    let failure = st
+                        .find_win_mut(id)
+                        .and_then(|w| w.put_to_disk().err().map(|e| format!("{}: {e}\n", w.name)));
+                    drop(st);
+                    if let Some(f) = failure {
+                        self.report_errors(&[f]);
                     }
                 }
             }
@@ -673,6 +688,23 @@ impl AcmeApp {
                 let _ = r::close(out_r);
                 let _ = r::close(out_w);
             }
+        }
+    }
+
+    /// Shows failure messages in the `+Errors` window, as Acme does.
+    fn report_errors(&mut self, msgs: &[String]) {
+        if msgs.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        let col_idx = st.cols.len().saturating_sub(1);
+        let id = st.open_or_focus("+Errors", col_idx);
+        if let Some(w) = st.find_win_mut(id) {
+            for m in msgs {
+                let end = w.body.len();
+                w.body.insert(end, m);
+            }
+            w.dirty = false;
         }
     }
 

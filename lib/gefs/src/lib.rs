@@ -177,6 +177,103 @@ mod tests {
         recovered.check().unwrap();
     }
 
+    /// A [`MemBlockIo`] that starts failing writes after `budget` of them.
+    struct FailIo {
+        mem: MemBlockIo,
+        budget: usize,
+    }
+
+    impl BlockIo for FailIo {
+        fn len(&self) -> u64 {
+            self.mem.len()
+        }
+
+        fn read_block(&mut self, addr: u64, buf: &mut [u8; BLKSZ]) -> Result<(), GefsError> {
+            self.mem.read_block(addr, buf)
+        }
+
+        fn write_block(&mut self, addr: u64, buf: &[u8; BLKSZ]) -> Result<(), GefsError> {
+            if self.budget == 0 {
+                return Err(GefsError::Io);
+            }
+            self.budget -= 1;
+            self.mem.write_block(addr, buf)
+        }
+    }
+
+    #[test]
+    fn log_compaction_is_crash_safe_at_every_write() {
+        let mut store = GefsStore::ream(
+            FailIo {
+                mem: MemBlockIo::new(16 * 1024 * 1024),
+                budget: usize::MAX,
+            },
+            "eve",
+        )
+        .unwrap();
+        store.log_compress_at = 1;
+        let (mut main_t, _) = store.open_snap("main").unwrap();
+        let mut compactions = 0;
+        for step in 0..1500u32 {
+            let k = pack_dkey(7, Some(&format!("f{}", step % 40)));
+            upsert(
+                &mut store,
+                &mut main_t,
+                vec![Msg {
+                    op: OINSERT,
+                    k,
+                    v: vec![u8::try_from(step & 0xff).unwrap(); 64],
+                }],
+            )
+            .unwrap();
+            store.save_tree(&main_t).unwrap();
+            let compacting = store.arenas.iter().any(|a| a.nlog > store.log_compress_at);
+            if compacting {
+                compactions += 1;
+                // Crash at every possible write point of this sync: the disk
+                // must still load as the previous committed state and check clean.
+                for budget in 0..40 {
+                    let mut probe = GefsStore::load(FailIo {
+                        mem: MemBlockIo::from_vec(store.io.mem.data.clone()),
+                        budget: usize::MAX,
+                    })
+                    .unwrap();
+                    probe.log_compress_at = 1;
+                    probe.io.budget = budget;
+                    let (mut pt, _) = probe.open_snap("main").unwrap();
+                    upsert(
+                        &mut probe,
+                        &mut pt,
+                        vec![Msg {
+                            op: OINSERT,
+                            k: pack_dkey(7, Some("crash")),
+                            v: vec![1; 8],
+                        }],
+                    )
+                    .unwrap();
+                    probe.save_tree(&pt).unwrap();
+                    let synced = probe.sync();
+                    let mut after = GefsStore::load(FailIo {
+                        mem: MemBlockIo::from_vec(probe.io.mem.data.clone()),
+                        budget: usize::MAX,
+                    })
+                    .unwrap();
+                    // A crash between the two superblock writes leaves them
+                    // different; the next sync repairs that.
+                    after
+                        .sync()
+                        .unwrap_or_else(|e| panic!("step {step} budget {budget}: resync: {e}"));
+                    after
+                        .check()
+                        .unwrap_or_else(|e| panic!("step {step} budget {budget} sync {synced:?}: {e}"));
+                }
+            }
+            store.sync().unwrap();
+        }
+        assert!(compactions > 0, "log never grew long enough to compact");
+        store.check().unwrap();
+    }
+
     #[test]
     fn deterministic_fuzz_upsert_delete_sync_check() {
         let mem = MemBlockIo::new(16 * 1024 * 1024);

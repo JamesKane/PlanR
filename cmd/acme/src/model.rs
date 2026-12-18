@@ -217,15 +217,27 @@ impl AcmeWin {
             return Err("cannot Put unnamed or directory window");
         }
         let c = r::cstr(self.name.as_bytes()).map_err(|_| "bad path")?;
-        let fd = r::create(
+        // Never truncate first: a failed write must not zero the user's file.
+        // Overwrite in place, then cut the file to the new length.
+        let existing = r::open(
             &c,
             OpenMode {
                 access: Access::Write,
-                flags: OpenFlags::TRUNC,
+                flags: OpenFlags::empty(),
             },
-            0o664,
-        )
-        .map_err(|_| "Put create failed")?;
+        );
+        let fd = match existing {
+            Ok(fd) => fd,
+            Err(_) => r::create(
+                &c,
+                OpenMode {
+                    access: Access::Write,
+                    flags: OpenFlags::empty(),
+                },
+                0o664,
+            )
+            .map_err(|_| "Put create failed")?,
+        };
         let text = self.body.text();
         let bytes = text.as_bytes();
         let mut pos = 0usize;
@@ -238,7 +250,11 @@ impl AcmeWin {
                 Ok(n) => pos += n,
             }
         }
+        let mut d = r::DirBuf::null();
+        d.length = bytes.len() as u64;
+        let cut = r::dirfwstat(fd, &d);
         let _ = r::close(fd);
+        cut.map_err(|_| "Put truncate failed")?;
         self.dirty = false;
         Ok(())
     }

@@ -134,7 +134,9 @@ impl SdDevice for VirtioBlkDev {
     }
 
     fn flush(&self) -> Result<()> {
-        self.do_io(VIRTIO_BLK_T_FLUSH, 0, &mut [], false)
+        // VIRTIO_BLK_F_FLUSH is not negotiated, so the device is write-through
+        // and a FLUSH request would be invalid. Nothing is cached to flush.
+        Ok(())
     }
 }
 

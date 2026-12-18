@@ -14,7 +14,15 @@ use crate::io::GefsError;
 pub trait TreeStore {
     fn read_checked(&mut self, bp: Bptr) -> Result<[u8; BLKSZ], GefsError>;
     fn alloc_write(&mut self, bgen: i64, blk: &[u8; BLKSZ]) -> Result<Bptr, GefsError>;
+    /// Notes that `bp` was replaced in a tree of generation `tree_gen`. Takes
+    /// effect only if the surrounding transaction ends successfully.
     fn retire_block(&mut self, tree_gen: i64, bp: Bptr) -> Result<(), GefsError>;
+    /// Starts a tree update. `exclusive` is true when no snapshot was cloned
+    /// from the tree, so its own-generation blocks are shared with nobody.
+    fn begin_txn(&mut self, exclusive: bool);
+    /// Ends a tree update: on success the replaced blocks are reclaimed, on
+    /// failure the blocks the update allocated are returned.
+    fn end_txn(&mut self, ok: bool);
 }
 
 /// Applies one B-epsilon message (`OINSERT`, `ODELETE`, `OWSTAT`, …) to an
@@ -198,10 +206,17 @@ enum UpsertOut {
 
 /// Applies a batch of messages (`OINSERT`, `ODELETE`, `OWSTAT`, …) to `tree`
 /// copy-on-write, updating `tree.bp` and `tree.ht` in place.
-pub fn upsert<S: TreeStore>(store: &mut S, tree: &mut TreeMeta, mut msgs: Vec<Msg>) -> Result<(), GefsError> {
+pub fn upsert<S: TreeStore>(store: &mut S, tree: &mut TreeMeta, msgs: Vec<Msg>) -> Result<(), GefsError> {
     if msgs.is_empty() {
         return Ok(());
     }
+    store.begin_txn(tree.nref == 0);
+    let res = upsert_txn(store, tree, msgs);
+    store.end_txn(res.is_ok());
+    res
+}
+
+fn upsert_txn<S: TreeStore>(store: &mut S, tree: &mut TreeMeta, mut msgs: Vec<Msg>) -> Result<(), GefsError> {
     msgs.sort_by(|a, b| a.k.cmp(&b.k));
     let bgen = tree.tgen;
     let res = upsert_node(store, tree.bp, tree.ht, bgen, msgs)?;

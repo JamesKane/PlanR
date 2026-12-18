@@ -20,6 +20,9 @@ r::main!(run);
 struct FdBlockIo {
     fd: r::Fd,
     len: u64,
+    /// The unit's `ctl` file, where `flush` asks the disk to empty its write
+    /// cache. `None` when the device has no sibling `ctl` (a plain file).
+    ctl: Option<r::Fd>,
 }
 
 impl BlockIo for FdBlockIo {
@@ -51,6 +54,19 @@ impl BlockIo for FdBlockIo {
             addr += n as u64;
         }
         Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), GefsError> {
+        let Some(ctl) = self.ctl else {
+            return Ok(());
+        };
+        match r::write(ctl, b"flush") {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                r::eprintln!("gefs: device flush failed: {e}");
+                Err(GefsError::Io)
+            }
+        }
     }
 }
 
@@ -145,9 +161,23 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         r::eprintln!("gefs: stat {dev}: {e}");
         "stat failed"
     })?;
+    let ctl = dev
+        .rsplit_once('/')
+        .and_then(|(unit, _)| r::cstr(format!("{unit}/ctl").as_bytes()).ok())
+        .and_then(|c| {
+            r::open(
+                &c,
+                OpenMode {
+                    access: Access::Write,
+                    flags: OpenFlags::empty(),
+                },
+            )
+            .ok()
+        });
     let io = FdBlockIo {
         fd: dev_fd,
         len: dir.length,
+        ctl,
     };
 
     if ream {
