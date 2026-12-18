@@ -110,7 +110,14 @@ fn ensure_init() {
     let mut g = STATE.lock();
     if g.is_none() {
         *g = Some(IpState {
-            stack: NetStack::new(),
+            stack: {
+                let mut st = NetStack::new();
+                // Sequence numbers and ephemeral ports are keyed by this.
+                let mut secret = [0u8; 16];
+                crate::port::rng::fill_bytes(&mut secret);
+                st.seed_secret(secret);
+                st
+            },
             ether_binds: Vec::new(),
             tcp_refs: Vec::new(),
             udp_refs: Vec::new(),

@@ -14,7 +14,6 @@ use alloc::vec::Vec;
 
 use r::{Access, OpenFlags, OpenMode};
 use sec::tls::{ClientConfig, TlsIo, TlsSecrets, client_handshake, decode_hex, encode_hex};
-use sec::x509::{Certificate, pem_decode};
 
 r::main!(run);
 
@@ -72,6 +71,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     let mut opts = r::Opts::new(args.iter());
     let mut sni: Option<String> = None;
     let mut ca_path: Option<String> = None;
+    let mut insecure = false;
     let mut psk_hex: Option<String> = None;
     let mut psk_id = String::from("p9r1");
     let mut alpn: Vec<Vec<u8>> = Vec::new();
@@ -81,32 +81,33 @@ fn run(args: r::Args) -> Result<(), &'static str> {
             's' => {
                 let v = opts
                     .arg()
-                    .ok_or("usage: tlsclient [-s sni] [-c ca] [-p psk] [-i id] addr [cmd ...]")?;
+                    .ok_or("usage: tlsclient [-k] [-s sni] [-c ca] [-p psk] [-i id] addr [cmd ...]")?;
                 sni = Some(String::from_utf8_lossy(v).into_owned());
             }
             'c' => {
                 let v = opts
                     .arg()
-                    .ok_or("usage: tlsclient [-s sni] [-c ca] [-p psk] [-i id] addr [cmd ...]")?;
+                    .ok_or("usage: tlsclient [-k] [-s sni] [-c ca] [-p psk] [-i id] addr [cmd ...]")?;
                 ca_path = Some(String::from_utf8_lossy(v).into_owned());
             }
             'p' => {
                 let v = opts
                     .arg()
-                    .ok_or("usage: tlsclient [-s sni] [-c ca] [-p psk] [-i id] addr [cmd ...]")?;
+                    .ok_or("usage: tlsclient [-k] [-s sni] [-c ca] [-p psk] [-i id] addr [cmd ...]")?;
                 psk_hex = Some(String::from_utf8_lossy(v).into_owned());
             }
             'i' => {
                 let v = opts
                     .arg()
-                    .ok_or("usage: tlsclient [-s sni] [-c ca] [-p psk] [-i id] addr [cmd ...]")?;
+                    .ok_or("usage: tlsclient [-k] [-s sni] [-c ca] [-p psk] [-i id] addr [cmd ...]")?;
                 psk_id = String::from_utf8_lossy(v).into_owned();
             }
+            'k' => insecure = true,
             'a' => {
                 let v = opts.arg().ok_or("usage: tlsclient [-a alpn] addr [cmd ...]")?;
                 alpn.push(v.to_vec());
             }
-            _ => return Err("usage: tlsclient [-s sni] [-c ca] [-p psk] [-i id] [-a alpn] addr [cmd ...]"),
+            _ => return Err("usage: tlsclient [-k] [-s sni] [-c ca] [-p psk] [-i id] [-a alpn] addr [cmd ...]"),
         }
     }
 
@@ -116,24 +117,13 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         .map(|b| String::from_utf8_lossy(b).into_owned())
         .collect();
     let Some(addr) = rest.first() else {
-        r::eprintln!("usage: tlsclient [-s sni] [-c ca] [-p psk] [-i id] addr [cmd ...]");
+        r::eprintln!("usage: tlsclient [-k] [-s sni] [-c ca] [-p psk] [-i id] addr [cmd ...]");
         return Err("usage");
     };
 
-    let mut trust_anchors = Vec::new();
-    let mut verify_cert = false;
-    if let Some(cp) = &ca_path {
-        let cpath = r::cstr(cp.as_bytes()).map_err(|_| "bad ca path")?;
-        let pem = r::read_all(&cpath).map_err(|_| "cannot read ca file")?;
-        for (label, der) in pem_decode(&pem) {
-            if label == "CERTIFICATE"
-                && let Ok(cert) = Certificate::parse_der(&der)
-            {
-                trust_anchors.push(cert);
-            }
-        }
-        verify_cert = true;
-    }
+    let trust_anchors = cmds::trust::anchors(ca_path.as_deref(), insecure, "tlsclient")?;
+    #[allow(clippy::cast_sign_loss)]
+    let now_unix = r::time::time().max(0) as u64;
 
     let psk = if let Some(hex) = &psk_hex {
         let bytes = decode_hex(hex).ok_or("bad hex -p psk")?;
@@ -142,18 +132,30 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         None
     };
 
+    // The certificate is checked against the name given with -s, else the
+    // host in the address.
+    let sni = sni.or_else(|| {
+        let a = addr.as_str();
+        let host = if let Some((_, rest)) = a.split_once('!') {
+            rest.split('!').next().unwrap_or(rest)
+        } else {
+            a.split(':').next().unwrap_or(a)
+        };
+        (!host.is_empty()).then(|| String::from(host))
+    });
     let dial_addr = r::dial::netmkaddr(addr, Some("tcp"), Some("https"));
     let conn = r::dial::dial(&dial_addr, None).map_err(|_| "tlsclient: dial failed")?;
     let tcp_fd = conn.into_data();
 
     let mut entropy = [0u8; 96];
-    let _ = r::getrandom(&mut entropy);
+    r::getrandom(&mut entropy).map_err(|_| "no randomness: refusing to continue")?;
     let cfg = ClientConfig {
         server_name: sni,
         alpn,
         psk,
         trust_anchors,
-        verify_cert,
+        insecure_skip_verify: insecure,
+        now_unix,
     };
     let mut io = FdIo(tcp_fd);
     let secrets = match client_handshake(&mut io, &cfg, &entropy) {

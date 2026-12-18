@@ -162,7 +162,7 @@ fn checktls {
 	tlssrv -1 -e -a 'tcp!127.0.0.1!8443' &
 	srvpid=$apid
 	sleep 0.2
-	got=`{echo 'hello-tls13-devtls' | tlsclient -s localhost 'tcp!127.0.0.1!8443'}
+	got=`{echo 'hello-tls13-devtls' | tlsclient -k -s localhost 'tcp!127.0.0.1!8443'}
 	wait $srvpid
 	~ $"got hello-tls13-devtls
 }

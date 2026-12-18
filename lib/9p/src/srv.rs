@@ -254,7 +254,20 @@ impl<F: Fs> Srv<F> {
                             }
                         }
                     }
-                    Err(e) => break Err(e.as_str().into()),
+                    // A message that is not a request gets an Rerror (as lib9p
+                    // does) instead of ending the session for every client.
+                    // The framing was read fine, so the stream stays in step.
+                    Err(e) => {
+                        if n >= 7 {
+                            let tag = u16::from_le_bytes([msg[5], msg[6]]);
+                            let frame = encode_error_reply(tag, e.as_str());
+                            if !frame.is_empty()
+                                && let Err(e) = write_all(t, &frame)
+                            {
+                                break Err(e);
+                            }
+                        }
+                    }
                 },
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),

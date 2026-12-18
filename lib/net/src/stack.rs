@@ -26,6 +26,64 @@ use crate::udp::{UdpDatagram, UdpHeader, UdpSocket};
 
 const MAX_SOCKET_QUEUE: usize = 64;
 
+/// `SipHash-2-4` (Aumasson and Bernstein) of `data` under `key`: the keyed
+/// function behind initial sequence numbers and ephemeral ports.
+fn siphash24(key: &[u8; 16], data: &[u8]) -> u64 {
+    let k0 = u64::from_le_bytes(key[0..8].try_into().expect("8"));
+    let k1 = u64::from_le_bytes(key[8..16].try_into().expect("8"));
+    let mut v0 = k0 ^ 0x736f_6d65_7073_6575;
+    let mut v1 = k1 ^ 0x646f_7261_6e64_6f6d;
+    let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
+    let mut v3 = k1 ^ 0x7465_6462_7974_6573;
+    macro_rules! round {
+        () => {
+            v0 = v0.wrapping_add(v1);
+            v1 = v1.rotate_left(13);
+            v1 ^= v0;
+            v0 = v0.rotate_left(32);
+            v2 = v2.wrapping_add(v3);
+            v3 = v3.rotate_left(16);
+            v3 ^= v2;
+            v0 = v0.wrapping_add(v3);
+            v3 = v3.rotate_left(21);
+            v3 ^= v0;
+            v2 = v2.wrapping_add(v1);
+            v1 = v1.rotate_left(17);
+            v1 ^= v2;
+            v2 = v2.rotate_left(32);
+        };
+    }
+    let (words, rest) = data.as_chunks::<8>();
+    for c in words {
+        let m = u64::from_le_bytes(*c);
+        v3 ^= m;
+        round!();
+        round!();
+        v0 ^= m;
+    }
+    let mut last = (data.len() as u64) << 56;
+    for (i, &b) in rest.iter().enumerate() {
+        last |= u64::from(b) << (8 * i);
+    }
+    v3 ^= last;
+    round!();
+    round!();
+    v0 ^= last;
+    v2 ^= 0xff;
+    round!();
+    round!();
+    round!();
+    round!();
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+fn ip_bytes(ip: IpAddr, out: &mut Vec<u8>) {
+    match ip {
+        IpAddr::V4(a) => out.extend_from_slice(&a.0),
+        IpAddr::V6(a) => out.extend_from_slice(&a.0),
+    }
+}
+
 /// Core dual-stack IPv4/IPv6 stack (Ethernet, ARP, NDP/SLAAC, IP, ICMP, UDP).
 #[derive(Debug)]
 pub struct NetStack {
@@ -41,7 +99,10 @@ pub struct NetStack {
     tx_queue: Vec<(usize, Vec<u8>)>,
     next_ip_id: u16,
     next_ephemeral: u16,
-    next_iss: u32,
+    /// Secret for initial sequence numbers and ephemeral ports. Unseeded
+    /// (all zero) it is predictable: the kernel calls `seed_secret` first.
+    secret: [u8; 16],
+    port_counter: u64,
 }
 
 impl Default for NetStack {
@@ -66,7 +127,8 @@ impl NetStack {
             tx_queue: Vec::new(),
             next_ip_id: 1,
             next_ephemeral: 49152,
-            next_iss: 0x1020_3040,
+            secret: [0; 16],
+            port_counter: 0,
         };
         // Auto-configure loopback interface 0 (127.0.0.1/8 and ::1/128).
         let lo = s.add_interface("loopback", "/dev/null", MacAddr::ZERO, 65_535, true);
@@ -131,9 +193,28 @@ impl NetStack {
         self.ifaces.iter().any(|ifc| ifc.has_addr(ip))
     }
 
+    /// Installs the secret behind initial sequence numbers and ephemeral
+    /// ports. Call once with bytes from a cryptographic generator.
+    pub fn seed_secret(&mut self, secret: [u8; 16]) {
+        self.secret = secret;
+    }
+
+    /// Picks an unused local port from 49152..=65535 at random (RFC 6056):
+    /// a sequential port is a free guess for an off-path attacker.
     pub fn alloc_ephemeral_port(&mut self) -> u16 {
+        for _ in 0..64 {
+            self.port_counter = self.port_counter.wrapping_add(1);
+            let h = siphash24(&self.secret, &self.port_counter.to_le_bytes());
+            #[allow(clippy::cast_possible_truncation)]
+            let p = 49_152 + (h % 16_384) as u16;
+            let used = self.tcp.iter().any(|s| s.local_port == p) || self.udp.iter().any(|s| s.local_port == p);
+            if !used {
+                self.next_ephemeral = p;
+                return p;
+            }
+        }
         let p = self.next_ephemeral;
-        self.next_ephemeral = if p >= 65_500 { 49152 } else { p + 1 };
+        self.next_ephemeral = if p >= 65_500 { 49_152 } else { p + 1 };
         p
     }
 
@@ -217,14 +298,25 @@ impl NetStack {
     }
 
     pub fn open_tcp(&mut self) -> usize {
-        let iss = self.alloc_iss();
-        self.alloc_tcp_slot(TcpSocket::new(iss))
+        // The real initial sequence number is chosen at connect or accept,
+        // when the four-tuple is known.
+        self.alloc_tcp_slot(TcpSocket::new(0))
     }
 
-    fn alloc_iss(&mut self) -> u32 {
-        let iss = self.next_iss;
-        self.next_iss = self.next_iss.wrapping_add(0x0101_0107);
-        iss
+    /// Initial sequence number for a connection (RFC 6528): a clock that
+    /// ticks every 4 microseconds plus a keyed hash of the four-tuple, so it
+    /// cannot be guessed from another connection's.
+    fn isn_for(&self, local: (IpAddr, u16), remote: (IpAddr, u16), now_ms: u64) -> u32 {
+        let mut buf = Vec::with_capacity(40);
+        ip_bytes(local.0, &mut buf);
+        buf.extend_from_slice(&local.1.to_be_bytes());
+        ip_bytes(remote.0, &mut buf);
+        buf.extend_from_slice(&remote.1.to_be_bytes());
+        #[allow(clippy::cast_possible_truncation)]
+        let f = siphash24(&self.secret, &buf) as u32;
+        #[allow(clippy::cast_possible_truncation)]
+        let m = now_ms.wrapping_mul(250) as u32;
+        f.wrapping_add(m)
     }
 
     pub fn tcp_listen(&mut self, id: usize, local_ip: Option<IpAddr>, port: u16) -> Result<(), &'static str> {
@@ -247,13 +339,15 @@ impl NetStack {
         };
         let preferred = self.tcp.get(id).and_then(|s| s.local_ip);
         let src_ip = self.select_source_ip(preferred, dst.ip)?;
+        let iss = self.isn_for((src_ip, local_port), (dst.ip, dst.port), now_ms);
         let seg = {
             let sock = self.tcp.get_mut(id).ok_or("bad tcp socket")?;
             sock.local_ip = Some(src_ip);
             sock.local_port = local_port;
             sock.remote = Some(dst);
             sock.state = TcpState::SynSent;
-            let syn_seq = sock.snd_una;
+            sock.snd_una = iss;
+            let syn_seq = iss;
             sock.snd_nxt = syn_seq.wrapping_add(1);
             sock.rto_deadline_ms = Some(now_ms.saturating_add(sock.rto_ms));
             sock.build_segment(TCP_SYN, syn_seq, &[])
@@ -873,7 +967,7 @@ impl NetStack {
                 }) else {
                     return;
                 };
-                let iss = self.alloc_iss();
+                let iss = self.isn_for((dst, hdr.dst_port), (peer.ip, peer.port), now_ms);
                 let mut child = TcpSocket::new(iss);
                 child.local_ip = Some(dst);
                 child.local_port = hdr.dst_port;
@@ -1061,5 +1155,42 @@ impl NetStack {
         for seg in to_send {
             self.emit_tcp(&seg, now_ms);
         }
+    }
+}
+
+#[cfg(test)]
+mod isn_tests {
+    #![allow(clippy::cast_possible_truncation)]
+    use super::*;
+
+    #[test]
+    fn siphash24_matches_the_reference_vectors() {
+        let key: [u8; 16] = core::array::from_fn(|i| i as u8);
+        assert_eq!(siphash24(&key, &[]), 0x726f_db47_dd0e_0e31);
+        let data: [u8; 15] = core::array::from_fn(|i| i as u8);
+        assert_eq!(siphash24(&key, &data), 0xa129_ca61_49be_45e5);
+    }
+
+    #[test]
+    fn sequence_numbers_and_ports_are_not_guessable() {
+        let mut a = NetStack::new();
+        a.seed_secret([7; 16]);
+        let mut b = NetStack::new();
+        b.seed_secret([9; 16]);
+        let local = (IpAddr::V4(Ipv4Addr([10, 0, 0, 2])), 50_000);
+        let r1 = (IpAddr::V4(Ipv4Addr([10, 0, 0, 1])), 80);
+        let r2 = (IpAddr::V4(Ipv4Addr([10, 0, 0, 1])), 81);
+        // Same tuple and time: same number (retransmitted SYNs agree). A
+        // different tuple or secret gives an unrelated one.
+        assert_eq!(a.isn_for(local, r1, 5), a.isn_for(local, r1, 5));
+        assert_ne!(a.isn_for(local, r1, 5), a.isn_for(local, r2, 5));
+        assert_ne!(a.isn_for(local, r1, 5), b.isn_for(local, r1, 5));
+        // The clock term advances by 250 per millisecond.
+        assert_eq!(a.isn_for(local, r1, 6).wrapping_sub(a.isn_for(local, r1, 5)), 250);
+        // Ephemeral ports are in range, distinct and not sequential.
+        let ports: Vec<u16> = (0..32).map(|_| a.alloc_ephemeral_port()).collect();
+        assert!(ports.iter().all(|&p| p >= 49_152));
+        let sequential = ports.windows(2).filter(|w| w[1] == w[0].wrapping_add(1)).count();
+        assert!(sequential < 4, "ports look sequential: {ports:?}");
     }
 }

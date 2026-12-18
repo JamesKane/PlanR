@@ -1691,6 +1691,45 @@ a snapshot was cloned from still never reclaims blocks by itself (run `gc`);
 nothing has run on the boards; the 512-byte sector assumption remains in FAT,
 GPT and AHCI. The header sector of a block is assumed to be written atomically.
 
+## Audit group B: security remediation (2026-12-18)
+
+All of it is code and tests; none of it has run on a board yet.
+
+- **TCP.** Initial sequence numbers follow RFC 6528 (a 4 µs clock plus a SipHash
+  of the four-tuple under a secret) and ephemeral ports are random (RFC 6056).
+  The kernel seeds the secret from its CSPRNG when `#I` starts
+  (`NetStack::seed_secret`). Before, the ISN was a fixed counter.
+- **TLS client** (`lib/sec/src/tls.rs`). Verification is now the default:
+  `ClientConfig::insecure_skip_verify` replaces `verify_cert` and is off. The
+  chain is checked for dates (`now_unix`; an unset clock fails), for CA flags on
+  everything above the leaf, and must end in a trust anchor. No anchors, or no
+  server name, is an error. `hget` and `tlsclient` read anchors from `-c` or
+  `/sys/lib/tls/ca.pem` and need `-k` to skip verification (it warns). A client
+  that offers a PSK used to accept any certificate if the server ignored it;
+  that path is verified now. `root/sys/test/run` uses `tlsclient -k` for its
+  self-signed loopback test. **There is no CA bundle in the image yet:** until
+  `/sys/lib/tls/ca.pem` is installed, `hget https://...` needs `-c` or `-k`.
+- **Credentials.** No built-in `eve`/`planr` password (`cpu`, `exportfs`,
+  `import`, `secstore`, `secstored`) or keyfs master password. Give `-p`, or set
+  `$planrpass` (`cmds::creds::password`); empty is refused. The default user is
+  `/dev/user`. `exportfs -A` needs `-r root` and says it is unauthenticated.
+- **`cpu` fails closed.** `chuid` returns errors and checks `/dev/user`
+  afterwards; if the switch fails the session does not run. The server needs a
+  user. A failed `getrandom` is an error in the security commands.
+- **9P server** (`lib/9p/src/srv.rs`): a message that is not a request gets an
+  `Rerror` and the session goes on.
+- **gefs permissions.** `Gefs9p` now checks owner/group/other bits as Plan 9
+  does: walk needs `x`, open needs `r`/`w`/`x`, create and remove need `w` on
+  the directory, rename needs `w` on the directory, a new length `w` on the
+  file, a new mode or time ownership. Groups come from `adm/users` (leader and
+  members; a user is in the group of their own name). A user not in the table
+  is `none` and gets only the "other" bits. `attach adm` needs the `adm` group.
+  Files made by older tools keep working as long as the user is in the table.
+
+Not done from group B: `exportfs` still exports `/` by default when
+authenticated; there is no rate limit on authentication attempts; `tlssrv`
+does not ask for client certificates.
+
 ## Open caveats
 
 - TSC calibration falls back to the PIT, but some recent Intel platforms

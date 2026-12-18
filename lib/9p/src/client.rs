@@ -491,6 +491,50 @@ mod tests {
         }
     }
 
+    /// Feeds fixed bytes to `serve`, then end of file; collects what it writes.
+    struct Script {
+        input: Vec<u8>,
+        pos: usize,
+        out: Vec<u8>,
+    }
+
+    impl Transport for Script {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = (self.input.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn a_malformed_message_gets_an_rerror_and_the_session_goes_on() {
+        let mut input = Vec::new();
+        // size 7, an unknown type, tag 0x1234.
+        input.extend_from_slice(&[7, 0, 0, 0, 0xfe, 0x34, 0x12]);
+        // A valid Tversion: size 19, type 100, tag 5, msize 8192, "9P2000".
+        input.extend_from_slice(&[19, 0, 0, 0, 100, 5, 0, 0x00, 0x20, 0, 0, 6, 0]);
+        input.extend_from_slice(b"9P2000");
+        let mut t = Script {
+            input,
+            pos: 0,
+            out: Vec::new(),
+        };
+        let mut srv = Srv::new(RamFs::new("glenda", clock), 8192);
+        srv.serve(&mut t).expect("a bad message must not end the session");
+        // First reply: Rerror (107) with tag 0x1234; then Rversion (101), tag 5.
+        assert_eq!(t.out[4], 107);
+        assert_eq!(&t.out[5..7], &[0x34, 0x12]);
+        let first = u32::from_le_bytes(t.out[0..4].try_into().unwrap()) as usize;
+        assert_eq!(t.out[first + 4], 101);
+        assert_eq!(&t.out[first + 5..first + 7], &[5, 0]);
+    }
+
     fn clock() -> u32 {
         1_700_000_000
     }

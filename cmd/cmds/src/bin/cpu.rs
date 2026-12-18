@@ -71,40 +71,54 @@ fn read_line(fd: r::Fd) -> Result<String, &'static str> {
     String::from_utf8(out).map_err(|_| "cpu: non-utf8 header")
 }
 
-fn maybe_chuid(target_user: &str) {
-    let Ok(cur_b) = r::read_all(c"/dev/user") else { return };
-    let Ok(cur) = core::str::from_utf8(&cur_b) else { return };
-    let cur = cur.trim();
-    if cur == target_user || target_user.is_empty() {
-        return;
+/// Becomes `target_user` through the capability device, and checks that it
+/// worked. Any failure is an error: the caller must not run the session, or
+/// the remote shell would run as whoever started the server.
+fn chuid(target_user: &str) -> Result<(), &'static str> {
+    if target_user.is_empty() {
+        return Err("cpu: no authenticated user to switch to");
+    }
+    let cur_b = r::read_all(c"/dev/user").map_err(|_| "cpu: cannot read /dev/user")?;
+    let cur = core::str::from_utf8(&cur_b).map_err(|_| "cpu: bad /dev/user")?.trim();
+    if cur == target_user {
+        return Ok(());
     }
     let mut rand = [0u8; 24];
-    let _ = r::getrandom(&mut rand);
+    r::getrandom(&mut rand).map_err(|_| "cpu: no randomness for the capability")?;
     let (hash, cap) = make_capability(cur, target_user, &rand);
     let wmode = OpenMode {
         access: Access::Write,
         flags: OpenFlags::empty(),
     };
-    if let Ok(hfd) = r::open(c"#¤/caphash", wmode) {
-        let ok = r::write(hfd, &hash).is_ok();
-        let _ = r::close(hfd);
-        if ok && let Ok(ufd) = r::open(c"#¤/capuse", wmode) {
-            let _ = r::write(ufd, cap.as_bytes());
-            let _ = r::close(ufd);
-        }
+    let hfd = r::open(c"#¤/caphash", wmode).map_err(|_| "cpu: cannot open caphash")?;
+    let ok = r::write(hfd, &hash).is_ok();
+    let _ = r::close(hfd);
+    if !ok {
+        return Err("cpu: caphash write failed");
     }
+    let ufd = r::open(c"#¤/capuse", wmode).map_err(|_| "cpu: cannot open capuse")?;
+    let used = r::write(ufd, cap.as_bytes()).is_ok();
+    let _ = r::close(ufd);
+    if !used {
+        return Err("cpu: capuse refused the capability");
+    }
+    let now_b = r::read_all(c"/dev/user").map_err(|_| "cpu: cannot re-read /dev/user")?;
+    if core::str::from_utf8(&now_b).map(str::trim) != Ok(target_user) {
+        return Err("cpu: identity switch did not take effect");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
 fn handle_server_conn(tcp_fd: r::Fd, expect_user: &str, k_u: [u8; 32]) -> Result<(), &'static str> {
     let mut ent_auth = [0u8; 60];
     let mut ent_tls = [0u8; 64];
-    let _ = r::getrandom(&mut ent_auth);
-    let _ = r::getrandom(&mut ent_tls);
+    r::getrandom(&mut ent_auth).map_err(|_| "no randomness: refusing to continue")?;
+    r::getrandom(&mut ent_tls).map_err(|_| "no randomness: refusing to continue")?;
 
     let mut io = FdIo(tcp_fd);
     let ai = p9r1_direct_server(&mut io, "rcpu", &ent_auth, |_dom, u| {
-        if expect_user.is_empty() || u == expect_user {
+        if !expect_user.is_empty() && u == expect_user {
             Ok(k_u)
         } else {
             Err("cpu: unauthorized user")
@@ -157,7 +171,10 @@ fn handle_server_conn(tcp_fd: r::Fd, expect_user: &str, k_u: [u8; 32]) -> Result
             }
             let _ = r::close(mnt_c);
 
-            maybe_chuid(&ai.cuid);
+            if let Err(e) = chuid(&ai.cuid) {
+                r::eprintln!("{e}");
+                r::exits(Some(e.as_bytes()));
+            }
 
             let _ = r::dup(in_r, Some(0));
             let _ = r::dup(out_w, Some(1));
@@ -294,8 +311,8 @@ fn run_client(host: &str, user: &str, pass: &str, dom: &str, export_root: &str, 
     let k_u = derive_user_key(pass.as_bytes(), dom, user);
     let mut ent_auth = [0u8; 60];
     let mut ent_tls = [0u8; 96];
-    let _ = r::getrandom(&mut ent_auth);
-    let _ = r::getrandom(&mut ent_tls);
+    r::getrandom(&mut ent_auth).map_err(|_| "no randomness: refusing to continue")?;
+    r::getrandom(&mut ent_tls).map_err(|_| "no randomness: refusing to continue")?;
 
     let mut io = FdIo(tcp_fd);
     let ai = match p9r1_direct_client(&mut io, dom, user, "rcpu", &k_u, &ent_auth) {
@@ -410,8 +427,8 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     let mut once = false;
     let mut host: Option<String> = None;
     let mut listen_addr = String::from("tcp!*!17019");
-    let mut user = String::from("eve");
-    let mut pass = String::from("planr");
+    let mut user = cmds::creds::default_user();
+    let mut pass_arg: Option<String> = None;
     let mut dom = String::from("planr.local");
     let mut export_root = String::from("/");
     let mut cmd_opt: Option<String> = None;
@@ -434,7 +451,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
             }
             'p' => {
                 let v = opts.arg().ok_or("usage: cpu [-p pass]")?;
-                pass = String::from_utf8_lossy(v).into_owned();
+                pass_arg = Some(String::from_utf8_lossy(v).into_owned());
             }
             'D' => {
                 let v = opts.arg().ok_or("usage: cpu [-D dom]")?;
@@ -457,6 +474,8 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         .into_iter()
         .map(|b| String::from_utf8_lossy(b).into_owned())
         .collect();
+
+    let pass = cmds::creds::password(pass_arg.as_deref())?;
 
     if server_mode {
         let k_u = derive_user_key(pass.as_bytes(), &dom, &user);

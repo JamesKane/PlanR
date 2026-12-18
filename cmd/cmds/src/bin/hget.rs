@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use r::{Access, OpenFlags, OpenMode};
 use sec::tls::{ClientConfig, TlsIo, TlsSecrets, client_handshake, encode_hex};
-use sec::x509::{Certificate, pem_decode};
+use sec::x509::Certificate;
 
 r::main!(run);
 
@@ -137,7 +137,8 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
 fn fetch_once(
     url: &str,
     trust_anchors: &[Certificate],
-    verify_cert: bool,
+    insecure: bool,
+    now_unix: u64,
 ) -> Result<(u16, Option<String>, Vec<u8>), &'static str> {
     let u = parse_url(url)?;
     let dial_addr = format!("tcp!{}!{}", u.host, u.port);
@@ -146,13 +147,14 @@ fn fetch_once(
 
     let (io_fd, tls_ctl) = if u.https {
         let mut entropy = [0u8; 96];
-        let _ = r::getrandom(&mut entropy);
+        r::getrandom(&mut entropy).map_err(|_| "no randomness: refusing to continue")?;
         let cfg = ClientConfig {
             server_name: Some(u.host.clone()),
             alpn: alloc::vec![b"http/1.1".to_vec()],
             psk: None,
             trust_anchors: trust_anchors.to_vec(),
-            verify_cert,
+            insecure_skip_verify: insecure,
+            now_unix,
         };
         let mut io = FdIo(tcp_fd);
         let secrets = match client_handshake(&mut io, &cfg, &entropy) {
@@ -246,6 +248,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     let mut opts = r::Opts::new(args.iter());
     let mut out_path: Option<String> = None;
     let mut ca_path: Option<String> = None;
+    let mut insecure = false;
 
     while let Some(opt) = opts.next() {
         match opt {
@@ -254,10 +257,11 @@ fn run(args: r::Args) -> Result<(), &'static str> {
                 out_path = Some(String::from_utf8_lossy(v).into_owned());
             }
             'c' => {
-                let v = opts.arg().ok_or("usage: hget [-o file] [-c ca.pem] url")?;
+                let v = opts.arg().ok_or("usage: hget [-k] [-o file] [-c ca.pem] url")?;
                 ca_path = Some(String::from_utf8_lossy(v).into_owned());
             }
-            _ => return Err("usage: hget [-o file] [-c ca.pem] url"),
+            'k' => insecure = true,
+            _ => return Err("usage: hget [-k] [-o file] [-c ca.pem] url"),
         }
     }
     let rest: Vec<String> = opts
@@ -270,24 +274,13 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         return Err("usage");
     };
 
-    let mut trust_anchors = Vec::new();
-    let mut verify_cert = false;
-    if let Some(cp) = &ca_path {
-        let cpath = r::cstr(cp.as_bytes()).map_err(|_| "bad ca path")?;
-        let pem = r::read_all(&cpath).map_err(|_| "cannot read ca file")?;
-        for (label, der) in pem_decode(&pem) {
-            if label == "CERTIFICATE"
-                && let Ok(cert) = Certificate::parse_der(&der)
-            {
-                trust_anchors.push(cert);
-            }
-        }
-        verify_cert = true;
-    }
+    let trust_anchors = cmds::trust::anchors(ca_path.as_deref(), insecure, "hget")?;
+    #[allow(clippy::cast_sign_loss)]
+    let now_unix = r::time::time().max(0) as u64;
 
     let mut body = Vec::new();
     for _ in 0..5 {
-        let (status, loc, data) = fetch_once(&url, &trust_anchors, verify_cert)?;
+        let (status, loc, data) = fetch_once(&url, &trust_anchors, insecure, now_unix)?;
         if matches!(status, 301 | 302 | 303 | 307 | 308)
             && let Some(next_url) = loc
         {

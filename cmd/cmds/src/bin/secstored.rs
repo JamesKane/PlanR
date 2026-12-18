@@ -112,8 +112,8 @@ fn read_line(fd: r::Fd) -> Result<String, &'static str> {
 fn handle_client(tcp_fd: r::Fd, dir: &str, expect_user: &str, k_u: [u8; 32]) -> Result<(), &'static str> {
     let mut ent_auth = [0u8; 60];
     let mut ent_tls = [0u8; 64];
-    let _ = r::getrandom(&mut ent_auth);
-    let _ = r::getrandom(&mut ent_tls);
+    r::getrandom(&mut ent_auth).map_err(|_| "no randomness: refusing to continue")?;
+    r::getrandom(&mut ent_tls).map_err(|_| "no randomness: refusing to continue")?;
 
     let mut io = FdWrap(tcp_fd);
     let ai = p9r1_direct_server(&mut io, "secstore", &ent_auth, |_dom, u| {
@@ -155,7 +155,7 @@ fn handle_client(tcp_fd: r::Fd, dir: &str, expect_user: &str, k_u: [u8; 32]) -> 
                     off += n;
                 }
                 let mut nonce = [0u8; 12];
-                let _ = r::getrandom(&mut nonce);
+                r::getrandom(&mut nonce).map_err(|_| "no randomness: refusing to continue")?;
                 let sealed = keyfs_seal(&k_u, &nonce, &payload[..off]);
                 let fpath = format!("{dir}/{name}");
                 if let Ok(cp) = r::cstr(fpath.as_bytes())
@@ -207,8 +207,8 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     let mut opts = r::Opts::new(args.iter());
     let mut dir = String::from("/tmp/secstore");
     let mut addr = String::from("tcp!*!5356");
-    let mut user = String::from("eve");
-    let mut pass = String::from("planr");
+    let mut user = cmds::creds::default_user();
+    let mut pass_arg: Option<String> = None;
     let mut dom = String::from("planr.local");
     let mut once = false;
 
@@ -236,7 +236,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
                 let v = opts
                     .arg()
                     .ok_or("usage: auth/secstored [-d dir] [-a addr] [-u user] [-p pass] [-D dom] [-1]")?;
-                pass = String::from_utf8_lossy(v).into_owned();
+                pass_arg = Some(String::from_utf8_lossy(v).into_owned());
             }
             'D' => {
                 let v = opts
@@ -249,6 +249,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         }
     }
 
+    let pass = cmds::creds::password(pass_arg.as_deref())?;
     let k_u = derive_user_key(pass.as_bytes(), &dom, &user);
     let listener = r::dial::announce(&addr).map_err(|_| "secstored: announce failed")?;
     loop {

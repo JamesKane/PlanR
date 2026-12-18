@@ -80,7 +80,7 @@ fn attach_devtls(transport_fd: r::Fd, secrets: &TlsSecrets) -> Result<(r::Fd, r:
 
 fn handle_conn(tcp_fd: r::Fd, cfg: &ServerConfig, cmd: &[String], echo_mode: bool) -> Result<(), &'static str> {
     let mut entropy = [0u8; 64];
-    let _ = r::getrandom(&mut entropy);
+    r::getrandom(&mut entropy).map_err(|_| "no randomness: refusing to continue")?;
     let mut io = FdIo {
         rfd: tcp_fd,
         wfd: tcp_fd,
@@ -202,7 +202,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         (Vec::new(), None)
     } else {
         let mut seed = [0u8; 32];
-        let _ = r::getrandom(&mut seed);
+        r::getrandom(&mut seed).map_err(|_| "no randomness: refusing to continue")?;
         let cert = generate_self_signed_ed25519_cert(&cn, &seed);
         (alloc::vec![cert], Some(ServerSigningKey::Ed25519(seed)))
     };

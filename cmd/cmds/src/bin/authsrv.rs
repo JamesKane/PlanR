@@ -69,7 +69,7 @@ fn handle_request(fd: r::Fd, keysdir: &str) -> Result<(), &'static str> {
     let k_client = load_key(keysdir, &req.uid)?;
     let k_server = load_key(keysdir, &req.hostid)?;
     let mut entropy = [0u8; 88];
-    let _ = r::getrandom(&mut entropy);
+    r::getrandom(&mut entropy).map_err(|_| "no randomness: refusing to continue")?;
     let (reply, _ks) = authsrv_issue_tickets(&req, &k_client, &k_server, &entropy)?;
     let wire = reply.encode()?;
     let wlen = u16::try_from(wire.len()).map_err(|_| "authsrv: reply too large")?;

@@ -5,6 +5,99 @@
 
 extern crate alloc;
 
+/// Where credentials come from: never a built-in default.
+pub mod creds {
+    use alloc::string::String;
+
+    /// The password given with `-p`, else the environment variable `$planrpass`
+    /// (a file in `/env`, so it stays off the command line and out of `ps`).
+    /// There is no default, and an empty password is refused.
+    pub fn password(explicit: Option<&str>) -> Result<String, &'static str> {
+        let from_env = || {
+            r::getenv(b"planrpass")
+                .and_then(|v| String::from_utf8(v).ok())
+                .map(|s| String::from(s.trim_end_matches('\n')))
+        };
+        let pass = match explicit {
+            Some(p) => String::from(p),
+            None => from_env().ok_or_else(|| {
+                r::eprintln!("no password: give -p pass, or set $planrpass");
+                "no password"
+            })?,
+        };
+        if pass.is_empty() {
+            r::eprintln!("empty password refused");
+            return Err("empty password");
+        }
+        Ok(pass)
+    }
+
+    /// The user this process runs as (`/dev/user`), the default account name.
+    #[must_use]
+    pub fn default_user() -> String {
+        r::read_all(c"/dev/user")
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| String::from(s.trim()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| String::from("none"))
+    }
+}
+
+/// Trust anchors for TLS clients (`hget`, `tlsclient`).
+pub mod trust {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use sec::x509::{Certificate, pem_decode};
+
+    /// Where the system's CA certificates live, when installed.
+    pub const SYSTEM_CA: &str = "/sys/lib/tls/ca.pem";
+
+    /// Loads the anchors from `ca_path` (`-c`), else from [`SYSTEM_CA`] if
+    /// there is one. Verification is the default: with no anchors it fails,
+    /// and only `insecure` (`-k`) lets a client go on, with a warning.
+    pub fn anchors(ca_path: Option<&str>, insecure: bool, who: &str) -> Result<Vec<Certificate>, &'static str> {
+        let path = match ca_path {
+            Some(p) => Some(String::from(p)),
+            None if !insecure => r::open(
+                c"/sys/lib/tls/ca.pem",
+                r::OpenMode {
+                    access: r::Access::Read,
+                    flags: r::OpenFlags::empty(),
+                },
+            )
+            .ok()
+            .map(|fd| {
+                let _ = r::close(fd);
+                String::from(SYSTEM_CA)
+            }),
+            None => None,
+        };
+        let mut anchors = Vec::new();
+        if let Some(p) = path {
+            let cpath = r::cstr(p.as_bytes()).map_err(|_| "bad ca path")?;
+            let pem = r::read_all(&cpath).map_err(|_| "cannot read ca file")?;
+            for (label, der) in pem_decode(&pem) {
+                if label == "CERTIFICATE"
+                    && let Ok(cert) = Certificate::parse_der(&der)
+                {
+                    anchors.push(cert);
+                }
+            }
+        }
+        if insecure {
+            r::eprintln!("{who}: -k: the server's certificate is NOT being verified");
+        } else if anchors.is_empty() {
+            r::eprintln!(
+                "{who}: no CA certificates: give -c ca.pem (or install {SYSTEM_CA}), or -k to skip verification"
+            );
+            return Err("no trust anchors");
+        }
+        Ok(anchors)
+    }
+}
+
 pub mod devtls {
     use alloc::format;
 

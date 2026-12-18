@@ -55,8 +55,8 @@ fn serve_conn(
 
     let mut ent_auth = [0u8; 60];
     let mut ent_tls = [0u8; 64];
-    let _ = r::getrandom(&mut ent_auth);
-    let _ = r::getrandom(&mut ent_tls);
+    r::getrandom(&mut ent_auth).map_err(|_| "no randomness: refusing to continue")?;
+    r::getrandom(&mut ent_tls).map_err(|_| "no randomness: refusing to continue")?;
 
     let mut io = FdIo(rfd);
     let ai = p9r1_direct_server(&mut io, "exportfs", &ent_auth, |_dom, u| {
@@ -104,8 +104,8 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     let mut opts = r::Opts::new(args.iter());
     let mut fixed_root: Option<String> = None;
     let mut listen_addr: Option<String> = None;
-    let mut user = String::from("eve");
-    let mut pass = String::from("planr");
+    let mut user = cmds::creds::default_user();
+    let mut pass_arg: Option<String> = None;
     let mut dom = String::from("planr.local");
     let mut no_auth = false;
     let mut once = false;
@@ -128,7 +128,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
             }
             'p' => {
                 let v = opts.arg().ok_or("usage: exportfs [-p pass]")?;
-                pass = String::from_utf8_lossy(v).into_owned();
+                pass_arg = Some(String::from_utf8_lossy(v).into_owned());
             }
             'D' => {
                 let v = opts.arg().ok_or("usage: exportfs [-D dom]")?;
@@ -141,8 +141,15 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     }
 
     let k_u = if no_auth {
+        // No authentication: never the whole tree, and said out loud.
+        if fixed_root.is_none() {
+            r::eprintln!("exportfs: -A needs -r root: refusing to export / without authentication");
+            return Err("-A needs -r");
+        }
+        r::eprintln!("exportfs: -A: anyone who can connect can read and write under the exported root");
         [0u8; 32]
     } else {
+        let pass = cmds::creds::password(pass_arg.as_deref())?;
         derive_user_key(pass.as_bytes(), &dom, &user)
     };
 

@@ -25,6 +25,8 @@ pub const QTFILE: u8 = 0x00;
 pub struct UserTable {
     by_id: BTreeMap<i32, String>,
     by_name: BTreeMap<String, i32>,
+    /// Members of each group: its leader and the names listed after it.
+    groups: BTreeMap<i32, alloc::collections::BTreeSet<i32>>,
 }
 
 impl Default for UserTable {
@@ -39,6 +41,7 @@ impl UserTable {
     pub fn parse(text: &str) -> Self {
         let mut by_id = BTreeMap::new();
         let mut by_name = BTreeMap::new();
+        let mut lists: Vec<(i32, String, String)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -48,14 +51,33 @@ impl UserTable {
             let (Some(id_s), Some(name)) = (parts.next(), parts.next()) else {
                 continue;
             };
+            let leader = parts.next().unwrap_or("");
+            let members = parts.next().unwrap_or("");
             if let Ok(id) = id_s.parse::<i32>()
                 && !name.is_empty()
             {
                 by_id.insert(id, String::from(name));
                 by_name.insert(String::from(name), id);
+                lists.push((id, String::from(leader), String::from(members)));
             }
         }
-        Self { by_id, by_name }
+        let mut groups: BTreeMap<i32, alloc::collections::BTreeSet<i32>> = BTreeMap::new();
+        for (gid, leader, members) in lists {
+            let set = groups.entry(gid).or_default();
+            for n in core::iter::once(leader.as_str()).chain(members.split(',')) {
+                if let Some(&uid) = by_name.get(n.trim()) {
+                    set.insert(uid);
+                }
+            }
+        }
+        Self { by_id, by_name, groups }
+    }
+
+    /// True if `uid` belongs to group `gid`: it is that id itself (every user
+    /// is in the group of its own name), or the group's leader or a member.
+    #[must_use]
+    pub fn in_group(&self, uid: i32, gid: i32) -> bool {
+        uid == gid || self.groups.get(&gid).is_some_and(|g| g.contains(&uid))
     }
 
     #[must_use]

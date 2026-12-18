@@ -237,7 +237,9 @@ impl FactotumFs {
                         return b"needkey proto=p9r1".to_vec();
                     };
                     let mut s_nonce = [0u8; 16];
-                    let _ = r::getrandom(&mut s_nonce);
+                    if r::getrandom(&mut s_nonce).is_err() {
+                        return b"error no randomness".to_vec();
+                    }
                     // Challenge wire payload: s_nonce[16] || u16(dom.len) || dom || u16(hostid.len) || hostid
                     let mut chal = Vec::with_capacity(20 + sk.dom.len() + sk.user.len());
                     chal.extend_from_slice(&s_nonce);
@@ -376,7 +378,9 @@ impl FactotumFs {
                         return b"error invalid client authenticator".to_vec();
                     }
                     let mut n_as = [0u8; 12];
-                    let _ = r::getrandom(&mut n_as);
+                    if r::getrandom(&mut n_as).is_err() {
+                        return b"error no randomness".to_vec();
+                    }
                     let auth_s = seal_authenticator(&tb.session_key, &n_as, AAD_SERVER_AUTH, &tb.client_nonce, &[]);
                     let cap = mint_kernel_cap(&tb.suid);
                     let info = AuthInfo {
@@ -416,7 +420,9 @@ impl FactotumFs {
                     let hostid = core::str::from_utf8(&payload[h_off + 2..h_off + 2 + hlen]).unwrap_or("");
 
                     let mut ent = [0u8; 60];
-                    let _ = r::getrandom(&mut ent);
+                    if r::getrandom(&mut ent).is_err() {
+                        return b"error no randomness".to_vec();
+                    }
                     let c_pak_sec: [u8; 32] = ent[0..32].try_into().unwrap();
                     let c_nonce: [u8; 16] = ent[32..48].try_into().unwrap();
                     let n_ac: [u8; 12] = ent[48..60].try_into().unwrap();
@@ -505,7 +511,7 @@ fn mint_kernel_cap(to_user: &str) -> Option<String> {
     let from = r::read_all(c"/dev/user").ok()?;
     let from_s = core::str::from_utf8(&from).ok()?.trim();
     let mut rand = [0u8; 24];
-    let _ = r::getrandom(&mut rand);
+    r::getrandom(&mut rand).ok()?;
     let (hash, cap_str) = make_capability(from_s, to_user, &rand);
     let fd = r::open(
         c"#¤/caphash",

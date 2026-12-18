@@ -131,7 +131,10 @@ impl KeyFs {
             text.push('\n');
         }
         let mut nonce = [0u8; 12];
-        let _ = r::getrandom(&mut nonce);
+        if r::getrandom(&mut nonce).is_err() {
+            // A repeated nonce would break the seal: do not write the file.
+            return;
+        }
         let sealed = keyfs_seal(&self.master_key, &nonce, text.as_bytes());
         if let Ok(fd) = r::create(
             &cpath,
@@ -377,7 +380,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     let mut opts = r::Opts::new(args.iter());
     let mut mtpt = String::from("/mnt/keys");
     let mut keyfile: Option<String> = None;
-    let mut master_pass = String::from("planr-default-keyfs");
+    let mut master_arg: Option<String> = None;
     let mut srvname: Option<String> = None;
 
     while let Some(opt) = opts.next() {
@@ -398,7 +401,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
                 let v = opts
                     .arg()
                     .ok_or("usage: auth/keyfs [-m mtpt] [-f keyfile] [-k pass] [-s srv]")?;
-                master_pass = String::from_utf8_lossy(v).into_owned();
+                master_arg = Some(String::from_utf8_lossy(v).into_owned());
             }
             's' => {
                 let v = opts
@@ -410,6 +413,8 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         }
     }
 
+    // No built-in master password: it seals every stored key.
+    let master_pass = cmds::creds::password(master_arg.as_deref())?;
     let master_key = derive_user_key(master_pass.as_bytes(), "keyfs", "hostowner");
     let [p0, p1] = r::pipe().map_err(|_| "pipe failed")?;
     match r::rfork(F::PROC | F::FDG | F::NAMEG | F::NOTEG | F::NOWAIT) {

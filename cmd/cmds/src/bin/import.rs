@@ -23,8 +23,8 @@ r::main!(run);
 fn run(args: r::Args) -> Result<(), &'static str> {
     let mut opts = r::Opts::new(args.iter());
     let mut bind_bits: u64 = 0;
-    let mut user = String::from("eve");
-    let mut pass = String::from("planr");
+    let mut user = cmds::creds::default_user();
+    let mut pass_arg: Option<String> = None;
     let mut dom = String::from("planr.local");
     let mut no_auth = false;
 
@@ -43,7 +43,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
                 let v = opts
                     .arg()
                     .ok_or("usage: import [-abcA] [-u user] [-p pass] host tree [mtpt]")?;
-                pass = String::from_utf8_lossy(v).into_owned();
+                pass_arg = Some(String::from_utf8_lossy(v).into_owned());
             }
             'D' => {
                 let v = opts
@@ -76,11 +76,12 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     let (mount_fd, tls_ctl) = if no_auth {
         (tcp_fd, None)
     } else {
+        let pass = cmds::creds::password(pass_arg.as_deref())?;
         let k_u = derive_user_key(pass.as_bytes(), &dom, &user);
         let mut ent_auth = [0u8; 60];
         let mut ent_tls = [0u8; 96];
-        let _ = r::getrandom(&mut ent_auth);
-        let _ = r::getrandom(&mut ent_tls);
+        r::getrandom(&mut ent_auth).map_err(|_| "no randomness: refusing to continue")?;
+        r::getrandom(&mut ent_tls).map_err(|_| "no randomness: refusing to continue")?;
 
         let mut io = FdIo(tcp_fd);
         let ai = match p9r1_direct_client(&mut io, &dom, &user, "exportfs", &k_u, &ent_auth) {

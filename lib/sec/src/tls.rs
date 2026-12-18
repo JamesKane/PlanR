@@ -440,11 +440,15 @@ pub struct ClientConfig {
     pub alpn: Vec<Vec<u8>>,
     /// Optional external PSK `(identity, secret)` using `psk_dhe_ke`.
     pub psk: Option<(Vec<u8>, Vec<u8>)>,
-    /// Trusted CA certificates; if empty and `verify_cert` is false, self-signed
-    /// certs are permitted (still verifying `CertificateVerify` signature!).
+    /// Trusted CA certificates. The server's chain must lead to one of them.
     pub trust_anchors: Vec<Certificate>,
-    /// Whether to require chain verification against `trust_anchors` and hostname match.
-    pub verify_cert: bool,
+    /// Accept any certificate the server presents (only `CertificateVerify`,
+    /// proof the server holds the key, is still checked). Off by default:
+    /// with it on, anyone on the path can impersonate the server.
+    pub insecure_skip_verify: bool,
+    /// Seconds since the Unix epoch, for certificate validity dates. Zero
+    /// means the clock is unknown, and verification then fails.
+    pub now_unix: u64,
 }
 
 /// Server signing key for TLS 1.3 `CertificateVerify`.
@@ -939,8 +943,13 @@ pub fn client_handshake<T: TlsIo>(
             &pre_cv_hash,
             b"TLS 1.3, server CertificateVerify",
         )?;
-        if cfg.verify_cert {
-            verify_cert_chain_and_host(&peer_certs, &cfg.trust_anchors, cfg.server_name.as_deref())?;
+        if !cfg.insecure_skip_verify {
+            verify_cert_chain_and_host(
+                &peer_certs,
+                &cfg.trust_anchors,
+                cfg.server_name.as_deref(),
+                cfg.now_unix,
+            )?;
         }
         transcript.update(&cv_msg);
 
@@ -1666,31 +1675,57 @@ fn verify_certificate_verify(
     Ok(())
 }
 
+/// Earliest plausible "now": a clock below this was never set.
+const MIN_PLAUSIBLE_UNIX: u64 = 1_735_689_600; // 2025-01-01
+
+fn cert_valid_at(c: &Certificate, now: u64) -> bool {
+    c.not_before <= now && now <= c.not_after
+}
+
 fn verify_cert_chain_and_host(
     chain: &[Certificate],
     anchors: &[Certificate],
     server_name: Option<&str>,
+    now_unix: u64,
 ) -> Result<(), &'static str> {
     let leaf = chain.first().ok_or("tls: empty cert chain")?;
-    if let Some(host) = server_name
-        && !host.is_empty()
-        && !leaf.matches_host(host)
-    {
+    if anchors.is_empty() {
+        return Err("tls: no trust anchors (give a CA file, or skip verification explicitly)");
+    }
+    // Without a name there is nothing to check the certificate against.
+    let host = server_name
+        .filter(|h| !h.is_empty())
+        .ok_or("tls: no server name to verify the certificate against")?;
+    if !leaf.matches_host(host) {
         return Err("tls: certificate hostname mismatch");
     }
-    // Verify chain links leaf -> ... -> root against trust anchors.
+    if now_unix < MIN_PLAUSIBLE_UNIX {
+        return Err("tls: clock not set, cannot check certificate dates");
+    }
+    // Chain links, leaf to root: each signed by the next, each within its
+    // validity, and every issuer a CA.
     let mut cur = leaf;
+    if !cert_valid_at(cur, now_unix) {
+        return Err("tls: certificate expired or not yet valid");
+    }
     for next in &chain[1..] {
+        if !next.is_ca {
+            return Err("tls: chain certificate is not a CA");
+        }
+        if !cert_valid_at(next, now_unix) {
+            return Err("tls: chain certificate expired or not yet valid");
+        }
         if !cur.verify_signature(&next.public_key) {
             return Err("tls: certificate chain signature invalid");
         }
         cur = next;
     }
-    if !anchors.is_empty() {
-        let trusted = anchors.iter().any(|ca| cur.verify_signature(&ca.public_key));
-        if !trusted {
-            return Err("tls: certificate not signed by trusted anchor");
-        }
+    // The end of the chain must be an anchor itself or be signed by one.
+    let trusted = anchors.iter().any(|ca| {
+        cert_valid_at(ca, now_unix) && (cur.tbs_raw == ca.tbs_raw || (ca.is_ca && cur.verify_signature(&ca.public_key)))
+    });
+    if !trusted {
+        return Err("tls: certificate not signed by a trusted anchor");
     }
     Ok(())
 }
@@ -1852,6 +1887,36 @@ mod tests {
 
     use super::*;
     use crate::chacha::ChaCha20Rng;
+
+    fn test_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    fn certificate_checks_fail_closed() {
+        let der = generate_self_signed_ed25519_cert("planr.test", &[5; 32]);
+        let cert = Certificate::parse_der(&der).unwrap();
+        let chain = [cert.clone()];
+        let anchors = [cert.clone()];
+        let now = test_now();
+        let ok = |a: &[Certificate], name: Option<&str>, t: u64| verify_cert_chain_and_host(&chain, a, name, t);
+        assert!(ok(&anchors, Some("planr.test"), now).is_ok());
+        // No anchors, no name, wrong name, unset clock, expired: all refused.
+        assert!(ok(&[], Some("planr.test"), now).is_err());
+        assert!(ok(&anchors, None, now).is_err());
+        assert!(ok(&anchors, Some(""), now).is_err());
+        assert!(ok(&anchors, Some("evil.test"), now).is_err());
+        assert!(ok(&anchors, Some("planr.test"), 0).is_err());
+        assert!(ok(&anchors, Some("planr.test"), cert.not_after + 1).is_err());
+        assert!(ok(&anchors, Some("planr.test"), cert.not_before.saturating_sub(1)).is_err());
+        // A different CA's certificate is not an anchor for this chain.
+        let other = Certificate::parse_der(&generate_self_signed_ed25519_cert("planr.test", &[6; 32])).unwrap();
+        assert!(ok(&[other], Some("planr.test"), now).is_err());
+    }
+
     use crate::x509::pem_decode;
 
     struct StdIo(TcpStream);
@@ -1908,7 +1973,8 @@ mod tests {
             alpn: vec![b"planr-9p".to_vec()],
             psk: None,
             trust_anchors: vec![parsed],
-            verify_cert: true,
+            insecure_skip_verify: false,
+            now_unix: test_now(),
         };
         let mut cli = TlsStream::connect(StdIo(sock), &cli_cfg, &cli_ent).expect("client connect");
         assert_eq!(cli.secrets.negotiated_alpn.as_deref(), Some(b"planr-9p".as_slice()));
@@ -2040,7 +2106,8 @@ mod tests {
             alpn: Vec::new(),
             psk: None,
             trust_anchors: vec![anchor],
-            verify_cert: true,
+            insecure_skip_verify: false,
+            now_unix: test_now(),
         };
         let mut tls = TlsStream::connect(StdIo(sock), &cfg, &ent).expect("TLS 1.3 connect to openssl s_server");
         tls.write_all(b"PlanR-TLS13\n").expect("write to openssl");

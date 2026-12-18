@@ -690,12 +690,13 @@ mod tests {
         assert!(replies[3].1.contains("count: 4"));
         assert_eq!(replies[4], (5, "Error { ename: \"unknown fid\" }".to_string()));
 
-        // Not a request: the server stops.
+        // Not a request: answered with an Rerror, and the server goes on.
         let mut t = Pieces {
             input: vec![7, 0, 0, 0, 101, 0, 0],
             at: 0,
             output: Vec::new(),
         };
-        assert!(srv.serve(&mut t).is_err());
+        srv.serve(&mut t).unwrap();
+        assert_eq!(t.output[4], 107, "Rerror");
     }
 }

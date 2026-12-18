@@ -24,6 +24,8 @@ fn map_err(e: GefsError) -> ninep::srv::Ename {
 pub struct GefsFile {
     node: NodeKind,
     qid: Qid,
+    /// The directory it was found in: removing a file needs write access to it.
+    parent: Option<NodeKind>,
 }
 
 /// 9P2000 server adapter over [`GefsFs`].
@@ -61,6 +63,41 @@ impl<B: BlockIo> Gefs9p<B> {
         Ok(())
     }
 
+    /// Plan 9 permission check: `want` is 4 (read), 2 (write) or 1 (execute,
+    /// or search for a directory), possibly several. The owner's, the group's
+    /// and everyone's bits all count. A user the table does not know is `none`.
+    fn allowed(&self, x: &Xdir, uname: &str, want: u32) -> bool {
+        let users = &self.fs.users;
+        let uid = users.name_to_uid(uname);
+        let mut p = x.mode & 7;
+        if users.in_group(uid, x.gid) {
+            p |= (x.mode >> 3) & 7;
+        }
+        if uid == x.uid {
+            p |= (x.mode >> 6) & 7;
+        }
+        p & want == want
+    }
+
+    /// Fails with "permission denied" unless `node` allows `want` to `uname`.
+    /// The virtual `/dump` root has no stored permissions: it is read-only
+    /// and open to everyone.
+    fn check(&mut self, node: &NodeKind, uname: &str, want: u32) -> SrvResult<()> {
+        if matches!(node, NodeKind::DumpRoot) {
+            return if want & 2 == 0 {
+                Ok(())
+            } else {
+                Err("permission denied".into())
+            };
+        }
+        let x = self.fs.stat_node(node).map_err(map_err)?;
+        if self.allowed(&x, uname, want) {
+            Ok(())
+        } else {
+            Err("permission denied".into())
+        }
+    }
+
     fn xdir_to_stat(&self, x: &Xdir) -> Stat {
         let sec = |ns: i64| -> u32 {
             if ns <= 0 {
@@ -94,11 +131,19 @@ impl<B: BlockIo> Gefs9p<B> {
 impl<B: BlockIo> Fs for Gefs9p<B> {
     type File = GefsFile;
 
-    fn attach(&mut self, _uname: &str, aname: &str) -> SrvResult<GefsFile> {
+    fn attach(&mut self, uname: &str, aname: &str) -> SrvResult<GefsFile> {
         let node = self.fs.attach(aname).map_err(map_err)?;
         let x = self.fs.stat_node(&node).map_err(map_err)?;
+        // The administrative tree is for its group (the users table's `adm`).
+        if aname == "adm" {
+            let uid = self.fs.users.name_to_uid(uname);
+            if !self.fs.users.in_group(uid, x.gid) {
+                return Err("permission denied".into());
+            }
+        }
         Ok(GefsFile {
             node,
+            parent: None,
             qid: Qid {
                 path: x.qpath,
                 vers: x.qvers,
@@ -111,11 +156,13 @@ impl<B: BlockIo> Fs for Gefs9p<B> {
         f.qid
     }
 
-    fn walk(&mut self, dir: &GefsFile, name: &str, _uname: &str) -> SrvResult<GefsFile> {
+    fn walk(&mut self, dir: &GefsFile, name: &str, uname: &str) -> SrvResult<GefsFile> {
+        self.check(&dir.node, uname, 1)?;
         let next = self.fs.walk(&dir.node, name).map_err(map_err)?;
         let x = self.fs.stat_node(&next).map_err(map_err)?;
         Ok(GefsFile {
             node: next,
+            parent: Some(dir.node.clone()),
             qid: Qid {
                 path: x.qpath,
                 vers: x.qvers,
@@ -127,6 +174,13 @@ impl<B: BlockIo> Fs for Gefs9p<B> {
     fn open(&mut self, f: &GefsFile, mode: u8, uname: &str) -> SrvResult<()> {
         let access = mode & 3;
         let wants_write = access == OWRITE || access == ORDWR || (mode & OTRUNC) != 0;
+        let want = match access {
+            OWRITE => 2,
+            ORDWR => 6,
+            3 => 1, // OEXEC
+            _ => 4,
+        } | if (mode & OTRUNC) != 0 { 2 } else { 0 };
+        self.check(&f.node, uname, want)?;
         if wants_write {
             match &f.node {
                 NodeKind::DumpRoot => return Err("read-only file system".into()),
@@ -142,6 +196,7 @@ impl<B: BlockIo> Fs for Gefs9p<B> {
     }
 
     fn create(&mut self, dir: &GefsFile, name: &str, perm: u32, _mode: u8, uname: &str) -> SrvResult<GefsFile> {
+        self.check(&dir.node, uname, 2)?;
         let node = self.fs.create(&dir.node, name, perm, uname).map_err(map_err)?;
         self.dirty = true;
         if (perm & abi::DMDIR) != 0 {
@@ -150,6 +205,7 @@ impl<B: BlockIo> Fs for Gefs9p<B> {
         let x = self.fs.stat_node(&node).map_err(map_err)?;
         Ok(GefsFile {
             node,
+            parent: Some(dir.node.clone()),
             qid: Qid {
                 path: x.qpath,
                 vers: x.qvers,
@@ -195,6 +251,23 @@ impl<B: BlockIo> Fs for Gefs9p<B> {
         let new_len = (d.length != u64::MAX).then_some(d.length);
         let access_time = (d.atime != u32::MAX).then_some(i64::from(d.atime) * NSEC);
         let mod_time = (d.mtime != u32::MAX).then_some(i64::from(d.mtime) * NSEC);
+        // As in Plan 9: a rename needs write access to the directory, a new
+        // length to the file, and a new mode or time ownership of it.
+        if !matches!(f.node, NodeKind::DumpRoot) {
+            let x = self.fs.stat_node(&f.node).map_err(map_err)?;
+            if new_name.is_some()
+                && let Some(parent) = &f.parent
+            {
+                self.check(parent, uname, 2)?;
+            }
+            if new_len.is_some() && !self.allowed(&x, uname, 2) {
+                return Err("permission denied".into());
+            }
+            let owner = self.fs.users.name_to_uid(uname) == x.uid;
+            if (new_mode.is_some() || access_time.is_some() || mod_time.is_some()) && !owner {
+                return Err("permission denied".into());
+            }
+        }
         let _ = self
             .fs
             .wstat(&f.node, new_name, new_mode, new_len, access_time, mod_time, uname)
@@ -204,7 +277,11 @@ impl<B: BlockIo> Fs for Gefs9p<B> {
         Ok(())
     }
 
-    fn remove(&mut self, f: &GefsFile, _uname: &str) -> SrvResult<()> {
+    fn remove(&mut self, f: &GefsFile, uname: &str) -> SrvResult<()> {
+        match &f.parent {
+            Some(parent) => self.check(parent, uname, 2)?,
+            None => return Err("permission denied".into()),
+        }
         self.fs.remove(&f.node).map_err(map_err)?;
         self.dirty = true;
         self.sync_if_dirty().map_err(map_err)?;
@@ -354,6 +431,56 @@ mod tests {
 
     /// Overwriting a file over and over must not eat the disk: replaced tree
     /// and data blocks are given back once the next commit makes that safe.
+    #[test]
+    fn permissions_follow_owner_group_and_other_bits() {
+        let mem = MemBlockIo::new(16 * 1024 * 1024);
+        let gfs = GefsFs::ream(mem, "eve").unwrap();
+        let srv = RefCell::new(Srv::new(Gefs9p::new(gfs), 16384));
+        let mut cli = Client::new(
+            Pipe {
+                srv: &srv,
+                out: Vec::new(),
+            },
+            16384,
+        );
+        cli.version().unwrap();
+        let (eve, _) = cli.attach(None, "eve", "main").unwrap();
+        for (name, perm) in [("secret", 0o600u32), ("shared", 0o644)] {
+            let f = cli.clone_fid(eve).unwrap();
+            cli.create(f, name, perm, ninep::OWRITE).unwrap();
+            cli.write(f, 0, b"data").unwrap();
+            cli.clunk(f).unwrap();
+        }
+
+        // A user the table does not know is `none`: other bits only.
+        let (nobody, _) = cli.attach(None, "mallory", "main").unwrap();
+        let (f, _) = cli.walk(nobody, &["secret"]).unwrap();
+        assert!(cli.open(f, ninep::OREAD).is_err(), "read of a 0600 file");
+        let (f, _) = cli.walk(nobody, &["shared"]).unwrap();
+        assert!(cli.open(f, ninep::OWRITE).is_err(), "write of a 0644 file");
+        assert!(cli.open(f, ninep::OWRITE | ninep::OTRUNC).is_err());
+        let (f, _) = cli.walk(nobody, &["shared"]).unwrap();
+        cli.open(f, ninep::OREAD).expect("read of a 0644 file");
+        let f = cli.clone_fid(nobody).unwrap();
+        assert!(cli.create(f, "mine", 0o644, ninep::OWRITE).is_err(), "create in /");
+        let (f, _) = cli.walk(nobody, &["shared"]).unwrap();
+        assert!(cli.remove(f).is_err(), "remove from /");
+        // Only the owner changes the mode.
+        let (f, _) = cli.walk(nobody, &["shared"]).unwrap();
+        let mut d = abi::Dir::DONT_TOUCH;
+        d.mode = 0o666;
+        assert!(cli.wstat(f, &d).is_err(), "chmod by a stranger");
+        // The administrative tree is for the adm group.
+        assert!(cli.attach(None, "mallory", "adm").is_err(), "attach adm");
+        cli.attach(None, "eve", "adm").expect("eve is in adm");
+
+        // The owner still can do all of it.
+        let (f, _) = cli.walk(eve, &["secret"]).unwrap();
+        cli.open(f, ninep::OREAD).unwrap();
+        let (f, _) = cli.walk(eve, &["shared"]).unwrap();
+        cli.remove(f).unwrap();
+    }
+
     #[test]
     fn rewriting_a_file_reclaims_blocks() {
         let mem = MemBlockIo::new(16 * 1024 * 1024);

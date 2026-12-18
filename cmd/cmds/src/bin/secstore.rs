@@ -110,8 +110,8 @@ fn read_line(fd: r::Fd) -> Result<String, &'static str> {
 fn run(args: r::Args) -> Result<(), &'static str> {
     let mut opts = r::Opts::new(args.iter());
     let mut addr = String::from("tcp!127.0.0.1!5356");
-    let mut user = String::from("eve");
-    let mut pass = String::from("planr");
+    let mut user = cmds::creds::default_user();
+    let mut pass_arg: Option<String> = None;
     let mut dom = String::from("planr.local");
     let mut get_name: Option<String> = None;
     let mut put_name: Option<String> = None;
@@ -134,7 +134,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
                 let v = opts
                     .arg()
                     .ok_or("usage: auth/secstore [-s addr] [-u user] [-p pass] [-D dom] (-g f | -P f)")?;
-                pass = String::from_utf8_lossy(v).into_owned();
+                pass_arg = Some(String::from_utf8_lossy(v).into_owned());
             }
             'D' => {
                 let v = opts
@@ -154,6 +154,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         }
     }
 
+    let pass = cmds::creds::password(pass_arg.as_deref())?;
     let k_u = derive_user_key(pass.as_bytes(), &dom, &user);
     let dial_addr = r::dial::netmkaddr(&addr, Some("tcp"), Some("secstore"));
     let conn = r::dial::dial(&dial_addr, None).map_err(|_| "secstore: dial failed")?;
@@ -161,8 +162,8 @@ fn run(args: r::Args) -> Result<(), &'static str> {
 
     let mut ent_auth = [0u8; 60];
     let mut ent_tls = [0u8; 96];
-    let _ = r::getrandom(&mut ent_auth);
-    let _ = r::getrandom(&mut ent_tls);
+    r::getrandom(&mut ent_auth).map_err(|_| "no randomness: refusing to continue")?;
+    r::getrandom(&mut ent_tls).map_err(|_| "no randomness: refusing to continue")?;
 
     let mut io = FdWrap(tcp_fd);
     let ai = p9r1_direct_client(&mut io, &dom, &user, "secstore", &k_u, &ent_auth)?;
