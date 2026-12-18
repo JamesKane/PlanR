@@ -192,6 +192,7 @@ struct Built {
 /// User programs for the boot archive: each package, and the binaries of
 /// it. Each goes in `/$cputype/bin` ([`archive_path`]).
 const USER_PROGRAMS: &[(&str, &[&str])] = &[
+    ("acme", &["acme"]),
     ("awk", &["awk"]),
     ("boot", &["boot"]),
     ("diff", &["diff"]),

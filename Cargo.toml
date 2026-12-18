@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["boot/9boot", "cmd/awk", "cmd/boot", "cmd/cmds", "cmd/diff", "cmd/dossrv", "cmd/gefs", "cmd/grep", "cmd/init", "cmd/mk", "cmd/plumber", "cmd/ramfs", "cmd/rc", "cmd/rio", "cmd/tar", "cmd/utest", "kernel", "lib/9p", "lib/abi", "lib/acpi", "lib/auth", "lib/bootarc", "lib/bootinfo", "lib/devtree", "lib/draw", "lib/elf", "lib/fat", "lib/fbtext", "lib/flate", "lib/frames", "lib/gefs", "lib/gpt", "lib/heap", "lib/ksyms", "lib/logring", "lib/memdraw", "lib/ndb", "lib/net", "lib/plumb", "lib/r", "lib/regexp", "lib/regs", "lib/sec", "lib/ttf", "lib/uefi", "tools/rterm", "xtask"]
+members = ["boot/9boot", "cmd/acme", "cmd/awk", "cmd/boot", "cmd/cmds", "cmd/diff", "cmd/dossrv", "cmd/gefs", "cmd/grep", "cmd/init", "cmd/mk", "cmd/plumber", "cmd/ramfs", "cmd/rc", "cmd/rio", "cmd/tar", "cmd/utest", "kernel", "lib/9p", "lib/abi", "lib/acpi", "lib/auth", "lib/bootarc", "lib/bootinfo", "lib/devtree", "lib/draw", "lib/elf", "lib/fat", "lib/fbtext", "lib/flate", "lib/frames", "lib/gefs", "lib/gpt", "lib/heap", "lib/ksyms", "lib/logring", "lib/memdraw", "lib/ndb", "lib/net", "lib/plumb", "lib/r", "lib/regexp", "lib/regs", "lib/sec", "lib/ttf", "lib/uefi", "tools/rterm", "xtask"]
 # Plan R crates build for their own targets via `cargo xtask`; a bare
 # `cargo build` at the root builds only the host tool.
 default-members = ["xtask"]
@@ -102,4 +102,9 @@ strip = "debuginfo"
 strip = "debuginfo"
 opt-level = "s"
 [profile.release.package.rio]
+strip = "debuginfo"
+[profile.dev.package.acme]
+strip = "debuginfo"
+opt-level = "s"
+[profile.release.package.acme]
 strip = "debuginfo"
