@@ -1364,7 +1364,8 @@ image with `--release`):
      board's xHCI hosts are ACPI `PNP0D10`, so it probably skips there.
    - **Orange Pi 6 Plus booted Plan R from its own NVMe on 2026-12-18**
      (`nda1`, the Samsung 990 PRO, serial `S7LANU0Y715456L`): `planr-esp`
-     `nda1p10`, `planr-gefs` `nda1p11`, entry `Boot0006 "Plan R NVMe"`,
+     `nda1p10`, `planr-gefs` `nda1p11`, entry `Boot0007 "Plan R NVMe"` (an earlier note said `Boot0006`; `deploy`
+     matches the label, never the number),
      `BootNext` once; `rio` came up on the framebuffer with `stats`,
      `winwatch`, `rc`, `acme` and a pointer (mouse plugged in at boot).
      How: `docs/HARDWARE.md`, "Installing on a board's own NVMe". The
@@ -1373,8 +1374,38 @@ image with `--release`):
      FreeBSD; the root step is a generated `install.sh` run with `su`.
      Not done: the X870E (its second NVMe has 997 MiB free), a boot with
      no `BootNext`, netboot on hardware, 9P over Ethernet on hardware.
-     **USB hot-plug does not exist**: the xHCI driver enumerates the root
-     ports once at attach and `usb/usbd` scans `#u/usb` once from `termrc`.
+     The mouse did not move at first; see the next entry.
+   - **Orange Pi 6 Plus: the USB mouse works (2026-12-18, `95fc755`).** A
+     Corsair HARPOON (1b1c:1b3c) was dead because its movement is on
+     interface 1 (3/0/0, EP2 IN, 64 bytes, 1 ms, Report ID 1, 16-bit X and
+     Y, 32 buttons); its boot interface (3/1/2, EP1, 8 bytes, 8 ms) sends one
+     empty packet and nothing else, and `usb/usbd` only started boot
+     keyboards and boot mice. Now `usb/usbd` reads each HID interface's
+     report descriptor (set idle first, one request at a time) and starts
+     `usb/kb -m -d <hex>` on any non-keyboard HID interface whose descriptor
+     has a mouse collection; `usb/kb` has a report-descriptor parser
+     (`parse_mouse`, checked by `usb/kb -t` against the Corsair's two
+     descriptors). `SET_PROTOCOL(boot)` goes to keyboards only. Other
+     changes in the same commit: the xHCI driver arms an interrupt transfer
+     for the endpoint's whole max packet and logs failed interrupt and
+     control transfers; `#c/kmesg` writes also go to the UART; rio has
+     **Alt-Tab** (`usb/kb` sends `KALTTAB`, U+F0A7, for Alt+Tab; rio focuses
+     the lowest visible window), the way to change windows with no working
+     pointer; `riostart` opens a `klogwin` window with `/dev/kmesg` under
+     acme. Debugging that needed the serial cable (`docs/HARDWARE.md`,
+     "Debugging a board over serial"). **Not found:** on some boots an EP0
+     control transfer to this mouse hangs in the data stage with no
+     completion event (EP0 running, link in U0, `USBSTS.PCD` set), then
+     every later request to it times out; it did not happen on the last
+     boots, and replugging usually works. FreeBSD and AbyssBSD enumerate
+     the same mouse reliably, so it is a bug here. `USB_DEBUG` in
+     `kernel/src/drivers/xhci.rs` (an EP0 state dump with a stop/reset/
+     set-dequeue recovery that did not clear the stuck transfer) is for
+     the next attempt.
+   - **USB hot-plug:** the xHCI driver polls the root ports every 200 ms
+     and `usb/usbd` rescans `#u/usb` every 250 ms (three tries per device);
+     a replugged mouse came back as a new `epN.0`. Hubs and several devices
+     at once are not tested on hardware.
    - `ktest` now repeats each failed test with its reason just before the
      `N passed, M failed` line, since the screen scrolls the first ones
      away.

@@ -170,6 +170,28 @@ and ZFS partitions went on it, so it needs space made first).
 4. Reboot (`shutdown -r now` on the board). The next reset after Plan R
    returns to the usual OS.
 
+### Debugging a board over serial
+
+The Orange Pi's 3.3 V UART2 header (pin 1 TX, pin 3 RX, pin 5 GND) with a
+USB-TTL adapter (an FTDI FT232R was `/dev/ttyUSB0`, 115200 8N1; the user
+needs `dialout`) shows every kernel `println!` and, since `95fc755`, every
+program's `#c/kmesg` write (`usb/usbd`, `usb/kb` log there), so a boot can
+be captured to a file with no photographs: `stty -F /dev/ttyUSB0 115200 raw
+-echo -crtscts cs8 -cstopb -parenb; cat /dev/ttyUSB0 > serial.log`. Start it
+before the reboot; the board resets to FreeBSD after one Plan R boot
+(`BootNext`), so the loop is: reset into FreeBSD, `cargo xtask deploy`
+(`--gefs --config scripts/hw-desktop.ini`; without `--config` the
+`plan9.ini` is empty), the `su` step, `shutdown -r now`.
+
+Two switches turn on more, both off: `USB_DEBUG` in
+`kernel/src/drivers/xhci.rs` (the first interrupt completions, a silent
+endpoint after 3 s, EP0 packet-size updates, an EP0 state dump with a
+recovery after a control timeout) and `DUMP_DESCRIPTORS` in
+`cmd/cmds/src/bin/usbd.rs` (each device's configuration and report
+descriptors in hex). With no serial cable: **Alt-Tab** moves focus between
+`rio` windows from the keyboard, and the `klogwin` window under `acme`
+shows `/dev/kmesg` (it waits 10 s so the USB lines are in its first dump).
+
 ### Storage safety rule
 
 Any `xtask` command that writes physical media (P7 `deploy`) must refuse
