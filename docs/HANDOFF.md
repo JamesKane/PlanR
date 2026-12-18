@@ -1726,8 +1726,11 @@ All of it is code and tests; none of it has run on a board yet.
   is `none` and gets only the "other" bits. `attach adm` needs the `adm` group.
   Files made by older tools keep working as long as the user is in the table.
 
-Not done from group B: `exportfs` still exports `/` by default when
-authenticated; there is no rate limit on authentication attempts; `tlssrv`
+`exportfs` no longer defaults to `/`: a client must name the tree it wants (or
+the server is pinned with `-r`), and `-A` needs `-r`.
+
+Not done from group B: an authenticated `exportfs` client may still name `/`
+when the server has no `-r`; there is no rate limit on authentication attempts; `tlssrv`
 does not ask for client certificates.
 
 ## Open caveats

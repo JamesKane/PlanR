@@ -46,7 +46,8 @@ fn serve_conn(
     k_u: [u8; 32],
 ) -> Result<(), &'static str> {
     if no_auth {
-        let root = fixed_root.unwrap_or("/");
+        // `run` has already insisted on -r for this mode.
+        let root = fixed_root.ok_or("exportfs: -A needs -r")?;
         let mut srv = Srv::new(LocalFs::new(root), 32_768);
         let mut tr = DualFdTransport { rfd, wfd };
         let _ = srv.serve(&mut tr);
@@ -82,7 +83,9 @@ fn serve_conn(
     let tree = if let Some(fr) = fixed_root {
         fr.to_string()
     } else if req_tree.trim().is_empty() {
-        String::from("/")
+        // `/` is never the answer to a request that names nothing.
+        let _ = r::write(tls_data, b"ERR no tree named\n");
+        return Err("exportfs: client named no tree");
     } else {
         req_tree.trim().to_string()
     };
