@@ -40,15 +40,25 @@ check /bin test -x /bin/rc
 check '#r' test -e '#r/rtc'
 ramfs
 check /tmp eval '>/tmp/test-run echo started && ~ `{cat /tmp/test-run} started && rm /tmp/test-run'
+# sdF0 is the first virtio disk in QEMU; on a board it may be a real disk
+# (the X870E's second AHCI controller), which these checks must not assume.
+fn isvirtio {
+	grep -s virtio-blk /dev/sdF0/ctl
+}
 fn checksd {
-	if(test -e /dev/sdF0/data)
+	if(isvirtio)
 		disk/parts /dev/sdF0 && test -e /dev/sdF0/esp && disk/gpt /dev/sdF0/data | grep -s esp
-	if not
+	if not {
 		disk/parts
+		st=$status
+		if(! ~ $st '')
+			echo checksd: disk/parts status: $"st
+		~ $st ''
+	}
 }
 check /dev/sd checksd
 fn checkdos {
-	if(! test -e /dev/sdF0/esp)
+	if(! isvirtio || ! test -e /dev/sdF0/esp)
 		status=''
 	if not {
 		mkdir -p /tmp/esp

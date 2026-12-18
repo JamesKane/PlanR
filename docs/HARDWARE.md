@@ -118,8 +118,10 @@ failed boot falls back to Fedora on reset.
 
 ### Booting Plan R on a board
 
-1. `cargo xtask image --arch <arch> --config scripts/hwcheck.ini` builds
-   `build/<arch>/planr.img`. That config runs the in-kernel tests and
+1. `cargo xtask image --arch <arch> --release --config scripts/hwcheck.ini`
+   builds `build/<arch>/planr.img`. Use `--release`: a debug kernel's AML
+   interpreter frames (`eval_term` is 4 KiB) overflow the 64 KiB kernel stack on
+   the X870E's DSDT (seen 2026-12-18). That config runs the in-kernel tests and
    halts with the report on screen (`exit=halt`).
 2. On brimstone: `sudo scripts/write-medium.sh build/<arch>/planr.img
    <serial>`. It writes only a USB disk whose serial is listed in

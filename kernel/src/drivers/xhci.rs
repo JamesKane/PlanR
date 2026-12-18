@@ -1139,18 +1139,24 @@ pub(crate) mod ktests {
             return Err(Fail::Skipped("no HID boot keyboard attached"));
         };
 
-        // Reset xHCI controller and verify zero verifier grant leaks + clean re-enumeration.
-        if let Some(xhci_id) = pci::all_devices()
+        // Reset every xHCI controller (an endpoint doesn't say which one owns
+        // it, and a board has several) and verify zero verifier grant leaks and
+        // clean re-enumeration. A real controller needs a moment to find its
+        // devices again.
+        let xhcis: alloc::vec::Vec<_> = pci::all_devices()
             .into_iter()
-            .find(|d| d.class == 0x0c_03_30)
+            .filter(|d| d.class == 0x0c_03_30)
             .map(|d| d.id)
-        {
-            devmgr::reset(xhci_id).map_err(|_| "xhci reset failed")?;
+            .collect();
+        if !xhcis.is_empty() {
+            for id in xhcis {
+                devmgr::reset(id).map_err(|_| "xhci reset failed")?;
+            }
             if gate.enter().is_ok() {
                 return Err("old USB ep0 gate still open after xHCI reset".into());
             }
             drop(gate);
-            if !devusb::ep_names().iter().any(|n| n.ends_with(".0")) {
+            if !crate::port::clock::wait_until(|| devusb::ep_names().iter().any(|n| n.ends_with(".0")), 5_000_000_000) {
                 return Err("no USB device after xHCI reset".into());
             }
         }

@@ -11,6 +11,7 @@ use crate::port::{
     syscall, trap, uaccess,
 };
 use crate::println;
+use alloc::vec::Vec;
 
 /// Why a test did not pass.
 #[derive(Debug, Clone, Copy)]
@@ -164,6 +165,7 @@ const TESTS: &[(&str, TestFn)] = &[
 /// number that failed.
 pub(crate) fn run() -> usize {
     let (mut passed, mut failed, mut skipped) = (0, 0, 0);
+    let mut failures: Vec<alloc::string::String> = Vec::new();
     for (name, test) in TESTS.iter().chain(arch::KTESTS) {
         match test() {
             Ok(()) => {
@@ -177,8 +179,14 @@ pub(crate) fn run() -> usize {
             Err(Fail::Failed(why)) => {
                 println!("ktest: {name}: FAILED: {why}");
                 failed += 1;
+                failures.push(alloc::format!("{name}: {why}"));
             }
         }
+    }
+    // The list of failures again, last: on a board the screen scrolls the
+    // first ones away before anyone reads them.
+    for f in &failures {
+        println!("ktest: FAILED: {f}");
     }
     println!("ktest: {passed} passed, {failed} failed, {skipped} skipped");
     failed

@@ -195,6 +195,16 @@ pub(crate) mod ktests {
     };
 
     pub(crate) fn virtio_blk_reads_gpt_and_resets() -> TestResult {
+        // `sdF0` is the first virtio-blk disk only where no AHCI controller
+        // came first: the X870E's second AHCI controller is `sdF0` (a data
+        // disk), so look for the virtio-blk PCI function before the unit.
+        let vblk_id = pci::all_devices()
+            .into_iter()
+            .find(|d| d.vendor == 0x1af4 && (d.device == 0x1001 || d.device == 0x1042))
+            .map(|d| d.id);
+        let Some(vblk_id) = vblk_id else {
+            return Err(Fail::Skipped("no virtio-blk device"));
+        };
         let Some(gate) = devsd::get_unit("sdF0") else {
             return Err(Fail::Skipped("no virtio-blk device"));
         };
@@ -214,11 +224,6 @@ pub(crate) mod ktests {
         }
 
         // Detach/reattach stress (DRIVER-MODEL.md §5.3): reset virtio-blk and re-read GPT!
-        let vblk_id = pci::all_devices()
-            .into_iter()
-            .find(|d| d.vendor == 0x1af4 && (d.device == 0x1001 || d.device == 0x1042))
-            .map(|d| d.id)
-            .ok_or("virtio-blk PCI node not found")?;
         for _ in 0..2 {
             devmgr::reset(vblk_id).map_err(|_| "virtio-blk reset failed")?;
         }

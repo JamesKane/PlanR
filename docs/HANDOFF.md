@@ -1,7 +1,7 @@
 # Handoff
 
 Where work stands, for picking it up in a new session. Last updated
-2026-12-18: **P6 (Graphics & interactive, slices 1–13) is complete in QEMU and
+2026-12-18 (P7 hardware check passed on the X870E, see "Reference boards"): **P6 (Graphics & interactive, slices 1–13) is complete in QEMU and
 CI** across both `amd64` and `arm64` (zero crates.io dependencies across all
 49 workspace packages):
 - Graphics & fonts: [ADR 0013](adr/0013-draw-protocol.md), `#![forbid(unsafe_code)]`
@@ -1327,6 +1327,43 @@ and `tsleep`; `nsec`; `semacquire`/`tsemacquire`/`semrelease`;
 `segattach`/`segdetach`/`segfree`.
 
 **Reference boards** (`docs/HARDWARE.md`, "Booting Plan R on a board"):
+P7 results (Ryzen / X870E, USB stick, `hwcheck.ini`, 2026-12-18; build the
+image with `--release`):
+   - **Passed after four runs that found real bugs.** Final run: `test: 34
+     passed, 0 failed`, `kernel: init exited normally`, `exec: programs'
+     memory is freed: ok`. What each run showed:
+     1. Stock FreeBSD's loader came up, not Plan R: Boot0002 ("FreeBSD
+        stock", `nda1p3`) is first in `BootOrder` and the stick (Boot0004)
+        last. The stock ESP's `loader.env` says `rootdev=disk1p4:` by disk
+        number, which breaks when a USB stick shifts the numbering. Pick
+        the stick from the load picker or with `BootNext`; `BootOrder` was
+        changed by the user afterwards.
+     2. A **debug** image panicked with a kernel stack overflow in the AML
+        interpreter (`Exec::eval_term` is 4 KiB per call in debug against
+        0x258 in release; stacks are 64 KiB). Use `--release` for boards
+        (`docs/HARDWARE.md` says so now). A smaller `eval_term` or a larger
+        stack would let debug images boot; not done.
+     3. `sdF0` is **not** always virtio: the X870E's second AHCI
+        controller is `sdF0` (letters are per driver, in attach order, so
+        `sdE`, `sdF`), a real SATA data disk. The virtio-blk ktest and the
+        `/dev/sd` and `dossrv` checks in `root/sys/test/run` now check for
+        virtio (`inquiry virtio-blk` in the ctl file) first. No ktest
+        writes to a physical disk; the NVMe and AHCI ones check that
+        writes are refused.
+     4. The xHCI ktest reset the first controller in PCI order, not the
+        keyboard's (endpoints `ep<dev>.0` don't name their controller). It
+        resets every xHCI controller and waits up to 5 s for a device to
+        come back. Passed on the X870E; not yet checked on the Orange Pi.
+   - `ktest` now repeats each failed test with its reason just before the
+     `N passed, M failed` line, since the screen scrolls the first ones
+     away.
+   - Seen but not ours: the stock-FreeBSD ESP on `nda1p3` also holds
+     `EFI/ABYSS/{LOADER.EFI,CMDLINE,PREVLOG.TXT,LOGRING.TXT}` (AbyssBSD's
+     files). Ask the AbyssBSD-Rust ZFS work why.
+   - **Addresses move (DHCP).** 192.168.0.30 is now a Mac Pro. The X870E's
+     FreeBSD answered at 192.168.0.15 as `root@` (the default
+     `~/.ssh/id_ed25519`; `jkane@` is refused).
+
 P2 results:
    - **Orange Pi 6 Plus: passed on 2026-10-19** with `hwcheck.ini`
      (`2a5cf34`): 41 of 41 ktests (the four `init -q` runs of
@@ -1557,7 +1594,8 @@ P1 results, for reference:
   never by device path.
 - **Foreign disks** attach read-only.
 - **Root on the boards:** root steps go through scripts that the user
-  runs. The boards are the Orange Pi at 192.168.0.27 and Ryzen Fedora at
-  192.168.0.30, user `jkane`.
+  runs. The boards are the Orange Pi and the Ryzen (Fedora), user `jkane`;
+  their addresses move with DHCP, so check before using one (192.168.0.27 and
+  192.168.0.30 were stale on 2026-12-18).
 - **Boot entries:** add our own and use BootNext; never edit Fedora's.
 - **Before experimenting** on hardware, read the ground truth.
