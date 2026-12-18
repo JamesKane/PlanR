@@ -204,7 +204,7 @@ TLS 1.3 interop with host OpenSSL `s_server`/`s_client` passes.
    parser & PEM decoder; host-tested against OpenSSL.
 4. ✅ `virtio-net` (`#![forbid(unsafe_code)]`, multi-queue RX/TX on `virtio-pci`)
    and kernel `#l` (`devether`), with QEMU detach/rebind stress under traffic.
-5. `lib/net` core (pure `no_std`, host-tested): Ethernet, ARP, NDP/SLAAC,
+5. ✅ `lib/net` core (pure `no_std`, host-tested): Ethernet, ARP, NDP/SLAAC,
    IPv4 + IPv6 (with fragmentation/reassembly & longest-prefix routing),
    ICMPv4/ICMPv6, and UDPv4/UDPv6.
 6. `lib/net` modern TCP (RFC 9293): Window Scaling (RFC 7323), SACK
