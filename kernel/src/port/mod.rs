@@ -25,6 +25,7 @@ pub(crate) mod devsd;
 pub(crate) mod devsrv;
 pub(crate) mod devtls;
 pub(crate) mod devusb;
+pub(crate) mod display;
 pub(crate) mod dma;
 pub(crate) mod early;
 pub(crate) mod error;

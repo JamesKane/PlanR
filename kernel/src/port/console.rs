@@ -179,6 +179,7 @@ pub(crate) fn attach_screen(fb: Framebuffer) -> Option<Screen> {
         return None;
     }
     let va = mm::map_phys(fb.phys, bytes, MapKind::WriteCombining)?;
+    crate::port::display::register_gop(fb, va);
     let surface = fbtext::Surface {
         base: va as *mut u32,
         width,
@@ -221,7 +222,9 @@ impl Writer<'_> {
         if let Some(r) = o.ring.as_mut() {
             r.write(bytes);
         }
-        if let Some(screen) = o.screen.as_mut() {
+        if !SCREEN_SUSPENDED.load(Ordering::Acquire)
+            && let Some(screen) = o.screen.as_mut()
+        {
             screen.write(bytes);
         }
         if let Some(u) = o.uart.as_mut() {
@@ -243,11 +246,19 @@ impl Write for Writer<'_> {
 }
 
 static PANICKING: AtomicBool = AtomicBool::new(false);
+static SCREEN_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// Suspends text-mode `fbtext` output once `#i` takes ownership of the screen.
+#[allow(dead_code)]
+pub(crate) fn suspend_screen() {
+    SCREEN_SUSPENDED.store(true, Ordering::Release);
+}
 
 /// Enters panic mode: from now on, output takes the console even if the
 /// code that panicked holds it. Returns false if already panicking, so a
 /// nested panic can give up instead of recursing.
 pub(crate) fn begin_panic() -> bool {
+    SCREEN_SUSPENDED.store(false, Ordering::Release);
     !PANICKING.swap(true, Ordering::AcqRel)
 }
 

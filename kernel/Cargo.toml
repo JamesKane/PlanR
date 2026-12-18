@@ -24,6 +24,7 @@ frames = { path = "../lib/frames" }
 heap = { path = "../lib/heap" }
 ksyms = { path = "../lib/ksyms" }
 logring = { path = "../lib/logring" }
+memdraw = { path = "../lib/memdraw" }
 net = { path = "../lib/net" }
 ninep = { path = "../lib/9p" }
 regs = { path = "../lib/regs" }

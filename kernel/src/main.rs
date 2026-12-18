@@ -136,6 +136,7 @@ extern "C" fn boot_main(info: usize) -> ! {
     };
     devmgr::init(arch::NAME, cons_kind);
     drivers::virtio_blk::register();
+    drivers::virtio_gpu::register();
     drivers::virtio_net::register();
     drivers::virtio_rng::register();
     drivers::nvme::register();

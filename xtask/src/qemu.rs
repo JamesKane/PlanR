@@ -57,6 +57,10 @@ pub(crate) struct Machine {
     pub(crate) xhci: bool,
     /// Attach a `virtio-net-pci` NIC on a restricted QEMU user netdev.
     pub(crate) net: bool,
+    /// Attach a `virtio-gpu-pci` 2D display (1024x768).
+    pub(crate) gpu: bool,
+    /// Attach `virtio-keyboard-pci` and `virtio-tablet-pci` input devices.
+    pub(crate) input: bool,
 }
 
 /// Network attachment mode for QEMU.
@@ -136,6 +140,13 @@ fn command_with_net(
         c.args(["-device", "qemu-xhci,id=xhci0"]);
         c.args(["-device", "usb-kbd,bus=xhci0.0"]);
     }
+    if m.gpu {
+        c.args(["-device", "virtio-gpu-pci,id=gpu0,xres=1024,yres=768"]);
+    }
+    if m.input {
+        c.args(["-device", "virtio-keyboard-pci"]);
+        c.args(["-device", "virtio-tablet-pci"]);
+    }
     match net {
         NetMode::None => {}
         NetMode::User => {
@@ -187,6 +198,8 @@ pub(crate) fn run_interactive(arch: Arch, img: &Path, gui: bool) -> Result<(), S
         ahci: false,
         xhci: false,
         net: true,
+        gpu: gui,
+        input: gui,
     };
     let mut c = command(arch, &arch.profiles()[0], img, m)?;
     // mon:stdio multiplexes the monitor onto the console: Ctrl-A X quits.

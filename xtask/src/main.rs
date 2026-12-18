@@ -432,6 +432,8 @@ const FOUR_CPUS: qemu::Machine = qemu::Machine {
     ahci: false,
     xhci: false,
     net: false,
+    gpu: false,
+    input: false,
 };
 
 const FOUR_CPUS_STORAGE: qemu::Machine = qemu::Machine {
@@ -441,6 +443,8 @@ const FOUR_CPUS_STORAGE: qemu::Machine = qemu::Machine {
     ahci: true,
     xhci: true,
     net: true,
+    gpu: true,
+    input: false,
 };
 
 /// What the kernel prints when init, having run every test program,
@@ -549,6 +553,8 @@ const BOOT_TESTS: &[BootTest] = &[
             "rng: virtio-rng seeds CSPRNG and survives reset: ok",
             "net: virtio-net exchanges ARP and survives reset: ok",
             "ip: loopback TCPv4/TCPv6 and UDPv4/UDPv6 end-to-end: ok",
+            "display: active backend renders scanout: ok",
+            "gpu: virtio-gpu scanout and reset rebind: ok",
         ]),
         every_profile: true,
         only: None,
@@ -592,6 +598,8 @@ const BOOT_TESTS: &[BootTest] = &[
             ahci: false,
             xhci: false,
             net: false,
+            gpu: false,
+            input: false,
         },
         input: &[],
     },
@@ -668,6 +676,8 @@ const BOOT_TESTS: &[BootTest] = &[
             ahci: false,
             xhci: false,
             net: false,
+            gpu: false,
+            input: false,
         },
         input: &[],
     },
@@ -701,6 +711,8 @@ const BOOT_TESTS: &[BootTest] = &[
             ahci: false,
             xhci: false,
             net: false,
+            gpu: false,
+            input: false,
         },
         input: &[],
     },
@@ -933,6 +945,8 @@ fn run_tls_interop_test(built: &[Built], timeout: u64, failed: &mut Vec<String>)
                 ahci: false,
                 xhci: false,
                 net: true,
+                gpu: false,
+                input: false,
             };
             let mut vm = qemu::VmSession::spawn(arch, profile, "tls-interop", img, m, &net)?;
             vm.wait_for("init: starting /bin/rc", timeout)?;
@@ -1075,6 +1089,8 @@ fn run_net_two_vm_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) 
                 ahci: false,
                 xhci: false,
                 net: true,
+                gpu: false,
+                input: false,
             };
 
             let net_srv = qemu::NetMode::StreamServer {
