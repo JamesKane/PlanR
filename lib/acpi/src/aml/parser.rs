@@ -287,6 +287,33 @@ pub(crate) fn parse_data_object(r: &mut Reader<'_>, depth: usize) -> Result<Valu
     }
 }
 
+/// An operation region's offset or length: a literal, or the bytecode of an
+/// expression to evaluate on each access.
+enum RegionArg {
+    Lit(u64),
+    Expr(Vec<u8>),
+}
+
+impl RegionArg {
+    fn split(self) -> (u64, Option<Vec<u8>>) {
+        match self {
+            RegionArg::Lit(v) => (v, None),
+            RegionArg::Expr(b) => (0, Some(b)),
+        }
+    }
+}
+
+fn region_arg(r: &mut Reader<'_>, depth: usize) -> Result<RegionArg, AmlError> {
+    if matches!(r.peek(), Some(0x00 | 0x01 | 0xff | 0x0a | 0x0b | 0x0c | 0x0e)) {
+        return parse_int_or_skip(r, depth)
+            .map(RegionArg::Lit)
+            .ok_or(AmlError::UnexpectedEof);
+    }
+    let start = r.pos;
+    skip_term_arg(r, depth)?;
+    Ok(RegionArg::Expr(r.data[start..r.pos].to_vec()))
+}
+
 fn parse_int_or_skip(r: &mut Reader<'_>, depth: usize) -> Option<u64> {
     match r.peek()? {
         0x00 => {
@@ -326,14 +353,17 @@ fn parse_int_or_skip(r: &mut Reader<'_>, depth: usize) -> Option<u64> {
     }
 }
 
-fn parse_field_list(ctx: &mut AmlContext, scope: &str, region_path: &str, mut r: Reader<'_>, flags: u8) {
+/// The fields a `FieldList` declares, as `(path, entry)`.
+pub(crate) fn parse_field_list(
+    scope: &str,
+    region_path: &str,
+    mut r: Reader<'_>,
+    flags: u8,
+) -> Vec<(String, FieldEntry)> {
+    let mut out = Vec::new();
     let mut bit_offset = 0u32;
-    let access_width = match flags & 0x0f {
-        2 => 16u8,
-        3 => 32,
-        4 => 64,
-        _ => 8,
-    };
+    let mut access_width = access_bits(flags);
+    let update = (flags >> 5) & 0x03;
     while r.remaining() > 0 {
         let Ok(b) = r.u8() else { break };
         match b {
@@ -346,9 +376,11 @@ fn parse_field_list(ctx: &mut AmlContext, scope: &str, region_path: &str, mut r:
                 }
             }
             0x01 => {
-                // AccessField: AccessType AccessAttrib
-                if r.slice(2).is_err() {
-                    break;
+                // AccessField: AccessType AccessAttrib. The type sets the unit
+                // for the fields that follow.
+                match r.slice(2) {
+                    Ok(a) => access_width = access_bits(a[0]),
+                    Err(_) => break,
                 }
             }
             0x02 => {
@@ -372,19 +404,32 @@ fn parse_field_list(ctx: &mut AmlContext, scope: &str, region_path: &str, mut r:
                 let Ok(bit_len) = read_pkg_int(&mut r) else { break };
                 let seg_str = core::str::from_utf8(seg).unwrap_or("____");
                 let full = join_path(scope, seg_str);
-                ctx.insert(
+                out.push((
                     full,
-                    AmlObject::Field(FieldEntry {
+                    FieldEntry {
                         region: String::from(region_path),
                         bit_offset,
                         bit_len,
                         access_width,
-                    }),
-                );
+                        update,
+                    },
+                ));
                 bit_offset = bit_offset.saturating_add(bit_len);
             }
             _ => break,
         }
+    }
+    out
+}
+
+/// The access unit, in bits, of a `FieldFlags`/`AccessType` byte. `AnyAcc`,
+/// `ByteAcc` and `BufferAcc` use bytes.
+fn access_bits(flags: u8) -> u8 {
+    match flags & 0x0f {
+        2 => 16,
+        3 => 32,
+        4 => 64,
+        _ => 8,
     }
 }
 
@@ -452,7 +497,9 @@ pub(crate) fn load_term_list(ctx: &mut AmlContext, scope: &str, bytes: &[u8], de
                 let mut sr = Reader::new(body);
                 if let Ok(name) = sr.name_string() {
                     let next_scope = name.resolve_in(scope);
-                    let _ = load_term_list(ctx, &next_scope, &sr.data[sr.pos..], depth + 1);
+                    if let Err(e) = load_term_list(ctx, &next_scope, &sr.data[sr.pos..], depth + 1) {
+                        ctx.note_error(&next_scope, e);
+                    }
                 }
             }
             0x14 => {
@@ -498,10 +545,31 @@ pub(crate) fn load_term_list(ctx: &mut AmlContext, scope: &str, bytes: &[u8], de
                         if let Ok(name) = r.name_string()
                             && let Ok(space_byte) = r.u8()
                         {
-                            let offset = parse_int_or_skip(&mut r, depth + 1).unwrap_or(0);
-                            let length = parse_int_or_skip(&mut r, depth + 1).unwrap_or(0);
-                            let space = OpRegionSpace::from_byte(space_byte);
-                            ctx.insert(name.resolve_in(scope), AmlObject::OpRegion { space, offset, length });
+                            let path = name.resolve_in(scope);
+                            let offset = region_arg(&mut r, depth + 1);
+                            let length = region_arg(&mut r, depth + 1);
+                            match (offset, length) {
+                                (Ok(o), Ok(l)) => {
+                                    let (offset, offset_expr) = o.split();
+                                    let (length, length_expr) = l.split();
+                                    ctx.insert(
+                                        path,
+                                        AmlObject::OpRegion {
+                                            space: OpRegionSpace::from_byte(space_byte),
+                                            offset,
+                                            length,
+                                            offset_expr,
+                                            length_expr,
+                                        },
+                                    );
+                                }
+                                // Not stored: a region whose extent we cannot
+                                // read must fail on use, not read address 0.
+                                (Err(e), _) | (_, Err(e)) => {
+                                    ctx.note_error(&path, e);
+                                    break;
+                                }
+                            }
                         }
                     }
                     0x81 => {
@@ -512,7 +580,9 @@ pub(crate) fn load_term_list(ctx: &mut AmlContext, scope: &str, bytes: &[u8], de
                             && let Ok(flags) = fr.u8()
                         {
                             let rpath = region.resolve_in(scope);
-                            parse_field_list(ctx, scope, &rpath, Reader::new(&fr.data[fr.pos..]), flags);
+                            for (path, f) in parse_field_list(scope, &rpath, Reader::new(&fr.data[fr.pos..]), flags) {
+                                ctx.insert(path, AmlObject::Field(f));
+                            }
                         }
                     }
                     0x82 => {
@@ -522,7 +592,9 @@ pub(crate) fn load_term_list(ctx: &mut AmlContext, scope: &str, bytes: &[u8], de
                         if let Ok(name) = dr.name_string() {
                             let dev_path = name.resolve_in(scope);
                             ctx.insert(dev_path.clone(), AmlObject::Device);
-                            let _ = load_term_list(ctx, &dev_path, &dr.data[dr.pos..], depth + 1);
+                            if let Err(e) = load_term_list(ctx, &dev_path, &dr.data[dr.pos..], depth + 1) {
+                                ctx.note_error(&dev_path, e);
+                            }
                         }
                     }
                     0x83 => {
@@ -543,7 +615,9 @@ pub(crate) fn load_term_list(ctx: &mut AmlContext, scope: &str, bytes: &[u8], de
                                     pblk_len,
                                 },
                             );
-                            let _ = load_term_list(ctx, &path, &pr.data[pr.pos..], depth + 1);
+                            if let Err(e) = load_term_list(ctx, &path, &pr.data[pr.pos..], depth + 1) {
+                                ctx.note_error(&path, e);
+                            }
                         }
                     }
                     0x84 => {
@@ -562,7 +636,9 @@ pub(crate) fn load_term_list(ctx: &mut AmlContext, scope: &str, bytes: &[u8], de
                                     resource_order,
                                 },
                             );
-                            let _ = load_term_list(ctx, &path, &pr.data[pr.pos..], depth + 1);
+                            if let Err(e) = load_term_list(ctx, &path, &pr.data[pr.pos..], depth + 1) {
+                                ctx.note_error(&path, e);
+                            }
                         }
                     }
                     0x85 => {
@@ -572,7 +648,9 @@ pub(crate) fn load_term_list(ctx: &mut AmlContext, scope: &str, bytes: &[u8], de
                         if let Ok(name) = tr.name_string() {
                             let path = name.resolve_in(scope);
                             ctx.insert(path.clone(), AmlObject::ThermalZone);
-                            let _ = load_term_list(ctx, &path, &tr.data[tr.pos..], depth + 1);
+                            if let Err(e) = load_term_list(ctx, &path, &tr.data[tr.pos..], depth + 1) {
+                                ctx.note_error(&path, e);
+                            }
                         }
                     }
                     0x86 | 0x87 => {
@@ -589,7 +667,8 @@ pub(crate) fn load_term_list(ctx: &mut AmlContext, scope: &str, bytes: &[u8], de
                     _ => {
                         // Unknown extended opcode at top level: skip cleanly.
                         r.pos -= 2;
-                        if skip_term_arg(&mut r, depth + 1).is_err() {
+                        if let Err(e) = skip_term_arg(&mut r, depth + 1) {
+                            ctx.note_error(scope, e);
                             break;
                         }
                     }
@@ -605,7 +684,8 @@ pub(crate) fn load_term_list(ctx: &mut AmlContext, scope: &str, bytes: &[u8], de
             0xa3 => {} // NoopOp
             _ => {
                 r.pos -= 1;
-                if skip_term_arg(&mut r, depth + 1).is_err() {
+                if let Err(e) = skip_term_arg(&mut r, depth + 1) {
+                    ctx.note_error(scope, e);
                     break;
                 }
             }

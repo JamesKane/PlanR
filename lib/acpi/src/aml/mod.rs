@@ -9,12 +9,15 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 pub mod crs;
 mod eval;
 mod parser;
+#[cfg(test)]
+mod tests_exec;
 
 pub use crs::{CrsResource, parse_crs};
 
@@ -29,6 +32,17 @@ pub enum AmlError {
     StepLimit,
     NotFound,
     UnsupportedOpcode(u16),
+    /// An operation region the host cannot reach (PCC, EC, GPIO, ...), or
+    /// that the region's declaration made unusable.
+    RegionUnsupported,
+    /// An access beyond the end of its operation region or buffer.
+    OutOfRegion,
+    /// A region's offset or length could not be worked out.
+    BadRegion,
+    /// `Stall`/`Sleep` asked for more time than one evaluation may spend.
+    Timeout,
+    /// A method returned a value of the wrong kind (`_OSC` without a buffer).
+    BadReturn,
 }
 
 impl fmt::Display for AmlError {
@@ -42,6 +56,11 @@ impl fmt::Display for AmlError {
             AmlError::StepLimit => f.write_str("AML evaluation step limit exceeded"),
             AmlError::NotFound => f.write_str("AML object not found"),
             AmlError::UnsupportedOpcode(op) => write!(f, "unsupported AML opcode {op:#x}"),
+            AmlError::RegionUnsupported => f.write_str("AML operation region not reachable"),
+            AmlError::OutOfRegion => f.write_str("AML access beyond its region or buffer"),
+            AmlError::BadRegion => f.write_str("AML operation region has no usable offset or length"),
+            AmlError::Timeout => f.write_str("AML evaluation spent its time budget in Stall/Sleep"),
+            AmlError::BadReturn => f.write_str("AML method returned the wrong kind of value"),
         }
     }
 }
@@ -139,7 +158,25 @@ pub struct FieldEntry {
     pub region: String,
     pub bit_offset: u32,
     pub bit_len: u32,
+    /// Access unit in bits: 8, 16, 32 or 64.
     pub access_width: u8,
+    /// `UpdateRule`: 0 preserve, 1 write as ones, 2 write as zeros.
+    pub update: u8,
+}
+
+/// Where a buffer field's bytes live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufSrc {
+    Named(String),
+    Local(usize),
+    Arg(usize),
+}
+
+/// Functions the interpreter provides itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    /// `\_OSI(string)`.
+    Osi,
 }
 
 /// Entry stored in the AML namespace.
@@ -164,30 +201,91 @@ pub enum AmlObject {
     },
     ThermalZone,
     Mutex,
+    /// `offset_expr` / `length_expr` hold the bytecode of a declaration whose
+    /// offset or length is not a literal; they are evaluated on each access,
+    /// since what they name may be defined later in the table.
     OpRegion {
         space: OpRegionSpace,
         offset: u64,
         length: u64,
+        offset_expr: Option<Vec<u8>>,
+        length_expr: Option<Vec<u8>>,
     },
     Field(FieldEntry),
+    /// `CreateBitField`/`CreateByteField`/.../`CreateField`: a window onto
+    /// the bytes of a buffer.
+    BufferField {
+        src: BufSrc,
+        bit_offset: u64,
+        bit_len: u64,
+    },
+    Builtin(Builtin),
     Alias(String),
 }
 
-/// Platform callbacks for Operation Region access (MMIO, I/O, PCI config, PCC).
-pub trait AmlHost {
-    fn read_region(&mut self, space: OpRegionSpace, offset: u64, width_bits: u8) -> u64;
-    fn write_region(&mut self, space: OpRegionSpace, offset: u64, width_bits: u8, value: u64);
+/// A PCI function in a given segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciLoc {
+    pub seg: u16,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
 }
 
-/// Default no-op host (returns 0 for region reads) for static table queries.
+/// Platform callbacks: Operation Region access (MMIO, I/O, PCI config) and
+/// time. A space the platform cannot reach is `Err(RegionUnsupported)`,
+/// never a made-up value.
+pub trait AmlHost {
+    /// Reads `width_bits` (8/16/32/64) at absolute `addr` in `space`
+    /// (`SystemMemory`, `SystemIo`, `Pcc`, ...; not `PciConfig`).
+    fn read_region(&mut self, space: OpRegionSpace, addr: u64, width_bits: u8) -> Result<u64, AmlError>;
+    fn write_region(&mut self, space: OpRegionSpace, addr: u64, width_bits: u8, value: u64) -> Result<(), AmlError>;
+    /// Reads `width_bits` at byte `offset` of `loc`'s configuration space.
+    fn read_pci(&mut self, loc: PciLoc, offset: u16, width_bits: u8) -> Result<u64, AmlError>;
+    fn write_pci(&mut self, loc: PciLoc, offset: u16, width_bits: u8, value: u64) -> Result<(), AmlError>;
+    /// Whether `space` is one the host serves, so `_REG(space, 1)` is true.
+    fn handles(&self, space: OpRegionSpace) -> bool;
+    /// `Stall`: busy-waits `us` microseconds.
+    fn stall_us(&mut self, us: u64);
+    /// `Sleep`: waits `ms` milliseconds.
+    fn sleep_ms(&mut self, ms: u64);
+    /// `Timer`: a monotonic count of 100 ns units.
+    fn timer_100ns(&mut self) -> u64;
+}
+
+/// A host with no hardware, for tests and static table queries. Memory and
+/// I/O read as zero and writes vanish. Time is virtual: `Stall` and `Sleep`
+/// advance it, so timeout loops finish.
 #[derive(Debug, Default)]
-pub struct NullHost;
+pub struct NullHost {
+    now_100ns: u64,
+}
 
 impl AmlHost for NullHost {
-    fn read_region(&mut self, _space: OpRegionSpace, _offset: u64, _width_bits: u8) -> u64 {
-        0
+    fn read_region(&mut self, _space: OpRegionSpace, _addr: u64, _width_bits: u8) -> Result<u64, AmlError> {
+        Ok(0)
     }
-    fn write_region(&mut self, _space: OpRegionSpace, _offset: u64, _width_bits: u8, _value: u64) {}
+    fn write_region(&mut self, _space: OpRegionSpace, _addr: u64, _width: u8, _value: u64) -> Result<(), AmlError> {
+        Ok(())
+    }
+    fn read_pci(&mut self, _loc: PciLoc, _offset: u16, _width_bits: u8) -> Result<u64, AmlError> {
+        Ok(0)
+    }
+    fn write_pci(&mut self, _loc: PciLoc, _offset: u16, _width: u8, _value: u64) -> Result<(), AmlError> {
+        Ok(())
+    }
+    fn handles(&self, _space: OpRegionSpace) -> bool {
+        true
+    }
+    fn stall_us(&mut self, us: u64) {
+        self.now_100ns = self.now_100ns.saturating_add(us.saturating_mul(10));
+    }
+    fn sleep_ms(&mut self, ms: u64) {
+        self.now_100ns = self.now_100ns.saturating_add(ms.saturating_mul(10_000));
+    }
+    fn timer_100ns(&mut self) -> u64 {
+        self.now_100ns
+    }
 }
 
 /// One PCI interrupt routing entry from `_PRT`.
@@ -222,12 +320,108 @@ impl AcpiDevice {
     }
 }
 
+/// `_OSC` UUID 0811B06E-4A27-44F9-8D60-3CBBC22E7B48 (platform-wide), as the
+/// buffer firmware compares against.
+const OSC_PLATFORM: [u8; 16] = [
+    0x6e, 0xb0, 0x11, 0x08, 0x27, 0x4a, 0xf9, 0x44, 0x8d, 0x60, 0x3c, 0xbb, 0xc2, 0x2e, 0x7b, 0x48,
+];
+/// `_OSC` UUID 33DB4D5B-1FF7-401C-9657-7441C03DD766 (PCI host bridge).
+const OSC_PCI: [u8; 16] = [
+    0x5b, 0x4d, 0xdb, 0x33, 0xf7, 0x1f, 0x1c, 0x40, 0x96, 0x57, 0x74, 0x41, 0xc0, 0x3d, 0xd7, 0x66,
+];
+/// PCI `_OSC` Support field: bit 0 extended config space, bit 3 segment groups.
+const OSC_PCI_SUPPORT: u32 = 0x9;
+
+/// What the OS tells firmware at start-up.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InitOptions {
+    /// The argument to `\_PIC` (0 PIC, 1 APIC, 2 SAPIC), or `None` where the
+    /// platform has no such notion (arm64).
+    pub pic_mode: Option<u64>,
+}
+
+/// What [`AmlContext::init_namespace`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InitReport {
+    /// `\_PIC` ran.
+    pub pic: bool,
+    /// Scopes `_REG` was called in.
+    pub reg: usize,
+    /// `_INI` methods that ran.
+    pub ini: usize,
+    /// Each `_OSC` that answered: its parent and the reply's status DWORD
+    /// (bit 1 failure, 2 unrecognised UUID, 3 unrecognised revision,
+    /// 4 capabilities masked).
+    pub osc: Vec<(String, u32)>,
+}
+
+fn space_byte(s: OpRegionSpace) -> u8 {
+    match s {
+        OpRegionSpace::SystemMemory => 0,
+        OpRegionSpace::SystemIo => 1,
+        OpRegionSpace::PciConfig => 2,
+        OpRegionSpace::EmbeddedControl => 3,
+        OpRegionSpace::Smbus => 4,
+        OpRegionSpace::SystemCmos => 5,
+        OpRegionSpace::PciBarTarget => 6,
+        OpRegionSpace::Ipmi => 7,
+        OpRegionSpace::GeneralPurposeIo => 8,
+        OpRegionSpace::GenericSerialBus => 9,
+        OpRegionSpace::Pcc => 0x0a,
+        OpRegionSpace::Oem(b) => b,
+    }
+}
+
+/// The scope a name lives in: `\_SB_.PCI0.FOO` -> `\_SB_.PCI0`; `\FOO` -> `\`.
+pub(crate) fn parent_path(path: &str) -> &str {
+    match path.rfind('.') {
+        Some(i) => &path[..i],
+        None => "\\",
+    }
+}
+
 /// ACPI AML namespace and evaluator.
 #[derive(Debug, Default)]
 pub struct AmlContext {
     ns: BTreeMap<String, AmlObject>,
     unresolved: Vec<String>,
+    errors: Vec<(String, AmlError)>,
 }
+
+/// What the interpreter tells firmware about the OS (`\_OS_`).
+const OS_NAME: &str = "Microsoft Windows NT";
+
+/// The strings `_OSI` answers true to: what Windows-tested firmware looks
+/// for, and the optional-feature names. Not "Linux" or "Plan 9": no firmware
+/// is tested against them.
+const OSI_SUPPORTED: &[&str] = &[
+    "Windows 2001",
+    "Windows 2001 SP1",
+    "Windows 2001 SP2",
+    "Windows 2001.1",
+    "Windows 2006",
+    "Windows 2006 SP1",
+    "Windows 2006 SP2",
+    "Windows 2006.1",
+    "Windows 2009",
+    "Windows 2012",
+    "Windows 2013",
+    "Windows 2015",
+    "Windows 2016",
+    "Windows 2017",
+    "Windows 2017.2",
+    "Windows 2018",
+    "Windows 2018.2",
+    "Windows 2019",
+    "Windows 2020",
+    "Windows 2021",
+    "Windows 2022",
+    "Module Device",
+    "Processor Device",
+    "3.0 _SCP Extensions",
+    "Processor Aggregator Device",
+    "Extended Address Space Descriptor",
+];
 
 impl AmlContext {
     #[must_use]
@@ -235,11 +429,36 @@ impl AmlContext {
         let mut ctx = Self {
             ns: BTreeMap::new(),
             unresolved: Vec::new(),
+            errors: Vec::new(),
         };
-        // Pre-populate standard OS identity hooks (`_OSI` -> true for modern OS).
         ctx.ns
             .insert(String::from("\\_REV"), AmlObject::Value(Value::Integer(2)));
+        ctx.ns.insert(
+            String::from("\\_OS_"),
+            AmlObject::Value(Value::String(String::from(OS_NAME))),
+        );
+        ctx.ns.insert(String::from("\\_OSI"), AmlObject::Builtin(Builtin::Osi));
         ctx
+    }
+
+    /// Whether `_OSI(name)` is true.
+    #[must_use]
+    pub fn osi_supported(name: &str) -> bool {
+        OSI_SUPPORTED.contains(&name)
+    }
+
+    pub(crate) fn note_error(&mut self, path: &str, e: AmlError) {
+        if !self.errors.iter().any(|(p, x)| p == path && *x == e) {
+            self.errors.push((String::from(path), e));
+        }
+    }
+
+    /// Everything that went wrong loading or evaluating, with where: a table
+    /// that stopped parsing, a method that failed. A namespace with
+    /// entries here may be missing devices.
+    #[must_use]
+    pub fn errors(&self) -> &[(String, AmlError)] {
+        &self.errors
     }
 
     pub(crate) fn insert(&mut self, path: String, obj: AmlObject) {
@@ -292,12 +511,20 @@ impl AmlContext {
         if len < 36 || len > table_bytes.len() {
             return Err(AmlError::BadTable);
         }
-        parser::load_term_list(self, "\\", &table_bytes[36..len], 0)
+        let r = parser::load_term_list(self, "\\", &table_bytes[36..len], 0);
+        if let Err(e) = r {
+            self.note_error(&format!("{} table", String::from_utf8_lossy(sig)), e);
+        }
+        r
     }
 
     /// Loads raw AML bytecode (without the 36-byte SDT header).
     pub fn load_aml(&mut self, aml_bytes: &[u8]) -> Result<(), AmlError> {
-        parser::load_term_list(self, "\\", aml_bytes, 0)
+        let r = parser::load_term_list(self, "\\", aml_bytes, 0);
+        if let Err(e) = r {
+            self.note_error("aml", e);
+        }
+        r
     }
 
     pub(crate) fn lookup_path(&self, scope: &str, name: &parser::RawName) -> Option<String> {
@@ -402,39 +629,36 @@ impl AmlContext {
 
         let mut out = Vec::with_capacity(dev_paths.len());
         for path in dev_paths {
-            let hid = self
-                .eval(&format!("{path}._HID"), &[], host)
-                .ok()
-                .and_then(|v| v.as_hid());
+            let hid = self.eval_opt(&format!("{path}._HID"), host).and_then(|v| v.as_hid());
             let mut cid = Vec::new();
-            if let Ok(v) = self.eval(&format!("{path}._CID"), &[], host) {
-                match v {
-                    Value::Package(items) => {
-                        for item in items {
-                            if let Some(h) = item.as_hid() {
-                                cid.push(h);
-                            }
-                        }
-                    }
-                    other => {
-                        if let Some(h) = other.as_hid() {
+            match self.eval_opt(&format!("{path}._CID"), host) {
+                Some(Value::Package(items)) => {
+                    for item in items {
+                        if let Some(h) = item.as_hid() {
                             cid.push(h);
                         }
                     }
                 }
+                Some(other) => {
+                    if let Some(h) = other.as_hid() {
+                        cid.push(h);
+                    }
+                }
+                None => {}
             }
-            let uid = self.eval(&format!("{path}._UID"), &[], host).ok().map(|v| match v {
+            let uid = self.eval_opt(&format!("{path}._UID"), host).map(|v| match v {
                 Value::String(s) => s,
                 other => format!("{}", other.as_int()),
             });
-            let adr = self.eval(&format!("{path}._ADR"), &[], host).ok().map(|v| v.as_int());
+            let adr = self.eval_opt(&format!("{path}._ADR"), host).map(|v| v.as_int());
+            // No `_STA` means present and working; one that fails is noted
+            // and treated the same, so a bug here cannot hide a device.
             #[allow(clippy::cast_possible_truncation)]
             let sta = self
-                .eval(&format!("{path}._STA"), &[], host)
-                .ok()
+                .eval_opt(&format!("{path}._STA"), host)
                 .map_or(0x0f, |v| v.as_int() as u32);
-            let crs = match self.eval(&format!("{path}._CRS"), &[], host) {
-                Ok(Value::Buffer(buf)) => parse_crs(&buf),
+            let crs = match self.eval_opt(&format!("{path}._CRS"), host) {
+                Some(Value::Buffer(buf)) => parse_crs(&buf),
                 _ => Vec::new(),
             };
             let deps = self.eval_name_list(&format!("{path}._DEP"), host);
@@ -453,6 +677,164 @@ impl AmlContext {
             });
         }
         out
+    }
+
+    /// Evaluates `path`; `None` if it does not exist. Any other failure is
+    /// recorded in [`errors`](Self::errors) and also gives `None`.
+    fn eval_opt(&mut self, path: &str, host: &mut dyn AmlHost) -> Option<Value> {
+        match self.eval(path, &[], host) {
+            Ok(v) => Some(v),
+            Err(AmlError::NotFound) => None,
+            Err(e) => {
+                self.note_error(path, e);
+                None
+            }
+        }
+    }
+
+    /// Calls `\_OSC`-style method `path._OSC` (ACPI 6.5 §6.2.11): `uuid` in
+    /// its buffer byte order, `dwords` the capability buffer (the first is
+    /// the status/query DWORD). Returns the DWORDs the firmware answered
+    /// with.
+    pub fn osc(
+        &mut self,
+        path: &str,
+        uuid: [u8; 16],
+        revision: u64,
+        dwords: &[u32],
+        host: &mut dyn AmlHost,
+    ) -> Result<Vec<u32>, AmlError> {
+        let mut buf = Vec::with_capacity(dwords.len() * 4);
+        for d in dwords {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        let args = [
+            Value::Buffer(uuid.to_vec()),
+            Value::Integer(revision),
+            Value::Integer(dwords.len() as u64),
+            Value::Buffer(buf),
+        ];
+        match self.eval(&format!("{path}._OSC"), &args, host)? {
+            Value::Buffer(b) => Ok(b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()),
+            _ => Err(AmlError::BadReturn),
+        }
+    }
+
+    /// Does what an OS does once the tables are loaded and before it uses
+    /// any device (ACPI 6.5 §6.5, §6.3.7): `_PIC`, `_OSC` negotiation,
+    /// `_REG(space, 1)` for the spaces the host serves, then `_INI` through
+    /// the tree. Failures are recorded in [`errors`](Self::errors).
+    pub fn init_namespace(&mut self, opts: &InitOptions, host: &mut dyn AmlHost) -> InitReport {
+        let mut rep = InitReport::default();
+
+        if let Some(mode) = opts.pic_mode
+            && self.is_method("\\_PIC")
+        {
+            match self.eval("\\_PIC", &[Value::Integer(mode)], host) {
+                Ok(_) => rep.pic = true,
+                Err(e) => self.note_error("\\_PIC", e),
+            }
+        }
+
+        // Operating-system capabilities: claim none beyond the ones we run.
+        let mut bridges = Vec::new();
+        for path in self.device_paths() {
+            let mut ids: Vec<String> = Vec::new();
+            ids.extend(self.eval_opt(&format!("{path}._HID"), host).and_then(|v| v.as_hid()));
+            if let Some(Value::Package(items)) = self.eval_opt(&format!("{path}._CID"), host) {
+                ids.extend(items.iter().filter_map(Value::as_hid));
+            }
+            if ids.iter().any(|h| h == "PNP0A08" || h == "PNP0A03") {
+                bridges.push(path);
+            }
+        }
+        let mut oscs = vec![(String::from("\\_SB_"), OSC_PLATFORM, 1u64, vec![0u32, 0])];
+        for b in bridges {
+            // Support: extended config space, PCI segment groups. Control: none.
+            oscs.push((b, OSC_PCI, 1, vec![0, OSC_PCI_SUPPORT, 0]));
+        }
+        for (path, uuid, rev, dwords) in oscs {
+            if !self.is_method(&format!("{path}._OSC")) {
+                continue;
+            }
+            match self.osc(&path, uuid, rev, &dwords, host) {
+                Ok(reply) => rep.osc.push((path, reply.first().copied().unwrap_or(0))),
+                Err(e) => self.note_error(&format!("{path}._OSC"), e),
+            }
+        }
+
+        // `_REG`: the spaces every OS serves without being asked.
+        let mut regs: Vec<(String, u8)> = Vec::new();
+        for (path, obj) in &self.ns {
+            if let AmlObject::OpRegion { space, .. } = obj
+                && matches!(
+                    space,
+                    OpRegionSpace::SystemMemory | OpRegionSpace::SystemIo | OpRegionSpace::PciConfig
+                )
+                && host.handles(*space)
+            {
+                let key = (String::from(parent_path(path)), space_byte(*space));
+                if !regs.contains(&key) {
+                    regs.push(key);
+                }
+            }
+        }
+        for (scope, space) in regs {
+            let m = if scope == "\\" {
+                String::from("\\_REG")
+            } else {
+                format!("{scope}._REG")
+            };
+            if self.is_method(&m) {
+                match self.eval(&m, &[Value::Integer(u64::from(space)), Value::Integer(1)], host) {
+                    Ok(_) => rep.reg += 1,
+                    Err(e) => self.note_error(&m, e),
+                }
+            }
+        }
+
+        // `_INI`: `\_SB_` first, then each present device, parents before
+        // children. A device that is neither present nor functioning hides
+        // its subtree.
+        if self.is_method("\\_SB_._INI") {
+            match self.eval("\\_SB_._INI", &[], host) {
+                Ok(_) => rep.ini += 1,
+                Err(e) => self.note_error("\\_SB_._INI", e),
+            }
+        }
+        let mut hidden: Vec<String> = Vec::new();
+        for path in self.device_paths() {
+            if hidden.iter().any(|h| path.starts_with(&format!("{h}."))) {
+                continue;
+            }
+            let sta = self
+                .eval_opt(&format!("{path}._STA"), host)
+                .map_or(0x0f, |v| v.as_int());
+            if sta & 0x09 == 0 {
+                hidden.push(path);
+                continue;
+            }
+            let ini = format!("{path}._INI");
+            if self.is_method(&ini) {
+                match self.eval(&ini, &[], host) {
+                    Ok(_) => rep.ini += 1,
+                    Err(e) => self.note_error(&ini, e),
+                }
+            }
+        }
+        rep
+    }
+
+    fn is_method(&self, path: &str) -> bool {
+        matches!(self.ns.get(path), Some(AmlObject::Method { .. }))
+    }
+
+    fn device_paths(&self) -> Vec<String> {
+        self.ns
+            .iter()
+            .filter(|(_, v)| matches!(v, AmlObject::Device))
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 
     fn eval_name_list(&mut self, path: &str, host: &mut dyn AmlHost) -> Vec<String> {
@@ -490,7 +872,7 @@ mod tests {
         let mut q35 = AmlContext::new();
         q35.load_table(&std::fs::read(corpus.join("qemu-q35/DSDT.dat")).unwrap())
             .expect("q35 DSDT");
-        let mut host = NullHost;
+        let mut host = NullHost::default();
         assert!(q35.s5_sleep_types(&mut host).is_some(), "q35 must define \\_S5");
         let q35_devs = q35.devices(&mut host);
         assert!(
@@ -571,15 +953,36 @@ mod tests {
             last_write: Option<(OpRegionSpace, u64, u8, u64)>,
         }
         impl AmlHost for RecordingHost {
-            fn read_region(&mut self, space: OpRegionSpace, offset: u64, _width: u8) -> u64 {
-                if space == OpRegionSpace::Pcc && offset == 0x04 {
+            fn read_region(&mut self, space: OpRegionSpace, offset: u64, _width: u8) -> Result<u64, AmlError> {
+                Ok(if space == OpRegionSpace::Pcc && offset == 0x04 {
                     0x2a
                 } else {
                     0
-                }
+                })
             }
-            fn write_region(&mut self, space: OpRegionSpace, offset: u64, width: u8, value: u64) {
+            fn write_region(
+                &mut self,
+                space: OpRegionSpace,
+                offset: u64,
+                width: u8,
+                value: u64,
+            ) -> Result<(), AmlError> {
                 self.last_write = Some((space, offset, width, value));
+                Ok(())
+            }
+            fn read_pci(&mut self, _: PciLoc, _: u16, _: u8) -> Result<u64, AmlError> {
+                Err(AmlError::RegionUnsupported)
+            }
+            fn write_pci(&mut self, _: PciLoc, _: u16, _: u8, _: u64) -> Result<(), AmlError> {
+                Err(AmlError::RegionUnsupported)
+            }
+            fn handles(&self, _: OpRegionSpace) -> bool {
+                true
+            }
+            fn stall_us(&mut self, _: u64) {}
+            fn sleep_ms(&mut self, _: u64) {}
+            fn timer_100ns(&mut self) -> u64 {
+                0
             }
         }
 
@@ -614,7 +1017,7 @@ mod tests {
             let b = (rng & 0xff) as u8;
             b
         };
-        let mut host = NullHost;
+        let mut host = NullHost::default();
         for _ in 0..2000 {
             let len = usize::from(next_u8() & 0x7f);
             let mut bytes = Vec::with_capacity(len);

@@ -6,14 +6,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use acpi::aml::{AmlContext, CrsResource, NullHost};
+use acpi::aml::{AmlContext, AmlError, AmlHost, CrsResource, InitOptions, OpRegionSpace, PciLoc};
 use acpi::{Acpi, CacheKind, Error, Gas, Iort, IortKind, PhysMem, Pptt, PpttNode, Signature, SpcrIrq};
 use bootinfo::phys_to_virt;
 use devtree::{BusIdent, Resource};
 
 use crate::port::lock::SpinLock;
 use crate::port::mm::{self, MapKind};
-use crate::port::{console, devmgr};
+use crate::port::pci::{self, PciAddr};
+use crate::port::{clock, console, devmgr};
 use crate::println;
 
 /// Physical memory as the kernel sees it: the direct map for RAM, and
@@ -127,6 +128,162 @@ pub(crate) fn reset_info() -> Option<(Gas, u8)> {
     *RESET_INFO.lock()
 }
 
+/// What AML's operation regions and timing reach on this machine:
+/// physical memory outside RAM, I/O ports (x86), PCI config space through
+/// ECAM, and the clock. Anything else (PCC, embedded controller, GPIO, ...)
+/// is `RegionUnsupported`, so a method that needs it fails visibly.
+struct KernelHost {
+    /// Device mappings made so far, by physical page.
+    pages: BTreeMap<u64, u64>,
+}
+
+impl KernelHost {
+    const fn new() -> Self {
+        Self { pages: BTreeMap::new() }
+    }
+
+    /// The virtual address for an aligned access of `bytes` at `addr`. RAM
+    /// is refused: firmware has no business poking it, and a wrong address
+    /// there would corrupt the kernel.
+    fn mmio(&mut self, addr: u64, bytes: u64) -> Result<u64, AmlError> {
+        if !addr.is_multiple_of(bytes) {
+            return Err(AmlError::BadRegion);
+        }
+        if mm::overlaps_usable(addr, bytes) {
+            return Err(AmlError::RegionUnsupported);
+        }
+        let page = addr & !0xfff;
+        let va = if let Some(&va) = self.pages.get(&page) {
+            va
+        } else {
+            let va = mm::map_phys(page, 0x1000, MapKind::Device).ok_or(AmlError::RegionUnsupported)?;
+            self.pages.insert(page, va);
+            va
+        };
+        Ok(va + (addr - page))
+    }
+
+    fn loc(loc: PciLoc) -> PciAddr {
+        PciAddr {
+            seg: loc.seg,
+            bus: loc.bus,
+            dev: loc.dev,
+            func: loc.func,
+        }
+    }
+}
+
+impl AmlHost for KernelHost {
+    fn read_region(&mut self, space: OpRegionSpace, addr: u64, bits: u8) -> Result<u64, AmlError> {
+        match space {
+            OpRegionSpace::SystemMemory => {
+                let va = self.mmio(addr, u64::from(bits / 8))?;
+                // SAFETY: `va` is an aligned, mapped device address outside RAM.
+                unsafe {
+                    Ok(match bits {
+                        8 => u64::from((va as *const u8).read_volatile()),
+                        16 => u64::from((va as *const u16).read_volatile()),
+                        32 => u64::from((va as *const u32).read_volatile()),
+                        _ => (va as *const u64).read_volatile(),
+                    })
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            OpRegionSpace::SystemIo => {
+                let port = u16::try_from(addr).map_err(|_| AmlError::OutOfRegion)?;
+                match bits {
+                    8 => Ok(u64::from(crate::arch::inb(port))),
+                    16 => Ok(u64::from(crate::arch::inw(port))),
+                    32 => Ok(u64::from(crate::arch::inl(port))),
+                    _ => Err(AmlError::RegionUnsupported),
+                }
+            }
+            _ => Err(AmlError::RegionUnsupported),
+        }
+    }
+
+    // The access width cuts the value on purpose.
+    #[allow(clippy::cast_possible_truncation)]
+    fn write_region(&mut self, space: OpRegionSpace, addr: u64, bits: u8, value: u64) -> Result<(), AmlError> {
+        match space {
+            OpRegionSpace::SystemMemory => {
+                let va = self.mmio(addr, u64::from(bits / 8))?;
+                // SAFETY: `va` is an aligned, mapped device address outside RAM.
+                unsafe {
+                    match bits {
+                        8 => (va as *mut u8).write_volatile(value as u8),
+                        16 => (va as *mut u16).write_volatile(value as u16),
+                        32 => (va as *mut u32).write_volatile(value as u32),
+                        _ => (va as *mut u64).write_volatile(value),
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(target_arch = "x86_64")]
+            OpRegionSpace::SystemIo => {
+                let port = u16::try_from(addr).map_err(|_| AmlError::OutOfRegion)?;
+                match bits {
+                    8 => crate::arch::outb(port, value as u8),
+                    16 => crate::arch::outw(port, value as u16),
+                    32 => crate::arch::outl(port, value as u32),
+                    _ => return Err(AmlError::RegionUnsupported),
+                }
+                Ok(())
+            }
+            _ => Err(AmlError::RegionUnsupported),
+        }
+    }
+
+    fn read_pci(&mut self, loc: PciLoc, offset: u16, bits: u8) -> Result<u64, AmlError> {
+        let a = Self::loc(loc);
+        if !pci::reachable(a) {
+            return Err(AmlError::RegionUnsupported);
+        }
+        match bits {
+            8 => Ok(u64::from(pci::read8(a, offset))),
+            16 => Ok(u64::from(pci::read16(a, offset))),
+            32 => Ok(u64::from(pci::read32(a, offset))),
+            _ => Ok(u64::from(pci::read32(a, offset)) | u64::from(pci::read32(a, offset + 4)) << 32),
+        }
+    }
+
+    // The access width cuts the value on purpose.
+    #[allow(clippy::cast_possible_truncation)]
+    fn write_pci(&mut self, loc: PciLoc, offset: u16, bits: u8, value: u64) -> Result<(), AmlError> {
+        let a = Self::loc(loc);
+        if !pci::reachable(a) {
+            return Err(AmlError::RegionUnsupported);
+        }
+        match bits {
+            8 => pci::write8(a, offset, value as u8),
+            16 => pci::write16(a, offset, value as u16),
+            32 => pci::write32(a, offset, value as u32),
+            _ => {
+                pci::write32(a, offset, value as u32);
+                pci::write32(a, offset + 4, (value >> 32) as u32);
+            }
+        }
+        Ok(())
+    }
+
+    fn handles(&self, space: OpRegionSpace) -> bool {
+        matches!(space, OpRegionSpace::SystemMemory | OpRegionSpace::PciConfig)
+            || (space == OpRegionSpace::SystemIo && cfg!(target_arch = "x86_64"))
+    }
+
+    fn stall_us(&mut self, us: u64) {
+        clock::spin_until(|| false, us * 1_000);
+    }
+
+    fn sleep_ms(&mut self, ms: u64) {
+        clock::spin_until(|| false, ms * 1_000_000);
+    }
+
+    fn timer_100ns(&mut self) -> u64 {
+        clock::now_ns() / 100
+    }
+}
+
 /// Loads DSDT + SSDTs into [`AmlContext`], records `\_S5` for power-off, and
 /// populates [`devmgr`] with present ACPI platform devices (`_HID`/`_CRS`).
 pub(crate) fn init_bus(sys: Option<&System>) {
@@ -138,6 +295,7 @@ pub(crate) fn init_bus(sys: Option<&System>) {
     {
         *RESET_INFO.lock() = Some(reset);
     }
+    pci::init_windows(sys);
     let mut ctx = AmlContext::new();
     if let Some(fadt) = sys.tables.fadt()
         && let Some(dsdt_phys) = fadt.dsdt()
@@ -147,6 +305,8 @@ pub(crate) fn init_bus(sys: Option<&System>) {
         if (36..=DUMP_MAX).contains(&len)
             && let Some(bytes) = MEM.read(dsdt_phys, len)
         {
+            // A table that does not load leaves the rest of the namespace
+            // usable; the failure is in `ctx.errors()`, reported below.
             let _ = ctx.load_table(bytes);
         }
     }
@@ -156,7 +316,15 @@ pub(crate) fn init_bus(sys: Option<&System>) {
         }
     }
 
-    let mut host = NullHost;
+    let mut host = KernelHost::new();
+    let init = ctx.init_namespace(
+        &InitOptions {
+            // x86 firmware asks which interrupt model is in use: the APIC.
+            pic_mode: cfg!(target_arch = "x86_64").then_some(1),
+        },
+        &mut host,
+    );
+    report_init(&init);
     if let Some((slp_typa, slp_typb)) = ctx.s5_sleep_types(&mut host) {
         let (cnt_a, cnt_b) = sys.tables.fadt().map_or((None, None), |f| (f.pm1a_cnt(), f.pm1b_cnt()));
         *S5_INFO.lock() = Some(S5Info {
@@ -173,16 +341,66 @@ pub(crate) fn init_bus(sys: Option<&System>) {
         .flatten()
         .map(|(ns, base)| (norm_acpi_path(&ns), base));
 
+    let (added, absent) = register_devices(ctx.devices(&mut host), dbg2.as_ref());
+    *AML_DEVICES.lock() = added;
+    println!(
+        "acpi: AML loaded ({} objects, {added} platform device(s), {absent} absent by _STA, S5 {})",
+        ctx.len(),
+        if S5_INFO.lock().is_some() { "ready" } else { "none" }
+    );
+    report_errors(&ctx);
+}
+
+/// Prints what `init_namespace` did.
+fn report_init(init: &acpi::aml::InitReport) {
+    let osc = if init.osc.is_empty() {
+        String::from("n/a")
+    } else {
+        init.osc
+            .iter()
+            .map(|(p, st)| format!("{p}={st:#x}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    println!(
+        "acpi: init: _PIC {}, _OSC {osc}, _REG in {} scope(s), _INI on {} device(s)",
+        if init.pic { "ran" } else { "n/a" },
+        init.reg,
+        init.ini
+    );
+}
+
+/// Says what the interpreter could not do, instead of dropping it: a
+/// method that failed may have hidden a device or left one half set up.
+fn report_errors(ctx: &AmlContext) {
+    let errors = ctx.errors();
+    if errors.is_empty() {
+        return;
+    }
+    println!("acpi: AML: {} method/table error(s):", errors.len());
+    for (path, e) in errors.iter().take(12) {
+        println!("acpi:   {path}: {e}");
+    }
+    if errors.len() > 12 {
+        println!("acpi:   ... and {} more", errors.len() - 12);
+    }
+}
+
+/// Adds each present device that has a `_HID` to [`devmgr`]; returns how many
+/// were added and how many `_STA` said are absent.
+fn register_devices(devices: Vec<acpi::aml::AcpiDevice>, dbg2: Option<&(String, u64)>) -> (usize, usize) {
     let root = devmgr::root_id();
     let mut added = 0usize;
-    for dev in ctx.devices(&mut host) {
+    let mut absent = 0usize;
+    for dev in devices {
         if !dev.is_present() {
+            absent += 1;
             continue;
         }
         if console::input_irq().is_none()
-            && let Some((ref want_ns, want_base)) = dbg2
+            && let Some((want_ns, want_base)) = dbg2
         {
-            try_resolve_dbg2_irq(&dev, want_ns, want_base);
+            try_resolve_dbg2_irq(&dev, want_ns, *want_base);
         }
         let Some(hid) = dev.hid else {
             continue;
@@ -214,12 +432,7 @@ pub(crate) fn init_bus(sys: Option<&System>) {
         );
         added += 1;
     }
-    *AML_DEVICES.lock() = added;
-    println!(
-        "acpi: AML loaded ({} objects, {added} platform device(s), S5 {})",
-        ctx.len(),
-        if S5_INFO.lock().is_some() { "ready" } else { "none" }
-    );
+    (added, absent)
 }
 
 pub(crate) mod ktests {

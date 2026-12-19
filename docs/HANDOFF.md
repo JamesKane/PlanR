@@ -1737,6 +1737,73 @@ All of it is code and tests; none of it has run on a board yet.
 Not part of the audit, so not done: `tlssrv` does not ask for client
 certificates (callers authenticate with `p9r1`/PSK instead).
 
+## Audit group C: the AML interpreter (2026-12-18)
+
+The audit's five findings on `lib/acpi::aml`, and what became of each. The
+interpreter is still bounded and small (no `Load`, no `IndexField`/`BankField`
+bodies, no `Mid`/`Match` beyond what the corpora need), but it no longer
+guesses silently.
+
+1. **Operation regions reach hardware.** The kernel hands the interpreter a
+   `KernelHost` (`kernel/src/port/acpi.rs`) instead of `NullHost`:
+   `SystemMemory` is mapped as device memory (RAM is refused), `SystemIo` is
+   real port I/O on amd64, `PciConfig` goes through ECAM (`pci::init_windows`
+   now runs before `init_bus`, so AML can read config space before
+   enumeration). Every other space (PCC, embedded controller, GPIO, ...)
+   returns `RegionUnsupported`: the method fails and is listed, instead of
+   reading a made-up 0. The `AmlHost` trait returns `Result` for that reason.
+   `NullHost` stays for tests and static queries, with a virtual clock.
+   Accesses are bounds-checked against the region's length.
+2. **`CreateXField` works.** `CreateBit/Byte/Word/DWord/QWordField` and
+   `CreateField` define a buffer field (`AmlObject::BufferField`) over a named
+   buffer, a local or an argument; reads and writes go through it, in place,
+   so `_CRS` methods that patch `RBUF` return the patched buffer. Objects a
+   method creates (`Name`, `CreateField`, a region and its fields) belong to
+   the call: they go when it returns and what they hid comes back.
+3. **`Stall`, `Sleep`, `Timer` are real.** The host waits (`Stall` is clamped
+   to 100 µs, `Sleep` to 2 s); one evaluation may spend 5 s in them, then
+   `Timeout`. Timeout loops built on `Timer` end.
+4. **Field access honours position, width and update rule.** A field is read
+   and written in aligned access units of its declared width; a partial unit
+   keeps, ones or zeros the rest per `UpdateRule`; fields over 64 bits are
+   buffers; `AccessField` changes the unit mid-list.
+5. **The firmware handshakes run.** `\_OSI` is built in (answers true for the
+   Windows names firmware is tested against and the optional-feature names;
+   not for "Linux" or "Plan 9"), `\_OS_` is "Microsoft Windows NT".
+   `AmlContext::init_namespace` runs `_PIC` (amd64: APIC), `_OSC` on `\_SB_`
+   and every PCI host bridge (we claim only ECAM and segment groups and ask for
+   no native control), `_REG(space, 1)` for the spaces the host serves, then
+   `_INI` through the tree, skipping the subtree of a device that is neither
+   present nor functioning. An `OperationRegion` whose offset or length is an
+   expression is kept as bytecode and evaluated on each access (it may name
+   things defined later); one whose extent cannot be read is not created and
+   is listed, instead of becoming address 0.
+
+Also fixed: `frame_mut_hack` is gone (a call to a method through an `Alias`
+used to hit `unreachable!` and panic the kernel); an unknown opcode is an
+error, not a silent skip that desynchronised the rest of the method; ext ops
+`Mutex`, `Event`, `Signal`, `Reset`, `Wait`, `FromBCD`, `ToBCD`, `Fatal`,
+`Debug` consume their operands. Load and evaluation errors are collected
+(`AmlContext::errors()`) and the kernel prints them at boot (`acpi: AML: N
+method/table error(s)`), along with how many devices `_STA` said are absent.
+
+**What this changes on the Orange Pi.** `\_SB_.GETV` (called by most `_STA`)
+declares a region over a firmware variable block and reads it; before, that
+failed and every `_STA` fell back to "present". Now `_STA` reflects the
+firmware's own settings, so some devices the kernel used to list will be
+listed absent. That is correct, but it is the one change here whose effect on
+a real board matters: check the boot log's `absent by _STA` count and that the
+xHCI controllers (`PNP0D10`) the keyboard and mouse hang off are still present.
+
+**Not done.** `IndexField` and `BankField` declarations are skipped, as is
+`Load`/`LoadTable`; `Match`, `ObjectType`, `ToString`, `CopyObject` and the
+`ToDecimal/HexString` family are unimplemented (they now fail loudly if met).
+Nothing runs `_PS0`/`_PS3` or `_DSM`. The embedded controller (`Smbus`/EC
+spaces, `\_SB_.EC0_`) is unsupported: `\_SB_.BAT0._STA` on the Orange Pi
+needs it and hits the step limit under `NullHost`. `init_namespace` has run on
+QEMU (q35, virt) and, under `NullHost`, on the four corpora; it has not run on
+the Ryzen.
+
 ## Open caveats
 
 - TSC calibration falls back to the PIT, but some recent Intel platforms

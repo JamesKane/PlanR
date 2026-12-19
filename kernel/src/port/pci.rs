@@ -141,6 +141,22 @@ pub(crate) fn read32(addr: PciAddr, offset: u16) -> u32 {
     unsafe { ((va + u64::from(offset)) as *const u32).read_volatile() }
 }
 
+pub(crate) fn write8(addr: PciAddr, offset: u16, val: u8) {
+    if offset >= 4096 {
+        return;
+    }
+    let Some(va) = PCI.lock().func_va(addr) else {
+        return;
+    };
+    // SAFETY: a write inside the mapped 4 KiB ECAM function config space.
+    unsafe { ((va + u64::from(offset)) as *mut u8).write_volatile(val) };
+}
+
+/// Whether config space for `addr` is reachable (its bus is in an ECAM window).
+pub(crate) fn reachable(addr: PciAddr) -> bool {
+    PCI.lock().func_va(addr).is_some()
+}
+
 pub(crate) fn write16(addr: PciAddr, offset: u16, val: u16) {
     if offset >= 4095 || !offset.is_multiple_of(2) {
         return;
@@ -479,6 +495,23 @@ fn scan_bus(parent: Option<DeviceId>, seg: u16, bus: u8, bus_end: u8, visited: &
     }
 }
 
+/// Makes config space readable: records the ECAM windows from `MCFG`.
+/// AML needs it before enumeration; calling it again changes nothing.
+pub(crate) fn init_windows(sys: &System) {
+    let mut state = PCI.lock();
+    if !state.windows.is_empty() {
+        return;
+    }
+    for e in sys.tables.mcfg() {
+        state.windows.push(EcamWindow {
+            seg: e.segment,
+            bus_start: e.bus_start,
+            bus_end: e.bus_end,
+            phys: e.base,
+        });
+    }
+}
+
 /// Enumerates all `PCIe` segments advertised in ACPI `MCFG` and registers
 /// every function in [`devmgr`].
 pub(crate) fn init(acpi: Option<&System>) {
@@ -489,18 +522,7 @@ pub(crate) fn init(acpi: Option<&System>) {
     if entries.is_empty() {
         return;
     }
-
-    {
-        let mut state = PCI.lock();
-        for e in &entries {
-            state.windows.push(EcamWindow {
-                seg: e.segment,
-                bus_start: e.bus_start,
-                bus_end: e.bus_end,
-                phys: e.base,
-            });
-        }
-    }
+    init_windows(sys);
 
     let root = devmgr::root_id();
     for e in &entries {
