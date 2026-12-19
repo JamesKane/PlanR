@@ -109,6 +109,15 @@ impl QmpClient {
         Ok(())
     }
 
+    /// Presses (`down`) or releases a pointer button: `"left"`, `"middle"` or `"right"`.
+    pub(crate) fn mouse_button(&mut self, button: &str, down: bool) -> Result<(), String> {
+        let cmd = format!(
+            r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"btn","data":{{"down":{down},"button":"{button}"}}}}]}}}}"#
+        );
+        self.exec_raw(&cmd)?;
+        Ok(())
+    }
+
     /// Injects a relative pointer movement `(dx, dy)` (e.g. for `usb-mouse`).
     pub(crate) fn move_rel_mouse(&mut self, dx: i32, dy: i32) -> Result<(), String> {
         let cmd = format!(

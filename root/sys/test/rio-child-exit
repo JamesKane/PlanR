@@ -1,0 +1,3 @@
+#!/bin/rc
+# A window command for the rio-menu test: say it ran, then exit.
+echo rio-menu-ran-exit >'#c/kmesg'

@@ -8,9 +8,12 @@
 
 extern crate alloc;
 
+#[allow(dead_code)]
+mod cursors;
 mod fs;
 mod state;
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -47,8 +50,16 @@ struct RioApp {
     /// Dedicated mouse channel passed to `menuhit` / sweep loops.
     menu_mouse_ch: Arc<Channel<Mouse>>,
     in_modal: Arc<Mutex<bool>>,
+    /// The main event queue, which `modal` drains into the menu channel.
+    events: Arc<Channel<UiEvent>>,
+    /// Events set aside while a menu or sweep had the mouse, handled next.
+    deferred: VecDeque<UiEvent>,
     last_mouse: Mouse,
     drag_sel_win: Option<(u32, usize)>,
+    /// Set by the click that raises a window, until its buttons are released.
+    swallow_until_up: bool,
+    /// The outline a sweep or drag shows: its four edge layers.
+    band: Vec<(u32, Rectangle)>,
 }
 
 impl RioApp {
@@ -121,7 +132,7 @@ impl RioApp {
         let label = cmd
             .as_deref()
             .and_then(|s| s.split_ascii_whitespace().next())
-            .map_or_else(|| String::from("rc"), String::from);
+            .map_or_else(|| String::from("rc"), |w| String::from(w.trim_matches('\'')));
 
         let layer_id = self.display.alloc_layer(self.screen_id, win_rect, COL_WHITE);
         let pub_name = format!("rio.win.{id}");
@@ -165,6 +176,7 @@ impl RioApp {
 
         // Start per-window 9P2000 server thread.
         let srv_state = Arc::clone(&self.state);
+        let end_state = Arc::clone(&self.state);
         let srv_user = user.clone();
         let _ = r::thread::spawn(move || {
             let mut srv = Srv::new(WinFs::new(id, srv_state, srv_user), 32_768);
@@ -174,6 +186,13 @@ impl RioApp {
             };
             let _ = srv.serve(&mut tr);
             let _ = r::close(srv_fd);
+            // Every process that had this window's /dev has exited: the window goes too. Its
+            // pid may be reused now, so it is not signalled.
+            let mut st = end_state.lock();
+            if let Some(w) = st.windows.get_mut(&id) {
+                w.pid = None;
+            }
+            st.send_cmd(RioCmd::DeleteWin(id));
         });
 
         // Spawn child command in its own private namespace with this window mounted on /dev.
@@ -218,7 +237,13 @@ impl RioApp {
                 }
                 r::exits(Some(b"exec failed"));
             }
-            Ok(_) | Err(_) => {
+            Ok(pid) => {
+                let _ = r::close(client_fd);
+                if let Some(w) = self.state.lock().windows.get_mut(&id) {
+                    w.pid = Some(pid);
+                }
+            }
+            Err(_) => {
                 let _ = r::close(client_fd);
             }
         }
@@ -361,6 +386,10 @@ impl RioApp {
             st.windows.remove(&id)
         };
         if let Some(w) = removed {
+            // Hang up whatever runs in the window (its own note group).
+            if let Some(pid) = w.pid {
+                let _ = r::postnote(r::Whom::Group, pid, b"hangup");
+            }
             self.display.name_image(w.layer_id, false, &w.public_name);
             self.display.free_image(w.layer_id);
             self.redraw_borders();
@@ -464,8 +493,13 @@ impl RioApp {
                         false
                     }
                     KDEL => {
+                        // Interrupt what runs in the window and drop what was typed.
                         w.input_line.clear();
-                        w.push_cons_input(Vec::new());
+                        if let Some(pid) = w.pid {
+                            let _ = r::postnote(r::Whom::Group, pid, b"interrupt");
+                        } else {
+                            w.push_cons_input(Vec::new());
+                        }
                         false
                     }
                     '\n' | '\r' => {
@@ -503,6 +537,12 @@ impl RioApp {
         self.last_mouse = m;
         let pressed = m.buttons & !prev.buttons;
 
+        // The click that raised a window is not also the window's: wait for the buttons up.
+        if self.swallow_until_up {
+            self.swallow_until_up = m.buttons != 0;
+            return;
+        }
+
         // Ongoing terminal drag selection.
         if let Some((wid, anchor)) = self.drag_sel_win {
             if m.buttons & 1 != 0 {
@@ -530,8 +570,10 @@ impl RioApp {
 
         // Button 1 click on an unfocused window raises & focuses it.
         if let Some(wid) = hit {
-            if pressed & 1 != 0 && focused != Some(wid) {
+            if pressed & 3 != 0 && focused != Some(wid) {
                 self.focus_window(wid);
+                self.swallow_until_up = true;
+                return;
             }
             let (is_graphical, in_inner) = {
                 let st = self.state.lock();
@@ -585,8 +627,65 @@ impl RioApp {
         }
     }
 
+    /// Runs `f` with the mouse routed to the modal channel, in the order the events arrived.
+    fn modal<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        {
+            // The reader thread routes under this lock, so every event it has already sent
+            // is in `events` (drained here, in order) and every later one goes to the modal
+            // channel: nothing a menu or sweep needs is left in the main queue.
+            let mut routed = self.in_modal.lock();
+            *routed = true;
+            while let Ok(ev) = self.events.try_recv() {
+                match ev {
+                    UiEvent::Mouse(m) => {
+                        let _ = self.menu_mouse_ch.send(m);
+                    }
+                    other => self.deferred.push_back(other),
+                }
+            }
+        }
+        let r = f(self);
+        let mut routed = self.in_modal.lock();
+        *routed = false;
+        // Whatever the menu did not use is handled in order, after it.
+        while let Ok(m) = self.menu_mouse_ch.try_recv() {
+            self.deferred.push_back(UiEvent::Mouse(m));
+        }
+        r
+    }
+
     fn run_desktop_menu(&mut self, initial: Mouse) {
-        let hidden_list: Vec<(u32, String)> = {
+        self.modal(|app| app.desktop_menu(initial));
+    }
+
+    fn run_term_b2_menu(&mut self, wid: u32, initial: Mouse) {
+        self.modal(|app| app.term_b2_menu(wid, initial));
+    }
+
+    /// Visible windows that another window covers some of: 9front lists them in the menu so a
+    /// buried window can be brought up.
+    fn obscured_windows(&self) -> Vec<(u32, String)> {
+        let st = self.state.lock();
+        let mut out = Vec::new();
+        for (i, &id) in st.z_order.iter().enumerate() {
+            let Some(w) = st.windows.get(&id) else { continue };
+            if w.hidden {
+                continue;
+            }
+            let covered = st.z_order[i + 1..]
+                .iter()
+                .filter_map(|o| st.windows.get(o))
+                .any(|o| !o.hidden && o.rect.overlaps(w.rect));
+            if covered {
+                out.push((id, w.label.clone()));
+            }
+        }
+        out
+    }
+
+    fn desktop_menu(&mut self, initial: Mouse) {
+        const FIXED: usize = 6;
+        let mut list: Vec<(u32, String)> = {
             let st = self.state.lock();
             st.windows
                 .values()
@@ -594,14 +693,12 @@ impl RioApp {
                 .map(|w| (w.id, w.label.clone()))
                 .collect()
         };
-        let mut labels: Vec<String> = alloc::vec![
-            String::from("New"),
-            String::from("Resize"),
-            String::from("Move"),
-            String::from("Delete"),
-            String::from("Hide"),
-        ];
-        for (_, l) in &hidden_list {
+        list.extend(self.obscured_windows());
+        let mut labels: Vec<String> = ["New", "Resize", "Move", "Delete", "Hide", "Exit"]
+            .iter()
+            .map(|l| String::from(*l))
+            .collect();
+        for (_, l) in &list {
             labels.push(l.clone());
         }
         let item_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -609,7 +706,6 @@ impl RioApp {
         let mctl = MouseCtl {
             ch: Arc::clone(&self.menu_mouse_ch),
         };
-        *self.in_modal.lock() = true;
         let choice = menuhit(
             4,
             initial,
@@ -622,64 +718,56 @@ impl RioApp {
         );
         match choice {
             Some(0) => {
-                // Sweep new window with B3.
-                if let Some(r) = Self::sweep_rect(&mctl) {
-                    *self.in_modal.lock() = false;
+                if let Some(r) = self.sweep(&mctl) {
                     self.create_window(Some(r), false, None, "/");
-                    return;
                 }
             }
             Some(1) => {
-                if let Some(wid) = self.pick_window(&mctl)
-                    && let Some(r) = Self::sweep_rect(&mctl)
+                if let Some(wid) = self.pick_window(&mctl, true)
+                    && let Some(r) = self.sweep(&mctl)
                 {
-                    *self.in_modal.lock() = false;
                     self.resize_window(wid, r);
-                    return;
+                    self.focus_window(wid);
                 }
             }
             Some(2) => {
-                if let Some(wid) = self.pick_window(&mctl)
-                    && let Some(pt) = Self::pick_point(&mctl)
+                if let Some((wid, press)) = self.pick_window_at(&mctl, false)
+                    && let Some(at) = self.drag(&mctl, wid, press)
                 {
-                    *self.in_modal.lock() = false;
-                    self.move_window(wid, pt);
-                    return;
+                    self.move_window(wid, at);
+                    self.focus_window(wid);
                 }
             }
             Some(3) => {
-                if let Some(wid) = self.pick_window(&mctl) {
-                    *self.in_modal.lock() = false;
+                if let Some(wid) = self.pick_window(&mctl, true) {
                     self.delete_window(wid);
-                    return;
                 }
             }
             Some(4) => {
-                if let Some(wid) = self.pick_window(&mctl) {
-                    *self.in_modal.lock() = false;
+                if let Some(wid) = self.pick_window(&mctl, true) {
                     self.hide_window(wid);
-                    return;
                 }
             }
-            Some(idx) if idx >= 5 => {
-                if let Some(&(wid, _)) = hidden_list.get(idx - 5) {
-                    *self.in_modal.lock() = false;
+            Some(5) => {
+                if Self::confirm_exit(&mctl) {
+                    r::exits(None);
+                }
+            }
+            Some(idx) if idx >= FIXED => {
+                if let Some(&(wid, _)) = list.get(idx - FIXED) {
                     self.unhide_window(wid);
-                    return;
                 }
             }
             _ => {}
         }
-        *self.in_modal.lock() = false;
     }
 
-    fn run_term_b2_menu(&mut self, wid: u32, initial: Mouse) {
+    fn term_b2_menu(&mut self, wid: u32, initial: Mouse) {
         let items = ["cut", "paste", "snarf", "plumb", "send"];
         let mut menu = Menu::new(&items);
         let mctl = MouseCtl {
             ch: Arc::clone(&self.menu_mouse_ch),
         };
-        *self.in_modal.lock() = true;
         let choice = menuhit(
             2,
             initial,
@@ -690,7 +778,6 @@ impl RioApp {
             &mut self.ui_font,
             &mut menu,
         );
-        *self.in_modal.lock() = false;
         let mut redraw = false;
         match choice {
             Some(0) => {
@@ -768,59 +855,169 @@ impl RioApp {
         }
     }
 
-    fn sweep_rect(mctl: &MouseCtl) -> Option<Rectangle> {
-        let start = loop {
-            let m = mctl.ch.recv()?;
-            if m.buttons & 4 != 0 {
-                break m.xy;
+    /// Draws (or moves) a four-sided outline of `r` on the screen, above every window.
+    fn draw_band(&mut self, r: Rectangle) {
+        let t = BORDER_PX;
+        let edges = [
+            Rectangle::new(r.min.x, r.min.y, r.min.x + t, r.max.y),
+            Rectangle::new(r.min.x + t, r.min.y, r.max.x - t, r.min.y + t),
+            Rectangle::new(r.max.x - t, r.min.y, r.max.x, r.max.y),
+            Rectangle::new(r.min.x + t, r.max.y - t, r.max.x - t, r.max.y),
+        ];
+        let same_shape = self.band.len() == 4
+            && self
+                .band
+                .iter()
+                .zip(&edges)
+                .all(|((_, old), new)| old.dx() == new.dx() && old.dy() == new.dy());
+        if same_shape {
+            for ((id, old), new) in self.band.iter_mut().zip(&edges) {
+                if old.min != new.min {
+                    self.display.set_origin(*id, new.min, new.min);
+                    *old = *new;
+                }
             }
+        } else {
+            self.clear_band();
+            for e in edges {
+                if e.dx() > 0 && e.dy() > 0 {
+                    let id = self.display.alloc_layer(self.screen_id, e, COL_RIO_ACTIVE);
+                    self.band.push((id, e));
+                }
+            }
+        }
+        let _ = self.display.flush();
+    }
+
+    fn clear_band(&mut self) {
+        for (id, _) in self.band.drain(..) {
+            self.display.free_image(id);
+        }
+        let _ = self.display.flush();
+    }
+
+    /// Waits for the first button press. `Some(mouse)` if it is button 3 alone, None (after the
+    /// buttons are up) if it is anything else.
+    fn wait_button3(mctl: &MouseCtl) -> Option<Mouse> {
+        let first = loop {
+            let m = mctl.ch.recv()?;
             if m.buttons != 0 {
-                return None;
+                break m;
             }
         };
-        let mut end = start;
+        if first.buttons == 4 {
+            return Some(first);
+        }
         while let Some(m) = mctl.ch.recv() {
-            end = m.xy;
-            if m.buttons & 4 == 0 {
+            if m.buttons == 0 {
                 break;
             }
         }
-        let r = Rectangle::from_pts(start, end).canon();
-        (r.dx() >= 48 && r.dy() >= 36).then_some(r)
+        None
     }
 
-    fn pick_window(&self, mctl: &MouseCtl) -> Option<u32> {
-        loop {
-            let m = mctl.ch.recv()?;
-            if m.buttons & 4 != 0 {
-                while let Some(m2) = mctl.ch.recv() {
-                    if m2.buttons & 4 == 0 {
-                        return self.state.lock().window_at(m2.xy);
-                    }
-                }
-                return None;
-            }
-            if m.buttons != 0 {
-                return None;
-            }
-        }
+    /// Sweeps a rectangle with button 3 (crosshair cursor, an outline that follows): `rio.c`
+    /// `sweep`. None if cancelled by another button or too small.
+    fn sweep(&mut self, mctl: &MouseCtl) -> Option<Rectangle> {
+        draw::set_cursor(Some(&cursors::CROSSCURSOR));
+        let r = self.sweep_inner(mctl);
+        self.clear_band();
+        draw::set_cursor(None);
+        r
     }
 
-    fn pick_point(mctl: &MouseCtl) -> Option<Point> {
-        loop {
-            let m = mctl.ch.recv()?;
-            if m.buttons & 4 != 0 {
-                while let Some(m2) = mctl.ch.recv() {
-                    if m2.buttons & 4 == 0 {
-                        return Some(m2.xy);
-                    }
-                }
-                return None;
+    fn sweep_inner(&mut self, mctl: &MouseCtl) -> Option<Rectangle> {
+        let start = Self::wait_button3(mctl)?.xy;
+        let mut r = Rectangle::from_pts(start, start);
+        let mut cancelled = false;
+        while let Some(m) = mctl.ch.recv() {
+            if m.buttons == 0 {
+                break;
             }
-            if m.buttons != 0 {
-                return None;
+            if m.buttons != 4 {
+                cancelled = true;
+                continue;
+            }
+            r = Rectangle::from_pts(start, m.xy).canon().clip(self.screen_rect);
+            if r.dx() > 5 && r.dy() > 5 {
+                self.draw_band(r);
             }
         }
+        (!cancelled && r.dx() >= 48 && r.dy() >= 36).then_some(r)
+    }
+
+    /// The window under a button-3 click (sight cursor): `rio.c` `pointto`. With `wait`, the
+    /// window is the one under the release, and any other button cancels.
+    fn pick_window(&mut self, mctl: &MouseCtl, wait: bool) -> Option<u32> {
+        self.pick_window_at(mctl, wait).map(|(id, _)| id)
+    }
+
+    /// As [`Self::pick_window`], also giving where the press was.
+    fn pick_window_at(&mut self, mctl: &MouseCtl, wait: bool) -> Option<(u32, Point)> {
+        draw::set_cursor(Some(&cursors::SIGHTCURSOR));
+        let r = self.pick_inner(mctl, wait);
+        draw::set_cursor(None);
+        r
+    }
+
+    fn pick_inner(&mut self, mctl: &MouseCtl, wait: bool) -> Option<(u32, Point)> {
+        let press = Self::wait_button3(mctl)?;
+        let w = self.state.lock().window_at(press.xy)?;
+        if !wait {
+            return Some((w, press.xy));
+        }
+        let mut last = press;
+        let mut cancelled = false;
+        while let Some(m) = mctl.ch.recv() {
+            if m.buttons == 0 {
+                break;
+            }
+            cancelled |= m.buttons != 4;
+            last = m;
+        }
+        (!cancelled && self.state.lock().window_at(last.xy) == Some(w)).then_some((w, press.xy))
+    }
+
+    /// Drags window `wid`, grabbed at `press`, with an outline while button 3 is held; returns
+    /// the new top-left, or None if cancelled or it did not move: `rio.c` `drag`.
+    fn drag(&mut self, mctl: &MouseCtl, wid: u32, press: Point) -> Option<Point> {
+        let rect = self.state.lock().windows.get(&wid)?.rect;
+        let grab = press.sub_pt(rect.min);
+        draw::set_cursor(Some(&cursors::BOXCURSOR));
+        self.draw_band(rect);
+        let mut at = rect.min;
+        let mut cancelled = false;
+        while let Some(m) = mctl.ch.recv() {
+            if m.buttons == 0 {
+                break;
+            }
+            if m.buttons != 4 {
+                cancelled = true;
+                continue;
+            }
+            at = m.xy.sub_pt(grab);
+            self.draw_band(Rectangle::new(at.x, at.y, at.x + rect.dx(), at.y + rect.dy()));
+        }
+        self.clear_band();
+        draw::set_cursor(None);
+        (!cancelled && at != rect.min).then_some(at)
+    }
+
+    /// The skull cursor, until button 3 is pressed and released alone: `confirmexit`.
+    fn confirm_exit(mctl: &MouseCtl) -> bool {
+        draw::set_cursor(Some(&cursors::SKULL));
+        let mut ok = false;
+        if Self::wait_button3(mctl).is_some() {
+            ok = true;
+            while let Some(m) = mctl.ch.recv() {
+                if m.buttons == 0 {
+                    break;
+                }
+                ok &= m.buttons == 4;
+            }
+        }
+        draw::set_cursor(None);
+        ok
     }
 }
 
@@ -867,9 +1064,9 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     let term_font = Font::load_mono(&display, 11)?;
 
     let user = current_user();
-    let events: Arc<Channel<UiEvent>> = Arc::new(Channel::bounded(128));
+    let events: Arc<Channel<UiEvent>> = Arc::new(Channel::unbounded());
     let cmd_ch: Arc<Channel<RioCmd>> = Arc::new(Channel::bounded(64));
-    let menu_mouse_ch: Arc<Channel<Mouse>> = Arc::new(Channel::bounded(32));
+    let menu_mouse_ch: Arc<Channel<Mouse>> = Arc::new(Channel::unbounded());
     let in_modal = Arc::new(Mutex::new(false));
     let state = Arc::new(Mutex::new(RioState::new(user.clone(), Arc::clone(&cmd_ch))));
 
@@ -956,11 +1153,14 @@ fn run(args: r::Args) -> Result<(), &'static str> {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if let Some(m) = parse_mouse_msg(&buf[..n]) {
-                            if *modal_flag.lock() {
+                            // Held across the send: see `RioApp::modal`.
+                            let routed = modal_flag.lock();
+                            if *routed {
                                 let _ = modal_tx.send(m);
                             } else {
                                 let _ = ev_tx.send(UiEvent::Mouse(m));
                             }
+                            drop(routed);
                         }
                     }
                 }
@@ -1016,11 +1216,22 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         state,
         menu_mouse_ch,
         in_modal,
+        events: Arc::clone(&events),
+        deferred: VecDeque::new(),
         last_mouse: Mouse::default(),
         drag_sel_win: None,
+        band: Vec::new(),
+        swallow_until_up: false,
     };
 
-    while let Some(ev) = events.recv() {
+    loop {
+        let ev = match app.deferred.pop_front() {
+            Some(ev) => ev,
+            None => match events.recv() {
+                Some(ev) => ev,
+                None => break,
+            },
+        };
         match ev {
             UiEvent::Mouse(m) => app.handle_mouse(m),
             UiEvent::Kbd(ch) => app.handle_kbd(ch),

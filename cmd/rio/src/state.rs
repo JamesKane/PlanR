@@ -50,6 +50,8 @@ pub(crate) struct Window {
     /// True once a child process opens `/dev/winname` or `/dev/mouse` (e.g. `acme`).
     pub(crate) is_graphical: bool,
     pub(crate) raw_mode: bool,
+    /// The window's command, leader of its note group.
+    pub(crate) pid: Option<u64>,
     /// Current unsubmitted terminal input line (in cooked mode).
     pub(crate) input_line: String,
     /// Write half of this window's 9P pipe, locked for async deferred replies.
@@ -89,6 +91,7 @@ impl Window {
             frame,
             is_graphical: false,
             raw_mode: false,
+            pid: None,
             input_line: String::new(),
             pipe_tx: None,
             cons_q: VecDeque::new(),

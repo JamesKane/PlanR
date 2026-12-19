@@ -1,0 +1,115 @@
+#!/bin/rc
+# Start-up script for the rio-menu boot test (`rio -i /sys/test/rio-menu`). The test driver
+# then works rio's menus with injected pointer events; this script reports what became of
+# the windows over the console, where the driver reads it.
+
+fn nwin {
+	ls /mnt/wsys | awk '/\/[0-9]+$/{n++} END{print n+0}'
+}
+
+# waitwin N: wait up to 10 s for exactly N windows.
+fn waitwin {
+	i=0
+	while(! ~ `{nwin} $1 && ! ~ $i 50){
+		sleep 0.2
+		i=`{awk 'BEGIN{print '$i'+1}'}
+	}
+	~ `{nwin} $1
+}
+
+echo rio-menu-ready >/dev/cons
+if(waitwin 1)
+	echo rio-menu-new-ok >/dev/cons
+if not
+	{echo rio-menu-fail: New made `{nwin} windows; ls /mnt/wsys} >/dev/cons
+
+# The window's id: the highest-numbered directory in /mnt/wsys.
+fn lastid {
+	ls /mnt/wsys | awk '/\/[0-9]+$/{n=$0; sub(/.*\//, "", n); if(n+0 > m) m=n+0} END{print m+0}'
+}
+
+# xin ID LO HI: y if the window's left edge is within LO..HI, else n.
+fn xin {
+	awk 'BEGIN{lo='$2'; hi='$3'} { if($1+0 >= lo && $1+0 <= hi) print "y"; else print "n" }' /mnt/wsys/$1/wctl
+}
+
+# waitx ID LO HI: wait up to 10 s for the window's left edge to be within LO..HI.
+fn waitx {
+	i=0
+	while(! ~ `{xin $1 $2 $3} y && ! ~ $i 50){
+		sleep 0.2
+		i=`{awk 'BEGIN{print '$i'+1}'}
+	}
+	~ `{xin $1 $2 $3} y
+}
+
+# Delete: the window goes away.
+if(waitwin 0)
+	echo rio-menu-delete-ok >/dev/cons
+if not
+	echo rio-menu-fail: Delete left `{nwin} windows >/dev/cons
+
+# A fresh window for Move, Resize and Hide.
+if(waitwin 1){
+	id=`{lastid}
+	echo rio-menu-new2-ok >/dev/cons
+	if(waitx $id 290 310)
+		echo rio-menu-new2-placed-ok >/dev/cons
+	if(waitx $id 95 105)
+		echo rio-menu-move-ok >/dev/cons
+	if not
+		echo rio-menu-fail: Move left it at `{awk '{print $1}' /mnt/wsys/$id/wctl} >/dev/cons
+	if(waitx $id 595 605)
+		echo rio-menu-resize-ok >/dev/cons
+	if not
+		echo rio-menu-fail: Resize left it at `{awk '{print $1}' /mnt/wsys/$id/wctl} >/dev/cons
+	i=0
+	while(! grep -s hidden /mnt/wsys/$id/wctl && ! ~ $i 50){
+		sleep 0.2
+		i=`{awk 'BEGIN{print '$i'+1}'}
+	}
+	if(grep -s hidden /mnt/wsys/$id/wctl)
+		echo rio-menu-hide-ok >/dev/cons
+	if not
+		echo rio-menu-fail: Hide did not hide >/dev/cons
+}
+if not
+	echo rio-menu-fail: second New made `{nwin} windows >/dev/cons
+
+# A window goes away when its command exits.
+n=`{nwin}
+echo new -r 50 50 250 250 rc /sys/test/rio-child-exit >/mnt/wsys/wctl
+i=0
+while(! grep -s rio-menu-ran-exit '#c/kmesg' && ! ~ $i 50){
+	sleep 0.2
+	i=`{awk 'BEGIN{print '$i'+1}'}
+}
+i=0
+while(! ~ `{nwin} $n && ! ~ $i 50){
+	sleep 0.2
+	i=`{awk 'BEGIN{print '$i'+1}'}
+}
+if(grep -s rio-menu-ran-exit '#c/kmesg' && ~ `{nwin} $n)
+	echo rio-menu-exit-ok >/dev/cons
+if not
+	echo rio-menu-fail: window of an exited command: $n windows, now `{nwin} >/dev/cons
+
+# Deleting a window hangs up its command.
+echo new -r 50 50 250 250 rc /sys/test/rio-child-hup >/mnt/wsys/wctl
+i=0
+while(! grep -s rio-menu-ran-hup '#c/kmesg' && ! ~ $i 50){
+	sleep 0.2
+	i=`{awk 'BEGIN{print '$i'+1}'}
+}
+sleep 0.5
+id=`{lastid}
+echo delete >/mnt/wsys/$id/wctl
+i=0
+while(! grep -s rio-menu-hup '#c/kmesg' && ! ~ $i 50){
+	sleep 0.2
+	i=`{awk 'BEGIN{print '$i'+1}'}
+}
+if(grep -s rio-menu-hup '#c/kmesg')
+	echo rio-menu-hangup-ok >/dev/cons
+if not
+	echo rio-menu-fail: Delete did not hang up the command >/dev/cons

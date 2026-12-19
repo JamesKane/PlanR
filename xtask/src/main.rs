@@ -1401,6 +1401,151 @@ fn run_gui_rio_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) -> 
     Ok(())
 }
 
+/// Boots the desktop with a pointer and works rio's button-3 menu with injected events: the
+/// menu must open, and choosing New and sweeping a rectangle must make a window.
+#[allow(clippy::too_many_lines)]
+fn run_rio_menu_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) -> Result<(), String> {
+    const CONFIG: &str = "# Plan R rio menu test\n";
+    let imgs = write_images(built, "planr-rio-menu.img", CONFIG)?;
+    for (b, img) in built.iter().zip(&imgs) {
+        let arch = b.arch;
+        let profile = &arch.profiles()[0];
+        let name = format!("{arch}/{} rio-menu", profile.name);
+        let step = (|| -> Result<(), String> {
+            let m = qemu::Machine {
+                cpus: qemu::CPUS,
+                reboot: false,
+                nvme: false,
+                ahci: false,
+                xhci: false,
+                net: false,
+                gpu: true,
+                input: true,
+            };
+            let bdir = build_dir(arch);
+            let qmp_sock = bdir.join("qmp-rio-menu.sock");
+            let _ = fs::remove_file(&qmp_sock);
+            let mut vm = qemu::VmSession::spawn_with_qmp(
+                arch,
+                profile,
+                "rio-menu",
+                img,
+                m,
+                &qemu::NetMode::None,
+                Some(&qmp_sock),
+            )?;
+            vm.wait_for("init: starting /bin/rc", timeout)?;
+            vm.send(b"rio -i /sys/test/rio-menu &\r")?;
+            vm.wait_for("rio-menu-ready", timeout)?;
+            let mut qmp = qmp::QmpClient::connect(&qmp_sock, std::time::Duration::from_secs(10))?;
+            let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+            let at = |qmp: &mut qmp::QmpClient, x, y| qmp.move_abs_mouse(x, y, 1024, 768);
+            pause(500);
+            // Open the menu on the bare desktop, shot while it is up; New is under the pointer.
+            at(&mut qmp, 400, 300)?;
+            pause(200);
+            qmp.mouse_button("right", true)?;
+            pause(400);
+            qmp.screendump(&bdir.join("rio-menu-open.ppm"), Some("gpu0"))?;
+            qmp.mouse_button("right", false)?;
+            pause(400);
+            // Sweep the new window with button 3.
+            at(&mut qmp, 300, 200)?;
+            pause(200);
+            qmp.mouse_button("right", true)?;
+            pause(200);
+            at(&mut qmp, 500, 350)?;
+            pause(200);
+            at(&mut qmp, 700, 500)?;
+            pause(200);
+            qmp.mouse_button("right", false)?;
+            pause(600);
+            qmp.screendump(&bdir.join("rio-menu-after.ppm"), Some("gpu0"))?;
+            vm.wait_for("rio-menu-new-ok", 20)?;
+            // Menu item k is 21 px below item 0, which opens under the pointer.
+            // Brisk, like a hand, not the 200 ms steps above.
+            let item = |qmp: &mut qmp::QmpClient, x: i32, y: i32, k: i32| -> Result<(), String> {
+                at(qmp, x, y)?;
+                pause(60);
+                qmp.mouse_button("right", true)?;
+                pause(60);
+                at(qmp, x, y + 21 * k)?;
+                pause(60);
+                qmp.mouse_button("right", false)?;
+                pause(60);
+                Ok(())
+            };
+            // Button 3 click (press and release) at a point.
+            let click3 = |qmp: &mut qmp::QmpClient, x: i32, y: i32| -> Result<(), String> {
+                at(qmp, x, y)?;
+                pause(60);
+                qmp.mouse_button("right", true)?;
+                pause(60);
+                qmp.mouse_button("right", false)?;
+                pause(60);
+                Ok(())
+            };
+            // Delete, picking the window at its middle.
+            item(&mut qmp, 850, 150, 3)?;
+            click3(&mut qmp, 500, 350)?;
+            vm.wait_for("rio-menu-delete-ok", 20)?;
+            // A new window at (300,200)-(700,500), then Move it to (100,100).
+            item(&mut qmp, 850, 150, 0)?;
+            at(&mut qmp, 300, 200)?;
+            pause(200);
+            qmp.mouse_button("right", true)?;
+            pause(200);
+            at(&mut qmp, 700, 500)?;
+            pause(200);
+            qmp.mouse_button("right", false)?;
+            pause(600);
+            vm.wait_for("rio-menu-new2-placed-ok", 20)?;
+            item(&mut qmp, 850, 150, 2)?;
+            // Grabbed at (500,350), 200 right and 150 below its corner; let go at (300,250).
+            at(&mut qmp, 500, 350)?;
+            pause(100);
+            qmp.mouse_button("right", true)?;
+            pause(100);
+            at(&mut qmp, 400, 300)?;
+            pause(100);
+            at(&mut qmp, 300, 250)?;
+            pause(100);
+            qmp.mouse_button("right", false)?;
+            pause(400);
+            vm.wait_for("rio-menu-move-ok", 20)?;
+            // Resize it to (600,400)-(900,700).
+            item(&mut qmp, 850, 150, 1)?;
+            click3(&mut qmp, 200, 200)?;
+            at(&mut qmp, 600, 400)?;
+            pause(200);
+            qmp.mouse_button("right", true)?;
+            pause(200);
+            at(&mut qmp, 900, 700)?;
+            pause(200);
+            qmp.mouse_button("right", false)?;
+            pause(600);
+            vm.wait_for("rio-menu-resize-ok", 20)?;
+            // Hide it.
+            item(&mut qmp, 850, 100, 4)?;
+            click3(&mut qmp, 750, 550)?;
+            vm.wait_for("rio-menu-hide-ok", 20)?;
+            vm.wait_for("rio-menu-exit-ok", 30)?;
+            vm.wait_for("rio-menu-hangup-ok", 30)?;
+            vm.halt_and_wait(30);
+            let _ = fs::remove_file(&qmp_sock);
+            Ok(())
+        })();
+        match step {
+            Ok(()) => println!("xtask: {name} test: PASS"),
+            Err(e) => {
+                println!("xtask: {name} test: FAIL: {e}");
+                failed.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stages `BOOT{X64,AA64}.EFI`, `planr/{kernel,boot.arc,plan9.ini}`, and
 /// per-arch `planr/<arch>/{kernel,boot.arc,plan9.ini}` into `dir`.
 fn stage_tftp_dir(built: &[Built], config: &str, dir: &Path) -> Result<(), String> {
@@ -1641,6 +1786,9 @@ fn test(opts: &Opts) -> Result<(), String> {
     }
     if opts.only.as_deref().is_none_or(|n| n == "gui-rio") {
         run_gui_rio_test(&built, opts.timeout, &mut failed)?;
+    }
+    if opts.only.as_deref().is_none_or(|n| n == "rio-menu") {
+        run_rio_menu_test(&built, opts.timeout, &mut failed)?;
     }
     if opts.only.as_deref().is_none_or(|n| n == "usb-hotplug") {
         run_usb_hotplug_test(&built, opts.timeout, &mut failed)?;

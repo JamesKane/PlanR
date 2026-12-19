@@ -541,7 +541,8 @@ impl Fs for WsysFs {
 /// `hide`, `unhide`, `current`, `delete`) and sends [`RioCmd`] to the UI loop.
 #[allow(clippy::too_many_lines)]
 fn dispatch_wctl(st: &RioState, win_id: Option<u32>, text: &str) -> SrvResult<()> {
-    let toks: Vec<&str> = text.split_ascii_whitespace().collect();
+    let owned = tokenize(text);
+    let toks: Vec<&str> = owned.iter().map(String::as_str).collect();
     if toks.is_empty() {
         return Ok(());
     }
@@ -587,8 +588,9 @@ fn dispatch_wctl(st: &RioState, win_id: Option<u32>, text: &str) -> SrvResult<()
                     _ => break,
                 }
             }
+            // Run by `rc -c`, each word quoted so it reaches the command as it was written.
             let cmd = if i < toks.len() {
-                Some(toks[i..].join(" "))
+                Some(toks[i..].iter().map(|t| rc_quote(t)).collect::<Vec<_>>().join(" "))
             } else {
                 None
             };
@@ -644,6 +646,62 @@ fn dispatch_wctl(st: &RioState, win_id: Option<u32>, text: &str) -> SrvResult<()
         }
         _ => Err("unrecognized wctl command".into()),
     }
+}
+
+/// Splits `text` into words as Plan 9 `tokenize` does: white space separates, a `'` starts a
+/// quoted run in which white space is kept and `''` is one `'`.
+fn tokenize(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut have = false;
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    cur.push('\'');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '\'' {
+            quoted = true;
+            have = true;
+        } else if c.is_ascii_whitespace() {
+            if have {
+                out.push(core::mem::take(&mut cur));
+                have = false;
+            }
+        } else {
+            cur.push(c);
+            have = true;
+        }
+    }
+    if have {
+        out.push(cur);
+    }
+    out
+}
+
+/// `word` as one `rc` word: as it is if it needs no quoting.
+fn rc_quote(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./-:=,+@%".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        return String::from(word);
+    }
+    let mut q = String::from("'");
+    for c in word.chars() {
+        if c == '\'' {
+            q.push('\'');
+        }
+        q.push(c);
+    }
+    q.push('\'');
+    q
 }
 
 fn slice_at(bytes: &[u8], offset: u64, buf: &mut [u8]) -> usize {

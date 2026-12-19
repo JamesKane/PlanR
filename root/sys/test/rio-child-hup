@@ -1,0 +1,8 @@
+#!/bin/rc
+# A window command for the rio-menu test: say it ran, then wait to be hung up.
+fn sighup {
+	echo rio-menu-hup >'#c/kmesg'
+	exit
+}
+echo rio-menu-ran-hup >'#c/kmesg'
+sleep 100000

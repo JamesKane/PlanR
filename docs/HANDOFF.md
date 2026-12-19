@@ -1967,3 +1967,29 @@ layout or a non-512 sector size. None of it has run on the boards.
   192.168.0.30 were stale on 2026-12-18).
 - **Boot entries:** add our own and use BootNext; never edit Fedora's.
 - **Before experimenting** on hardware, read the ground truth.
+
+## rio against 9front (2026-12-19)
+
+A review of `cmd/rio` against 9front's `sys/src/cmd/rio` found it much smaller (1.9k lines vs 6k)
+and missing a lot; the plan is three phases (menus and window lifecycle, then border
+drag/reshape plus wctl and /dev files, then a port of 9front's text-window model from `wind.c`).
+
+Phase 1 is done:
+- New boot test `rio-menu` (`xtask`, `root/sys/test/rio-menu`, `rio-child-*`): injects pointer
+  buttons over QMP (`QmpClient::mouse_button`) and checks New, Delete, Move, Resize, Hide, a
+  window closing when its command exits, and Delete hanging up its command, on both
+  architectures. The menu itself worked in QEMU before any change; what the board showed as
+  "selections do nothing" was probably the missing feedback below, but that has not been
+  reproduced on the board.
+- Sweep and pick have feedback now: crosshair, sight, box and skull cursors (`cursors.rs`, from
+  `rio/data.c`), and an outline that follows a sweep or drag. Move now grabs the window and
+  drags it while button 3 is held, as 9front does. The menu gained Exit, and lists windows
+  covered by others as well as hidden ones.
+- Menus and sweeps read the mouse from the same ordered stream as everything else (`RioApp::modal`),
+  so a release can no longer be taken by the wrong queue. Whether this cured anything seen on
+  the board is not known.
+- A window is deleted when every process that had its `/dev` has exited; Delete posts `hangup`
+  to its note group and Del posts `interrupt`.
+- The click that raises an unfocused window is swallowed until the buttons are up.
+- `wctl new` splits its words as Plan 9 `tokenize` does (single quotes), so quoted arguments
+  survive.
