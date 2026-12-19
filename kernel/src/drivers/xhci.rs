@@ -1706,6 +1706,7 @@ fn wire_msi(cx: &AttachCx) -> (Option<usize>, Option<IrqGrant>) {
     let Ok(pdev) = pci::device(cx.id) else {
         return (None, None);
     };
+    pci::disable_msi(pdev.addr);
     let slot = NEXT_IRQ_SLOT.fetch_add(1, Ordering::AcqRel);
     if slot >= MAX_IRQ_SLOTS {
         return (None, None);

@@ -225,6 +225,22 @@ pub(crate) fn find_cap(addr: PciAddr, cap_id: u8) -> Option<u8> {
         .map(|(_, off)| off)
 }
 
+/// Turns off MSI and MSI-X on the function, so a vector programmed by an earlier attach (whose
+/// handler is gone) cannot fire. Call at the start of an attach, before the device is brought up.
+pub(crate) fn disable_msi(addr: PciAddr) {
+    if let Some(cap) = find_cap(addr, 0x05) {
+        let base = u16::from(cap);
+        let ctl = read16(addr, base + 2);
+        write16(addr, base + 2, ctl & !1);
+    }
+    if let Some(cap) = find_cap(addr, 0x11) {
+        let base = u16::from(cap);
+        let ctl = read16(addr, base + 2);
+        // Enable off, function mask on.
+        write16(addr, base + 2, (ctl & !(1 << 15)) | (1 << 14));
+    }
+}
+
 /// Programs a single PCI MSI vector (capability `0x05`) for `target`.
 #[allow(dead_code)]
 pub(crate) fn enable_msi(addr: PciAddr, target: MsiTarget) -> Result<()> {

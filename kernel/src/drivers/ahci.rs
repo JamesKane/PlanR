@@ -17,6 +17,8 @@ use crate::port::devmgr::{self, AttachCx, DriverBinding, StopCx};
 use crate::port::devsd::{self, SdDevice};
 use crate::port::dma::{DmaBuf, KernelMmio};
 use crate::port::error::Result;
+use crate::port::iowait;
+use crate::port::irq::{self, IrqGrant};
 use crate::port::lock::SpinLock;
 use crate::port::pci;
 
@@ -50,6 +52,11 @@ const P_SSTS: usize = 0x28;
 const P_SCTL: usize = 0x2c;
 const P_SERR: usize = 0x30;
 const P_CI: usize = 0x38;
+
+/// `PxIE`: device-to-host FIS, PIO setup, DMA setup and set-device-bits completions.
+const P_IE_COMPLETION: u32 = 0xf;
+/// `PxIE`: task file error, host bus fatal, host bus data and interface fatal errors.
+const P_IE_ERRORS: u32 = 0xf << 27;
 
 const P_CMD_ST: u32 = 1 << 0;
 const P_CMD_SUD: u32 = 1 << 1;
@@ -154,6 +161,12 @@ impl PortInner {
         self.start_cmd()
     }
 
+    fn recover_logged(&mut self) {
+        if let Err(e) = self.recover() {
+            crate::println!("ahci: port {} recovery failed: {}", self.port, e.as_str());
+        }
+    }
+
     fn exec(&mut self, ata_cmd: u8, lba: u64, count: u16, data_len: usize, is_write: bool) -> Result<()> {
         let res = self.exec_once(ata_cmd, lba, count, data_len, is_write);
         if res.is_err() {
@@ -167,6 +180,45 @@ impl PortInner {
     }
 
     fn exec_once(&mut self, ata_cmd: u8, lba: u64, count: u16, data_len: usize, is_write: bool) -> Result<()> {
+        self.issue(ata_cmd, lba, count, data_len, is_write)?;
+        for _ in 0..50_000_000u32 {
+            if self.done()?.is_some() {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err("ahci command timed out".into())
+    }
+
+    /// Clears the controller-level pending bit for this port (write one to clear), so the next
+    /// port event raises the interrupt again.
+    fn ack_hba(&self) {
+        let _ = self.hba.is().write(self.hba.mmio(), 1 << self.port);
+    }
+
+    /// One look at the command issued by [`PortInner::issue`]: `Ok(None)` while it runs.
+    fn done(&mut self) -> Result<Option<()>> {
+        let ci = self.pread(P_CI)?;
+        let is = self.pread(P_IS)?;
+        // TFES (30), HBFS (29), HBDS (28), IFS (27): all fatal to the command.
+        if is & (0xf << 27) != 0 {
+            let _ = self.pwrite(P_IS, is);
+            self.ack_hba();
+            return Err("ahci task file error".into());
+        }
+        if ci & 1 == 0 {
+            let _ = self.pwrite(P_IS, is);
+            self.ack_hba();
+            if self.pread(P_TFD)? & P_TFD_ERR != 0 {
+                return Err("ahci command error".into());
+            }
+            return Ok(Some(()));
+        }
+        Ok(None)
+    }
+
+    /// Builds and issues one command in slot 0, without waiting for it.
+    fn issue(&mut self, ata_cmd: u8, lba: u64, count: u16, data_len: usize, is_write: bool) -> Result<()> {
         // Wait for port idle (BSY=0, DRQ=0).
         let mut idle = false;
         for _ in 0..5_000_000u32 {
@@ -236,25 +288,7 @@ impl PortInner {
         fence(Ordering::SeqCst);
 
         self.pwrite(P_CI, 1)?;
-        for _ in 0..50_000_000u32 {
-            let ci = self.pread(P_CI)?;
-            let is = self.pread(P_IS)?;
-            // TFES (30), HBFS (29), HBDS (28), IFS (27): all fatal to the command.
-            if is & (0xf << 27) != 0 {
-                // Task file error status
-                let _ = self.pwrite(P_IS, is);
-                return Err("ahci task file error".into());
-            }
-            if ci & 1 == 0 {
-                let _ = self.pwrite(P_IS, is);
-                if self.pread(P_TFD)? & P_TFD_ERR != 0 {
-                    return Err("ahci command error".into());
-                }
-                return Ok(());
-            }
-            core::hint::spin_loop();
-        }
-        Err("ahci command timed out".into())
+        Ok(())
     }
 }
 
@@ -263,6 +297,79 @@ struct AhciDev {
     model: String,
     serial: String,
     inner: SpinLock<Option<PortInner>>,
+    /// One gate per controller: its ports share an interrupt, and commands go one at a time.
+    gate: &'static iowait::IoGate,
+}
+
+/// A command is allowed this long (a drive may be spinning up or retrying).
+const CMD_TIMEOUT_NS: u64 = 5_000_000_000;
+
+impl AhciDev {
+    fn run_chunk(&self, ata_cmd: u8, lba: u64, data: &mut [u8], is_write: bool) -> Result<()> {
+        let mut op = AhciOp {
+            dev: self,
+            ata_cmd,
+            lba,
+            data,
+            is_write,
+        };
+        self.gate.run(&mut op, CMD_TIMEOUT_NS)
+    }
+}
+
+/// One DMA command, run by the controller's gate. Each method takes the port lock for its own
+/// short step and never holds it across the wait. An error or timeout resets the port, as the
+/// spinning path does, so its buffers are safe to reuse.
+struct AhciOp<'a> {
+    dev: &'a AhciDev,
+    ata_cmd: u8,
+    lba: u64,
+    data: &'a mut [u8],
+    is_write: bool,
+}
+
+impl iowait::IoOp for AhciOp<'_> {
+    fn start(&mut self) -> Result<()> {
+        let mut guard = self.dev.inner.lock();
+        let inner = guard.as_mut().ok_or("ahci detached")?;
+        if self.is_write {
+            inner.io_buf.as_mut_slice()[..self.data.len()].copy_from_slice(self.data);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let count = (self.data.len() / 512) as u16;
+        let r = inner.issue(self.ata_cmd, self.lba, count, self.data.len(), self.is_write);
+        if r.is_err() {
+            inner.recover_logged();
+        }
+        r
+    }
+
+    fn poll(&mut self) -> Option<Result<()>> {
+        let mut guard = self.dev.inner.lock();
+        let Some(inner) = guard.as_mut() else {
+            return Some(Err("ahci detached".into()));
+        };
+        match inner.done() {
+            Ok(None) => None,
+            Ok(Some(())) => {
+                if !self.is_write {
+                    inner.io_buf.sync_for_cpu();
+                    self.data.copy_from_slice(&inner.io_buf.as_slice()[..self.data.len()]);
+                }
+                Some(Ok(()))
+            }
+            Err(e) => {
+                inner.recover_logged();
+                Some(Err(e))
+            }
+        }
+    }
+
+    fn timed_out(&mut self) {
+        if let Some(inner) = self.dev.inner.lock().as_mut() {
+            inner.recover_logged();
+        }
+    }
 }
 
 impl SdDevice for AhciDev {
@@ -282,17 +389,11 @@ impl SdDevice for AhciDev {
         if !buf.len().is_multiple_of(512) {
             return Err("unaligned ahci read".into());
         }
-        let mut guard = self.inner.lock();
-        let inner = guard.as_mut().ok_or("ahci detached")?;
         let mut off = 0usize;
         while off < buf.len() {
             let take = (buf.len() - off).min(MAX_XFER);
-            #[allow(clippy::cast_possible_truncation)]
-            let count = (take / 512) as u16;
             let cur_lba = lba + (off / 512) as u64;
-            inner.exec(ATA_CMD_READ_DMA_EXT, cur_lba, count, take, false)?;
-            inner.io_buf.sync_for_cpu();
-            buf[off..off + take].copy_from_slice(&inner.io_buf.as_slice()[..take]);
+            self.run_chunk(ATA_CMD_READ_DMA_EXT, cur_lba, &mut buf[off..off + take], false)?;
             off += take;
         }
         Ok(())
@@ -302,35 +403,37 @@ impl SdDevice for AhciDev {
         if !buf.len().is_multiple_of(512) {
             return Err("unaligned ahci write".into());
         }
-        let mut guard = self.inner.lock();
-        let inner = guard.as_mut().ok_or("ahci detached")?;
         let mut off = 0usize;
+        let mut tmp = alloc::vec![0u8; buf.len().min(MAX_XFER)];
         while off < buf.len() {
             let take = (buf.len() - off).min(MAX_XFER);
-            #[allow(clippy::cast_possible_truncation)]
-            let count = (take / 512) as u16;
+            tmp[..take].copy_from_slice(&buf[off..off + take]);
             let cur_lba = lba + (off / 512) as u64;
-            inner.io_buf.as_mut_slice()[..take].copy_from_slice(&buf[off..off + take]);
-            inner.exec(ATA_CMD_WRITE_DMA_EXT, cur_lba, count, take, true)?;
+            self.run_chunk(ATA_CMD_WRITE_DMA_EXT, cur_lba, &mut tmp[..take], true)?;
             off += take;
         }
         Ok(())
     }
 
     fn flush(&self) -> Result<()> {
-        let mut guard = self.inner.lock();
-        let inner = guard.as_mut().ok_or("ahci detached")?;
-        inner.exec(ATA_CMD_FLUSH_EXT, 0, 0, 0, false)
+        self.run_chunk(ATA_CMD_FLUSH_EXT, 0, &mut [], false)
     }
 }
 
 struct AhciBinding {
     units: Vec<(String, Arc<AhciDev>)>,
     hba: Option<Arc<HbaRegs<KernelMmio>>>,
+    /// Held so the vector is released when the binding goes.
+    _irq: Option<IrqGrant>,
 }
 
 impl DriverBinding for AhciBinding {
     fn stop(&mut self, _cx: &mut StopCx) {
+        // No more interrupts: the rest of the shutdown (the flush) polls.
+        if let Some(hba) = &self.hba {
+            let ghc = hba.ghc().read(hba.mmio()).unwrap_or(GHC_AE);
+            let _ = hba.ghc().write(hba.mmio(), ghc & !GHC_IE);
+        }
         for (name, dev) in self.units.drain(..) {
             devsd::unregister_unit(&name);
             if let Some(mut inner) = dev.inner.lock().take() {
@@ -377,8 +480,34 @@ fn parse_identify(id: &[u8]) -> (u64, String, String) {
     (sectors, model, serial)
 }
 
+/// MSI handler: only wakes the waiter, which polls the port itself.
+fn ahci_irq(slot: usize) {
+    iowait::irq(slot);
+}
+
+/// The controller's gate, armed if an MSI or MSI-X vector now reaches it.
+fn wire_irq(owner: devtree::DeviceId, pdev: &pci::PciDevice) -> (&'static iowait::IoGate, Option<IrqGrant>) {
+    let Some((slot, gate)) = iowait::alloc_gate() else {
+        return (iowait::private_gate(), None);
+    };
+    let Ok((target, grant)) = irq::alloc_msi(Some(owner), pdev.addr.requester_id(), 0, "ahci", ahci_irq, slot) else {
+        return (gate, None);
+    };
+    if pci::enable_msi(pdev.addr, target).is_ok() || pci::enable_msix(pdev, 0, target).is_ok() {
+        gate.arm();
+        (gate, Some(grant))
+    } else {
+        (gate, None)
+    }
+}
+
 /// Brings up one SATA port. `Ok(None)` is a port with no usable ATA disk.
-fn probe_port(cx: &AttachCx, hba: &Arc<HbaRegs<KernelMmio>>, port: usize) -> Result<Option<Arc<AhciDev>>> {
+fn probe_port(
+    cx: &AttachCx,
+    hba: &Arc<HbaRegs<KernelMmio>>,
+    port: usize,
+    gate: &'static iowait::IoGate,
+) -> Result<Option<Arc<AhciDev>>> {
     let mem = DmaBuf::alloc(Some(cx.id), 4096)?;
     let io_buf = DmaBuf::alloc(Some(cx.id), MAX_XFER)?;
     let mut inner = PortInner {
@@ -436,6 +565,7 @@ fn probe_port(cx: &AttachCx, hba: &Arc<HbaRegs<KernelMmio>>, port: usize) -> Res
         model,
         serial,
         inner: SpinLock::new(Some(inner)),
+        gate,
     })))
 }
 
@@ -448,6 +578,7 @@ fn logical_sector_is_512(id: &[u8]) -> bool {
 
 fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let pdev = pci::device(cx.id)?;
+    pci::disable_msi(pdev.addr);
     pci::enable_bus_master(pdev.addr, true);
 
     let abar = pdev
@@ -465,7 +596,12 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         .map_err(|_| "ahci ghc write")?;
     let pi = hba.pi().read(hba.mmio()).map_err(|_| "ahci pi read")?;
 
+    // One MSI (or MSI-X) vector for the controller; ports are probed by polling and switch to
+    // it once they are up. Without it the waiter spins.
+    let (gate, irq_grant) = wire_irq(cx.id, &pdev);
+
     let mut units = Vec::new();
+    let mut ports = Vec::new();
     for port in 0..32usize {
         if pi & (1 << port) == 0 {
             continue;
@@ -476,7 +612,7 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
             continue;
         }
 
-        let dev = match probe_port(cx, &hba, port) {
+        let dev = match probe_port(cx, &hba, port, gate) {
             Ok(Some(dev)) => dev,
             Ok(None) => continue,
             Err(e) => {
@@ -488,9 +624,24 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         let sd_name = format!("{}{}", cx.unit_name, units.len());
         let _gate = devsd::register_unit(&sd_name, dev.clone());
         units.push((sd_name, dev));
+        ports.push(port);
     }
 
-    Ok(Box::new(AhciBinding { units, hba: Some(hba) }))
+    if irq_grant.is_some() && !ports.is_empty() {
+        for &port in &ports {
+            let _ = hba
+                .mmio()
+                .write32(PORT_BASE + port * PORT_STRIDE + P_IE, P_IE_COMPLETION | P_IE_ERRORS);
+        }
+        let ghc = hba.ghc().read(hba.mmio()).unwrap_or(GHC_AE);
+        let _ = hba.ghc().write(hba.mmio(), ghc | GHC_AE | GHC_IE);
+    }
+
+    Ok(Box::new(AhciBinding {
+        units,
+        hba: Some(hba),
+        _irq: irq_grant,
+    }))
 }
 
 const SPEC: DriverSpec = DriverSpec {
@@ -533,6 +684,7 @@ pub(crate) mod ktests {
             unit.read_range(0, unit.sectors, off, &mut orig)
                 .map_err(|_| "sdE0 read failed")?;
             if unit.is_qemu_virtual() {
+                let irqs_before = crate::port::iowait::irq_count();
                 let _ = unit.write_ctl("rw");
                 unit.write_range(0, unit.sectors, off, &pattern)
                     .map_err(|_| "sdE0 write failed")?;
@@ -545,6 +697,9 @@ pub(crate) mod ktests {
                 unit.write_range(0, unit.sectors, off, &orig)
                     .map_err(|_| "sdE0 restore failed")?;
                 unit.dev.flush().map_err(|_| "sdE0 restore flush failed")?;
+                if crate::port::iowait::irq_count() == irqs_before {
+                    return Err("sdE0: no completion interrupt was taken".into());
+                }
                 true
             } else {
                 // Storage safety rule: NEVER write to physical SATA drives (e.g. RAID data disks).

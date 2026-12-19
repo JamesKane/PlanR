@@ -1886,17 +1886,31 @@ Fixed:
   `devip::wake_rx`, as `rge` does, so a frame is served at once instead of at
   `ipkproc`'s 5 ms tick. If the device refuses the vector it stays polled.
 
+- **Storage completion waits on an interrupt (NVMe, AHCI, virtio-blk).**
+  `port/iowait.rs` is the shared piece: a driver's command is an `IoOp`
+  (`start`, `poll`, `timed_out`), and `IoGate::run` serializes them, spins for
+  4000 looks, then sleeps in slices of at most 2 ms. Each step takes the
+  device's spin lock itself and nothing sleeps with it held. Completion never
+  depends on the interrupt: after every slice, interrupt or clock, the waiter
+  polls the device itself, so a lost MSI costs up to 2 ms. A caller that cannot
+  sleep (interrupts off, no thread) spins instead. One MSI-X/MSI vector per
+  device (NVMe: the I/O completion queue, IEN set; virtio-blk: queue 0; AHCI:
+  one per controller, shared by its ports, with `PxIE` and `GHC.IE` set after
+  probing and cleared at stop). The AHCI global `IS` bit is cleared with `PxIS`
+  so the next completion raises the MSI again. The NVMe and AHCI ktests fail unless a completion interrupt is taken
+  on QEMU's scratch disks (`iowait::irq_count`). Each attach first turns MSI and
+  MSI-X off on the function (`pci::disable_msi`): after a reset the old vector
+  stays programmed, and a re-attached controller fired it with no handler and
+  panicked the kernel. A device with no vector (or when
+  the 32 gates are used up) keeps a private gate and spins, as before. One
+  degenerate case remains: a spinning caller that finds a sleeping caller's
+  command in flight, on a single CPU with interrupts off, waits out the 2 s
+  timeout and returns an error rather than hanging.
+- **Legacy INTx.** `irq::claim_gsi` still has no callers. A device with no MSI
+  would need its pin routed through ACPI `_PRT`; every device we drive has MSI,
+  so none needs it.
+
 Not done:
-- **Storage completion is still polled (NVMe, AHCI, virtio-blk).** Each waits
-  for its completion by spinning on a status word, up to a timeout, with the
-  device lock held. Waiting on an interrupt instead means sleeping with that lock
-  held, so the lock must become a `QLock`, and every caller that cannot sleep
-  (early boot, a spin lock held above it, shutdown) needs a spinning path that
-  cannot deadlock against a sleeping holder on the same CPU. That is a change to
-  the path under the root file system, and it has only QEMU to test on.
-- **Legacy INTx.** `irq::claim_gsi` has no callers. A device with no MSI would
-  need its pin routed through ACPI `_PRT`; every device we drive has MSI, so none
-  needs it yet.
 - **Consumer-page keys** (volume, media) from a descriptor keyboard.
 
 The oracle test `rc/pipefd` is flaky (seen once failing on amd64, passing on

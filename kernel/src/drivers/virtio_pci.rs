@@ -118,6 +118,17 @@ impl Virtqueue {
     /// Submits a 3-descriptor chain (header, payload, status) and waits for
     /// completion.
     pub(crate) fn exec_chain(&mut self, notify: &KernelMmio, descs: &[(u64, u32, u16)]) -> Result<()> {
+        self.submit_chain(notify, descs)?;
+        if self.wait_used(self.last_used.wrapping_add(1)) {
+            return Ok(());
+        }
+        self.stale = true;
+        Err("virtio request timed out".into())
+    }
+
+    /// Posts a chain and rings the doorbell without waiting; [`Virtqueue::try_complete`] sees it
+    /// finish. One request at a time: the caller serializes.
+    pub(crate) fn submit_chain(&mut self, notify: &KernelMmio, descs: &[(u64, u32, u16)]) -> Result<()> {
         if descs.is_empty() || descs.len() > usize::from(self.size) {
             return Err("virtio descriptor chain out of bounds".into());
         }
@@ -155,13 +166,24 @@ impl Virtqueue {
         notify
             .write16(self.notify_off, self.qidx)
             .map_err(|_| "virtio notify write failed")?;
+        Ok(())
+    }
 
+    /// Whether the request posted by [`Virtqueue::submit_chain`] has finished; records it consumed.
+    pub(crate) fn try_complete(&mut self) -> bool {
         let want = self.last_used.wrapping_add(1);
-        if self.wait_used(want) {
-            return Ok(());
+        if self.used_idx() == want {
+            self.last_used = want;
+            true
+        } else {
+            false
         }
+    }
+
+    /// The caller gave up on the posted request: the device may still complete it, so the next
+    /// submission waits for that first.
+    pub(crate) fn mark_stale(&mut self) {
         self.stale = true;
-        Err("virtio request timed out".into())
     }
 
     /// Spins until the used index reaches `want`; records it as consumed.
@@ -228,6 +250,7 @@ impl VirtioPci {
     /// Discovers modern Virtio 1.x PCI capabilities, resets the device, and
     /// negotiates `VIRTIO_F_VERSION_1` plus `driver_features_lo`.
     pub(crate) fn init(owner: DeviceId, dev: &PciDevice, driver_features_lo: u32) -> Result<Self> {
+        pci::disable_msi(dev.addr);
         pci::enable_bus_master(dev.addr, false);
 
         let mut common_loc = None;

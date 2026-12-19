@@ -17,6 +17,8 @@ use crate::port::devmgr::{self, AttachCx, DriverBinding, StopCx};
 use crate::port::devsd::{self, SdDevice};
 use crate::port::dma::{DmaBuf, KernelMmio};
 use crate::port::error::Result;
+use crate::port::iowait;
+use crate::port::irq::{self, IrqGrant};
 use crate::port::lock::SpinLock;
 use crate::port::pci;
 
@@ -96,8 +98,9 @@ impl QueuePair {
         0x1000 + (usize::from(self.qid) * 2 + 1) * stride
     }
 
+    /// Posts a command and returns its id; completion is seen by [`QueuePair::check`].
     #[allow(clippy::too_many_arguments)]
-    fn submit_and_wait(
+    fn submit(
         &mut self,
         mmio: &KernelMmio,
         stride: usize,
@@ -108,7 +111,7 @@ impl QueuePair {
         cdw10: u32,
         cdw11: u32,
         cdw12: u32,
-    ) -> Result<u32> {
+    ) -> Result<u16> {
         // A previous command timed out: wait for its completion before
         // reusing the queue or its data buffers.
         if self.stale_cid.is_some() {
@@ -135,6 +138,24 @@ impl QueuePair {
         mmio.write32(self.sq_doorbell_off(stride), u32::from(self.sq_tail))
             .map_err(|_| "nvme sq doorbell write failed")?;
 
+        Ok(cid)
+    }
+
+    /// Posts a command and polls for it, for the admin queue and set-up.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_and_wait(
+        &mut self,
+        mmio: &KernelMmio,
+        stride: usize,
+        opcode: u8,
+        nsid: u32,
+        prp1: u64,
+        prp2: u64,
+        cdw10: u32,
+        cdw11: u32,
+        cdw12: u32,
+    ) -> Result<u32> {
+        let cid = self.submit(mmio, stride, opcode, nsid, prp1, prp2, cdw10, cdw11, cdw12)?;
         if let Some(dw0) = self.wait_completion(mmio, stride, cid)? {
             Ok(dw0)
         } else {
@@ -147,38 +168,49 @@ impl QueuePair {
     /// completion of the earlier timed-out command is consumed on the way.
     fn wait_completion(&mut self, mmio: &KernelMmio, stride: usize, cid: u16) -> Result<Option<u32>> {
         for _ in 0..50_000_000u32 {
-            let cq_off = usize::from(self.cq_head) * 16;
-            self.cq.sync_for_cpu();
-            let s = self.cq.as_slice();
-            let status_phase = u16::from_le_bytes([s[cq_off + 14], s[cq_off + 15]]);
-            if (status_phase & 1) == self.cq_phase {
-                let dw0 = u32::from_le_bytes([s[cq_off], s[cq_off + 1], s[cq_off + 2], s[cq_off + 3]]);
-                let cqe_cid = u16::from_le_bytes([s[cq_off + 12], s[cq_off + 13]]);
-                let sc = (status_phase >> 1) & 0x7fff;
-
-                self.cq_head += 1;
-                if self.cq_head == Q_DEPTH {
-                    self.cq_head = 0;
-                    self.cq_phase ^= 1;
-                }
-                mmio.write32(self.cq_doorbell_off(stride), u32::from(self.cq_head))
-                    .map_err(|_| "nvme cq doorbell write failed")?;
-
-                if self.stale_cid == Some(cqe_cid) && cqe_cid != cid {
-                    self.stale_cid = None;
-                    continue;
-                }
-                if cqe_cid != cid {
-                    return Err("nvme completion cid mismatch".into());
-                }
-                if sc != 0 {
-                    return Err("nvme command failed".into());
-                }
+            if let Some(dw0) = self.check(mmio, stride, cid)? {
                 return Ok(Some(dw0));
             }
             core::hint::spin_loop();
         }
         Ok(None)
+    }
+
+    /// One look at the completion queue for command `cid`: `Ok(None)` if it has not completed.
+    /// Completions of an earlier timed-out command are consumed on the way.
+    fn check(&mut self, mmio: &KernelMmio, stride: usize, cid: u16) -> Result<Option<u32>> {
+        loop {
+            let cq_off = usize::from(self.cq_head) * 16;
+            self.cq.sync_for_cpu();
+            let s = self.cq.as_slice();
+            let status_phase = u16::from_le_bytes([s[cq_off + 14], s[cq_off + 15]]);
+            if (status_phase & 1) != self.cq_phase {
+                return Ok(None);
+            }
+            let dw0 = u32::from_le_bytes([s[cq_off], s[cq_off + 1], s[cq_off + 2], s[cq_off + 3]]);
+            let cqe_cid = u16::from_le_bytes([s[cq_off + 12], s[cq_off + 13]]);
+            let sc = (status_phase >> 1) & 0x7fff;
+
+            self.cq_head += 1;
+            if self.cq_head == Q_DEPTH {
+                self.cq_head = 0;
+                self.cq_phase ^= 1;
+            }
+            mmio.write32(self.cq_doorbell_off(stride), u32::from(self.cq_head))
+                .map_err(|_| "nvme cq doorbell write failed")?;
+
+            if self.stale_cid == Some(cqe_cid) && cqe_cid != cid {
+                self.stale_cid = None;
+                continue;
+            }
+            if cqe_cid != cid {
+                return Err("nvme completion cid mismatch".into());
+            }
+            if sc != 0 {
+                return Err("nvme command failed".into());
+            }
+            return Ok(Some(dw0));
+        }
     }
 
     /// Waits for the completion of the command that timed out.
@@ -237,25 +269,66 @@ struct NvmeDev {
     model: String,
     serial: String,
     inner: SpinLock<Option<Inner>>,
+    gate: &'static iowait::IoGate,
 }
 
 impl NvmeDev {
     fn do_rw(&self, opcode: u8, lba: u64, data: &mut [u8], is_write: bool) -> Result<()> {
-        let mut guard = self.inner.lock();
-        let inner = guard.as_mut().ok_or("nvme detached")?;
         let ss = self.secsize as usize;
         let nblocks = data.len() / ss;
         if nblocks == 0 || data.len() > MAX_XFER {
             return Err("nvme transfer size out of bounds".into());
         }
+        let mut op = NvmeOp {
+            dev: self,
+            opcode,
+            lba,
+            nblocks,
+            data,
+            is_write,
+            cid: None,
+        };
+        self.gate.run(&mut op, iowait::TIMEOUT_NS)
+    }
+}
 
-        if is_write {
-            inner.io_buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+/// One `NVMe` command, run by the device's [`iowait::IoGate`]. Each method takes the device lock
+/// for its own short step and never holds it across the wait.
+struct NvmeOp<'a> {
+    dev: &'a NvmeDev,
+    opcode: u8,
+    lba: u64,
+    nblocks: usize,
+    data: &'a mut [u8],
+    is_write: bool,
+    cid: Option<u16>,
+}
+
+impl iowait::IoOp for NvmeOp<'_> {
+    fn start(&mut self) -> Result<()> {
+        let mut guard = self.dev.inner.lock();
+        let inner = guard.as_mut().ok_or("nvme detached")?;
+        if self.opcode == NVM_OP_FLUSH {
+            self.cid = Some(inner.io.submit(
+                inner.regs.mmio(),
+                inner.stride,
+                NVM_OP_FLUSH,
+                self.dev.nsid,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )?);
+            return Ok(());
+        }
+        if self.is_write {
+            inner.io_buf.as_mut_slice()[..self.data.len()].copy_from_slice(self.data);
         }
         inner.io_buf.sync_for_device();
 
         let prp1 = inner.io_buf.phys();
-        let pages = data.len().div_ceil(PAGE_SIZE);
+        let pages = self.data.len().div_ceil(PAGE_SIZE);
         let prp2 = if pages <= 1 {
             0
         } else if pages == 2 {
@@ -271,29 +344,48 @@ impl NvmeDev {
         };
 
         #[allow(clippy::cast_possible_truncation)]
-        let cdw10 = lba as u32;
+        let cdw10 = self.lba as u32;
         #[allow(clippy::cast_possible_truncation)]
-        let cdw11 = (lba >> 32) as u32;
+        let cdw11 = (self.lba >> 32) as u32;
         #[allow(clippy::cast_possible_truncation)]
-        let cdw12 = (nblocks - 1) as u32;
-
-        inner.io.submit_and_wait(
+        let cdw12 = (self.nblocks - 1) as u32;
+        self.cid = Some(inner.io.submit(
             inner.regs.mmio(),
             inner.stride,
-            opcode,
-            self.nsid,
+            self.opcode,
+            self.dev.nsid,
             prp1,
             prp2,
             cdw10,
             cdw11,
             cdw12,
-        )?;
-
-        if !is_write {
-            inner.io_buf.sync_for_cpu();
-            data.copy_from_slice(&inner.io_buf.as_slice()[..data.len()]);
-        }
+        )?);
         Ok(())
+    }
+
+    fn poll(&mut self) -> Option<Result<()>> {
+        let cid = self.cid?;
+        let mut guard = self.dev.inner.lock();
+        let Some(inner) = guard.as_mut() else {
+            return Some(Err("nvme detached".into()));
+        };
+        match inner.io.check(inner.regs.mmio(), inner.stride, cid) {
+            Ok(None) => None,
+            Ok(Some(_)) => {
+                if !self.is_write && self.opcode != NVM_OP_FLUSH {
+                    inner.io_buf.sync_for_cpu();
+                    self.data.copy_from_slice(&inner.io_buf.as_slice()[..self.data.len()]);
+                }
+                Some(Ok(()))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn timed_out(&mut self) {
+        if let (Some(cid), Some(inner)) = (self.cid, self.dev.inner.lock().as_mut()) {
+            inner.io.stale_cid = Some(cid);
+        }
     }
 }
 
@@ -347,18 +439,24 @@ impl SdDevice for NvmeDev {
     }
 
     fn flush(&self) -> Result<()> {
-        let mut guard = self.inner.lock();
-        let inner = guard.as_mut().ok_or("nvme detached")?;
-        inner
-            .io
-            .submit_and_wait(inner.regs.mmio(), inner.stride, NVM_OP_FLUSH, self.nsid, 0, 0, 0, 0, 0)?;
-        Ok(())
+        let mut op = NvmeOp {
+            dev: self,
+            opcode: NVM_OP_FLUSH,
+            lba: 0,
+            nblocks: 0,
+            data: &mut [],
+            is_write: false,
+            cid: None,
+        };
+        self.gate.run(&mut op, iowait::TIMEOUT_NS)
     }
 }
 
 struct NvmeBinding {
     sd_name: String,
     dev: Arc<NvmeDev>,
+    /// Held so the vector is released when the binding goes.
+    _irq: Option<IrqGrant>,
 }
 
 impl DriverBinding for NvmeBinding {
@@ -388,9 +486,31 @@ fn wait_rdy(regs: &NvmeRegs<KernelMmio>, want: bool, timeout_ms: u64) -> Result<
     }
 }
 
+/// MSI handler: only wakes the waiter, which polls the queue itself.
+fn nvme_irq(slot: usize) {
+    iowait::irq(slot);
+}
+
+/// The device's gate, armed if an MSI-X or MSI vector now reaches it.
+fn wire_irq(owner: devtree::DeviceId, pdev: &pci::PciDevice) -> (&'static iowait::IoGate, Option<IrqGrant>) {
+    let Some((slot, gate)) = iowait::alloc_gate() else {
+        return (iowait::private_gate(), None);
+    };
+    let Ok((target, grant)) = irq::alloc_msi(Some(owner), pdev.addr.requester_id(), 0, "nvme", nvme_irq, slot) else {
+        return (gate, None);
+    };
+    if pci::enable_msix(pdev, 0, target).is_ok() || pci::enable_msi(pdev.addr, target).is_ok() {
+        gate.arm();
+        (gate, Some(grant))
+    } else {
+        (gate, None)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let pdev = pci::device(cx.id)?;
+    pci::disable_msi(pdev.addr);
     pci::enable_bus_master(pdev.addr, true);
 
     let bar0 = pdev
@@ -506,6 +626,13 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     }
     drop(ident_buf);
 
+    // One MSI-X (or MSI) vector for the I/O completion queue. Without it the waiter spins.
+    let (gate, irq_grant) = wire_irq(cx.id, &pdev);
+    if irq_grant.is_some() {
+        // MSI uses INTMS/INTMC; MSI-X ignores them. Unmask what attach masked.
+        let _ = regs.intmc().write(regs.mmio(), 0xffff_ffff);
+    }
+
     // Create I/O CQ (QID=1) and I/O SQ (QID=1).
     let io = QueuePair::alloc(cx.id, 1)?;
     admin.submit_and_wait(
@@ -516,7 +643,7 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         io.cq.phys(),
         0,
         (u32::from(Q_DEPTH - 1) << 16) | 1,
-        1, // PC=1, IEN=0
+        1 | if irq_grant.is_some() { 2 } else { 0 }, // PC=1, IEN when a vector is wired, IV=0
         0,
     )?;
     admin.submit_and_wait(
@@ -534,6 +661,7 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let io_buf = DmaBuf::alloc(Some(cx.id), MAX_XFER)?;
     let prp_list = DmaBuf::alloc(Some(cx.id), PAGE_SIZE)?;
     let dev = Arc::new(NvmeDev {
+        gate,
         nsid,
         sectors,
         secsize,
@@ -550,7 +678,11 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     });
     let sd_name = format!("{}0", cx.unit_name);
     let _gate = devsd::register_unit(&sd_name, dev.clone());
-    Ok(Box::new(NvmeBinding { sd_name, dev }))
+    Ok(Box::new(NvmeBinding {
+        sd_name,
+        dev,
+        _irq: irq_grant,
+    }))
 }
 
 use alloc::string::ToString as _;
@@ -596,6 +728,7 @@ pub(crate) mod ktests {
                 .map_err(|_| "sdN0 read failed")?;
             if unit.is_qemu_virtual() {
                 // QEMU virtual scratch NVMe: exercise 16 KiB PRP-list write, flush & restore.
+                let irqs_before = crate::port::iowait::irq_count();
                 let _ = unit.write_ctl("rw");
                 unit.write_range(0, unit.sectors, off, &pattern)
                     .map_err(|_| "sdN0 write failed")?;
@@ -608,6 +741,10 @@ pub(crate) mod ktests {
                 unit.write_range(0, unit.sectors, off, &orig)
                     .map_err(|_| "sdN0 restore failed")?;
                 unit.dev.flush().map_err(|_| "sdN0 restore flush failed")?;
+                // QEMU's controller does signal MSI-X; if none arrived the waits were all polled.
+                if crate::port::iowait::irq_count() == irqs_before {
+                    return Err("sdN0: no completion interrupt was taken".into());
+                }
                 true
             } else {
                 // Storage safety rule: NEVER write to a physical NVMe in ktests!

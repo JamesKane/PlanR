@@ -298,6 +298,7 @@ fn alloc_chunks(owner: devtree::DeviceId) -> Result<Vec<DmaBuf>> {
 #[allow(clippy::too_many_lines)]
 fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let pdev = pci::device(cx.id)?;
+    pci::disable_msi(pdev.addr);
     pci::enable_bus_master(pdev.addr, true);
 
     // Realtek RTL8125/8126 expose registers in the first memory BAR (usually BAR2).

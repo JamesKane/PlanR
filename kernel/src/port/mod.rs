@@ -34,6 +34,7 @@ pub(crate) mod error;
 pub(crate) mod exec;
 pub(crate) mod heap;
 pub(crate) mod intr;
+pub(crate) mod iowait;
 pub(crate) mod irq;
 pub(crate) mod ktest;
 pub(crate) mod lock;

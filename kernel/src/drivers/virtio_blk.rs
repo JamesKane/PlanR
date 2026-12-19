@@ -16,6 +16,8 @@ use crate::port::devmgr::{self, AttachCx, DriverBinding, StopCx};
 use crate::port::devsd::{self, SdDevice};
 use crate::port::dma::DmaBuf;
 use crate::port::error::Result;
+use crate::port::iowait;
+use crate::port::irq::{self, IrqGrant};
 use crate::port::lock::SpinLock;
 use crate::port::pci;
 
@@ -42,6 +44,7 @@ struct VirtioBlkDev {
     /// `VIRTIO_BLK_F_FLUSH` was negotiated.
     flush_ok: bool,
     inner: SpinLock<Option<Inner>>,
+    gate: &'static iowait::IoGate,
 }
 
 const DATA_OFF: usize = 512;
@@ -49,52 +52,91 @@ const MAX_XFER: usize = 32 * 1024; // 64 sectors per request
 
 impl VirtioBlkDev {
     fn do_io(&self, req_type: u32, lba: u64, data: &mut [u8], is_write: bool) -> Result<()> {
-        let mut guard = self.inner.lock();
+        let mut op = BlkOp {
+            dev: self,
+            req_type,
+            lba,
+            data,
+            is_write,
+        };
+        self.gate.run(&mut op, iowait::TIMEOUT_NS)
+    }
+}
+
+/// One virtio-blk request, run by the device's gate. Each method takes the device lock for its own
+/// short step and never holds it across the wait.
+struct BlkOp<'a> {
+    dev: &'a VirtioBlkDev,
+    req_type: u32,
+    lba: u64,
+    data: &'a mut [u8],
+    is_write: bool,
+}
+
+impl iowait::IoOp for BlkOp<'_> {
+    fn start(&mut self) -> Result<()> {
+        let mut guard = self.dev.inner.lock();
         let Inner { pci, vq, io_buf } = guard.as_mut().ok_or("virtio-blk detached")?;
 
         // Build 16-byte virtio_blk_req header.
         let buf = io_buf.as_mut_slice();
-        buf[0..4].copy_from_slice(&req_type.to_le_bytes());
+        buf[0..4].copy_from_slice(&self.req_type.to_le_bytes());
         buf[4..8].copy_from_slice(&0u32.to_le_bytes());
-        buf[8..16].copy_from_slice(&lba.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.lba.to_le_bytes());
         buf[16] = 0xff; // sentinel status
-        if is_write && !data.is_empty() {
-            buf[DATA_OFF..DATA_OFF + data.len()].copy_from_slice(data);
+        if self.is_write && !self.data.is_empty() {
+            buf[DATA_OFF..DATA_OFF + self.data.len()].copy_from_slice(self.data);
         }
         io_buf.sync_for_device();
 
         let hdr_phys = io_buf.phys();
         let status_phys = io_buf.phys() + 16;
-        if data.is_empty() {
-            vq.exec_chain(
+        if self.data.is_empty() {
+            vq.submit_chain(
                 pci.notify_mmio(),
                 &[(hdr_phys, 16, 0), (status_phys, 1, VRING_DESC_F_WRITE)],
-            )?;
+            )
         } else {
             let data_phys = io_buf.phys() + DATA_OFF as u64;
-            let data_flags = if is_write { 0 } else { VRING_DESC_F_WRITE };
+            let data_flags = if self.is_write { 0 } else { VRING_DESC_F_WRITE };
             #[allow(clippy::cast_possible_truncation)]
-            let data_len = data.len() as u32;
-            vq.exec_chain(
+            let data_len = self.data.len() as u32;
+            vq.submit_chain(
                 pci.notify_mmio(),
                 &[
                     (hdr_phys, 16, 0),
                     (data_phys, data_len, data_flags),
                     (status_phys, 1, VRING_DESC_F_WRITE),
                 ],
-            )?;
+            )
         }
+    }
 
+    fn poll(&mut self) -> Option<Result<()>> {
+        let mut guard = self.dev.inner.lock();
+        let Some(Inner { pci, vq, io_buf }) = guard.as_mut() else {
+            return Some(Err("virtio-blk detached".into()));
+        };
+        if !vq.try_complete() {
+            return None;
+        }
         pci.ack_isr();
         io_buf.sync_for_cpu();
         let status = io_buf.as_slice()[16];
         if status != VIRTIO_BLK_S_OK {
-            return Err("virtio-blk i/o error".into());
+            return Some(Err("virtio-blk i/o error".into()));
         }
-        if !is_write && !data.is_empty() {
-            data.copy_from_slice(&io_buf.as_slice()[DATA_OFF..DATA_OFF + data.len()]);
+        if !self.is_write && !self.data.is_empty() {
+            self.data
+                .copy_from_slice(&io_buf.as_slice()[DATA_OFF..DATA_OFF + self.data.len()]);
         }
-        Ok(())
+        Some(Ok(()))
+    }
+
+    fn timed_out(&mut self) {
+        if let Some(inner) = self.dev.inner.lock().as_mut() {
+            inner.vq.mark_stale();
+        }
     }
 }
 
@@ -150,6 +192,13 @@ impl SdDevice for VirtioBlkDev {
 struct VirtioBlkBinding {
     sd_name: String,
     dev: Arc<VirtioBlkDev>,
+    /// Held so the vector is released when the binding goes.
+    _irq: Option<IrqGrant>,
+}
+
+/// MSI-X handler: only wakes the waiter, which polls the used ring itself.
+fn blk_irq(slot: usize) {
+    iowait::irq(slot);
 }
 
 impl DriverBinding for VirtioBlkBinding {
@@ -169,6 +218,19 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let cap_lo = dev_cfg.read32(0).map_err(|_| "virtio-blk cap")?;
     let cap_hi = dev_cfg.read32(4).map_err(|_| "virtio-blk cap")?;
     let sectors = (u64::from(cap_hi) << 32) | u64::from(cap_lo);
+    // One MSI-X vector for the request queue; without it the waiter spins.
+    let (gate, irq_grant) = match iowait::alloc_gate() {
+        Some((slot, gate)) => {
+            match irq::alloc_msi(Some(cx.id), pdev.addr.requester_id(), 0, "virtio-blk", blk_irq, slot) {
+                Ok((target, grant)) if pci::enable_msix(&pdev, 0, target).is_ok() && vpci.set_queue_vector(0, 0) => {
+                    gate.arm();
+                    (gate, Some(grant))
+                }
+                _ => (gate, None),
+            }
+        }
+        None => (iowait::private_gate(), None),
+    };
     vpci.set_driver_ok()?;
 
     let io_buf = DmaBuf::alloc(Some(cx.id), DATA_OFF + MAX_XFER)?;
@@ -177,10 +239,15 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         sectors,
         flush_ok,
         inner: SpinLock::new(Some(Inner { pci: vpci, vq, io_buf })),
+        gate,
     });
     let sd_name = format!("{}0", cx.unit_name);
     let _gate = devsd::register_unit(&sd_name, dev.clone());
-    Ok(Box::new(VirtioBlkBinding { sd_name, dev }))
+    Ok(Box::new(VirtioBlkBinding {
+        sd_name,
+        dev,
+        _irq: irq_grant,
+    }))
 }
 
 const SPEC: DriverSpec = DriverSpec {
