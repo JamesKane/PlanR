@@ -143,14 +143,20 @@ impl KernelHost {
     }
 
     /// The virtual address for an aligned access of `bytes` at `addr`. RAM
-    /// is refused: firmware has no business poking it, and a wrong address
-    /// there would corrupt the kernel.
+    /// the allocator may hand out is refused: firmware has no business
+    /// poking it, and a wrong address there would corrupt the kernel.
     fn mmio(&mut self, addr: u64, bytes: u64) -> Result<u64, AmlError> {
         if !addr.is_multiple_of(bytes) {
             return Err(AmlError::BadRegion);
         }
         if mm::overlaps_usable(addr, bytes) {
             return Err(AmlError::RegionUnsupported);
+        }
+        // Memory the kernel already maps (reserved firmware RAM such as the
+        // variable block `GETV` reads) is read through that mapping: a second,
+        // device-attribute mapping of the same page would disagree with it.
+        if mm::in_direct_map(addr, bytes) {
+            return Ok(phys_to_virt(addr));
         }
         let page = addr & !0xfff;
         let va = if let Some(&va) = self.pages.get(&page) {
@@ -393,14 +399,16 @@ fn register_devices(devices: Vec<acpi::aml::AcpiDevice>, dbg2: Option<&(String, 
     let mut added = 0usize;
     let mut absent = 0usize;
     for dev in devices {
-        if !dev.is_present() {
-            absent += 1;
-            continue;
-        }
+        // The console is used whatever `_STA` says: firmware may hide its
+        // debug UART from the OS and still expect it to be the console.
         if console::input_irq().is_none()
             && let Some((want_ns, want_base)) = dbg2
         {
             try_resolve_dbg2_irq(&dev, want_ns, *want_base);
+        }
+        if !dev.is_present() {
+            absent += 1;
+            continue;
         }
         let Some(hid) = dev.hid else {
             continue;

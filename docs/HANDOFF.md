@@ -1795,6 +1795,13 @@ listed absent. That is correct, but it is the one change here whose effect on
 a real board matters: check the boot log's `absent by _STA` count and that the
 xHCI controllers (`PNP0D10`) the keyboard and mouse hang off are still present.
 
+**Known limits.** A buffer field over an `Arg` or `Local` follows whichever
+frame is current, not the frame that made it: `_OSC` creating `CDW1` over
+`Arg3` and then calling a helper that names `CDW1` would read the helper's own
+`Arg3`. No corpus method does. `loads_all_four_real_acpi_corpora` counts
+`PNP0D10` devices without checking `is_present()`, and under `NullHost` every
+`GETV`-gated device is absent, so it does not guard presence.
+
 **Not done.** `IndexField` and `BankField` declarations are skipped, as is
 `Load`/`LoadTable`; `Match`, `ObjectType`, `ToString`, `CopyObject` and the
 `ToDecimal/HexString` family are unimplemented (they now fail loudly if met).
