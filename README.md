@@ -2,6 +2,8 @@
 
 Plan R is a modern implementation of Plan 9 from Bell Labs, written in Rust.
 
+![](./oracle/screenshots/p6-rio-acme.png)
+
 It keeps what people actually use Plan 9 for day to day: per-process
 namespaces, everything-is-a-file-server, 9P, `rc`, `mk`, `acme`, `sam`,
 `rio`, the plumber, `cpu`/`import`/`exportfs` and factotum. It drops binary
