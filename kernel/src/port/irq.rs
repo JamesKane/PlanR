@@ -23,6 +23,8 @@ pub(crate) struct MsiTarget {
 pub(crate) struct IrqGrant {
     vector: usize,
     gsi: Option<u32>,
+    /// `(dev_id, event_id)` of an MSI to release on drop.
+    msi: Option<(u32, u32)>,
     owner: Option<DeviceId>,
 }
 
@@ -39,6 +41,9 @@ impl Drop for IrqGrant {
             arch::disable_gsi(gsi);
         }
         intr::unregister(self.vector);
+        if let Some((dev_id, event_id)) = self.msi {
+            arch::free_msi(dev_id, event_id, self.vector);
+        }
         if let Some(id) = self.owner {
             devmgr::ledger_sub_irq(id);
         }
@@ -66,6 +71,7 @@ pub(crate) fn alloc_msi(
         IrqGrant {
             vector: target.vector,
             gsi: None,
+            msi: Some((dev_id, event_id)),
             owner,
         },
     ))
@@ -94,6 +100,7 @@ pub(crate) fn claim_gsi(
     Ok(IrqGrant {
         vector,
         gsi: Some(gsi),
+        msi: None,
         owner,
     })
 }

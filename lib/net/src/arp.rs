@@ -87,6 +87,12 @@ impl ArpCache {
         (now_ms <= e.expires_ms).then_some(e.mac)
     }
 
+    /// Whether packets are queued waiting to learn `ip`'s MAC.
+    #[must_use]
+    pub fn is_awaited(&self, ip: Ipv4Addr) -> bool {
+        self.pending.contains_key(&ip)
+    }
+
     /// Inserts or refreshes an ARP mapping and returns any packets queued for `ip`.
     pub fn insert(&mut self, ip: Ipv4Addr, mac: MacAddr, now_ms: u64) -> Vec<(usize, Vec<u8>)> {
         self.entries.insert(

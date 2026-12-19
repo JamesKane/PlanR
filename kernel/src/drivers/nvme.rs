@@ -454,12 +454,36 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         .trim()
         .to_string();
 
-    // Identify Namespace 1 (CNS=0, NSID=1).
+    // The first active namespace (CNS=2 lists them in ascending order). A
+    // controller that does not answer the list gets namespace 1.
+    let nsid = match admin.submit_and_wait(
+        regs.mmio(),
+        stride,
+        ADMIN_OP_IDENTIFY,
+        0,
+        ident_buf.phys(),
+        0,
+        2, // CNS = Active Namespace ID list
+        0,
+        0,
+    ) {
+        Ok(_) => {
+            ident_buf.sync_for_cpu();
+            let b = ident_buf.as_slice();
+            match u32::from_le_bytes([b[0], b[1], b[2], b[3]]) {
+                0 => 1,
+                n => n,
+            }
+        }
+        Err(_) => 1,
+    };
+
+    // Identify that namespace (CNS=0).
     admin.submit_and_wait(
         regs.mmio(),
         stride,
         ADMIN_OP_IDENTIFY,
-        1,
+        nsid,
         ident_buf.phys(),
         0,
         0, // CNS = Identify Namespace
@@ -470,7 +494,7 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let ns = ident_buf.as_slice();
     let sectors = u64::from_le_bytes([ns[0], ns[1], ns[2], ns[3], ns[4], ns[5], ns[6], ns[7]]);
     if sectors == 0 {
-        return Err("nvme namespace 1 is empty".into());
+        return Err("nvme namespace is empty".into());
     }
     let flbas = usize::from(ns[26] & 0x0f);
     let lbaf_off = 128 + flbas * 4;
@@ -510,7 +534,7 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let io_buf = DmaBuf::alloc(Some(cx.id), MAX_XFER)?;
     let prp_list = DmaBuf::alloc(Some(cx.id), PAGE_SIZE)?;
     let dev = Arc::new(NvmeDev {
-        nsid: 1,
+        nsid,
         sectors,
         secsize,
         model: if model.is_empty() { String::from("nvme") } else { model },

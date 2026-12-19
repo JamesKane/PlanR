@@ -422,7 +422,8 @@ struct ItsState {
     cmd_va: u64,
     cmd_write: usize,
     rd_target: u64,
-    next_lpi: u32,
+    /// One bit per LPI in `intr::LPI_BASE..+LPI_COUNT` that has an ITS mapping.
+    lpi_used: [u64; intr::LPI_COUNT / 64],
     device_limit: u32,
     itt_entry_size: usize,
     iort: Option<acpi::Iort<'static>>,
@@ -652,7 +653,7 @@ fn init_its(madt: &Madt<'_>, iort: Option<acpi::Iort<'static>>) {
         cmd_va,
         cmd_write: 0,
         rd_target,
-        next_lpi: 8192,
+        lpi_used: [0; intr::LPI_COUNT / 64],
         device_limit,
         itt_entry_size,
         iort,
@@ -675,6 +676,41 @@ pub(crate) fn its_alloc_msi(dev_id: u32, event_id: u32) -> crate::port::error::R
     let Some(its) = guard.as_mut() else {
         return Err("no GICv3 ITS available".into());
     };
+    let its_dev_id = its_device_id(its, dev_id)?;
+
+    // The first LPI that no mapping holds and no handler owns. LPIs come
+    // back when a grant is dropped (`its_free_msi`), so the 256 are a limit
+    // on how many are live at once, not on how many were ever handed out.
+    let Some(idx) = (0..intr::LPI_COUNT)
+        .find(|&i| its.lpi_used[i / 64] & (1 << (i % 64)) == 0 && intr::is_free(intr::LPI_BASE + i))
+    else {
+        return Err("no free LPI vectors".into());
+    };
+    let lpi = u32::try_from(intr::LPI_BASE + idx).map_err(|_| "LPI out of range")?;
+
+    if !its.itts.contains_key(&its_dev_id) {
+        let itt_bytes = (256usize * its.itt_entry_size).max(4096);
+        let order = itt_bytes.div_ceil(4096).next_power_of_two().trailing_zeros() as usize;
+        let itt_phys = alloc_its_frames(order).ok_or("out of memory for ITT")?;
+        clean_dcache(phys_to_virt(itt_phys), 4096 << order);
+        its.cmd_mapd(its_dev_id, itt_phys, 7); // up to 256 events per device
+        its.itts.insert(its_dev_id, itt_phys);
+    }
+    its.cmd_mapti(its_dev_id, event_id, lpi, 0);
+    its.cmd_inv(its_dev_id, event_id);
+    its.cmd_sync();
+    its.lpi_used[idx / 64] |= 1 << (idx % 64);
+
+    Ok(crate::port::irq::MsiTarget {
+        addr: its.phys + GITS_TRANSLATER_OFF,
+        data: event_id,
+        vector: lpi as usize,
+    })
+}
+
+/// The ITS `DeviceID` for requester `dev_id` (`(segment << 16) | rid`): the
+/// IORT's mapping when there is one, else the RID itself.
+fn its_device_id(its: &ItsState, dev_id: u32) -> crate::port::error::Result<u32> {
     let segment = dev_id >> 16;
     let rid = dev_id & 0xffff;
     let its_dev_id = if let Some(ref iort) = its.iort
@@ -688,33 +724,25 @@ pub(crate) fn its_alloc_msi(dev_id: u32, event_id: u32) -> crate::port::error::R
     if its_dev_id >= its.device_limit {
         return Err("ITS device ID exceeds device table limit".into());
     }
+    Ok(its_dev_id)
+}
 
-    let mut lpi = its.next_lpi;
-    while !intr::is_free(lpi as usize) {
-        lpi += 1;
-        if lpi as usize >= intr::LPI_BASE + intr::LPI_COUNT {
-            return Err("no free LPI vectors".into());
-        }
-    }
-    its.next_lpi = lpi + 1;
-
-    if !its.itts.contains_key(&its_dev_id) {
-        let itt_bytes = (256usize * its.itt_entry_size).max(4096);
-        let order = itt_bytes.div_ceil(4096).next_power_of_two().trailing_zeros() as usize;
-        let itt_phys = alloc_its_frames(order).ok_or("out of memory for ITT")?;
-        clean_dcache(phys_to_virt(itt_phys), 4096 << order);
-        its.cmd_mapd(its_dev_id, itt_phys, 7); // up to 256 events per device
-        its.itts.insert(its_dev_id, itt_phys);
-    }
-    its.cmd_mapti(its_dev_id, event_id, lpi, 0);
-    its.cmd_inv(its_dev_id, event_id);
+/// Releases the LPI behind `(dev_id, event_id)`: DISCARD removes the
+/// mapping, so a device that keeps signalling reaches nothing, and the LPI
+/// can be handed out again.
+pub(crate) fn its_free_msi(dev_id: u32, event_id: u32, vector: usize) {
+    let mut guard = ITS.lock();
+    let Some(its) = guard.as_mut() else {
+        return;
+    };
+    let Ok(its_dev_id) = its_device_id(its, dev_id) else {
+        return;
+    };
+    its.submit([0x0f | (u64::from(its_dev_id) << 32), u64::from(event_id), 0, 0]);
     its.cmd_sync();
-
-    Ok(crate::port::irq::MsiTarget {
-        addr: its.phys + GITS_TRANSLATER_OFF,
-        data: event_id,
-        vector: lpi as usize,
-    })
+    if let Some(idx) = vector.checked_sub(intr::LPI_BASE).filter(|&i| i < intr::LPI_COUNT) {
+        its.lpi_used[idx / 64] &= !(1 << (idx % 64));
+    }
 }
 
 /// Sends SGI `id` to this CPU.

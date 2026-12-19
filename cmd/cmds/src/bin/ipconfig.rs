@@ -120,6 +120,7 @@ fn build_dhcp_packet(
     msg_type: u8,
     req_ip: Option<Ipv4Addr>,
     srv_id: Option<Ipv4Addr>,
+    ciaddr: Option<Ipv4Addr>,
 ) -> Vec<u8> {
     let mut pkt = alloc::vec![0u8; 240];
     pkt[0] = 1; // BOOTREQUEST
@@ -127,6 +128,9 @@ fn build_dhcp_packet(
     pkt[2] = 6; // MAC len
     pkt[4..8].copy_from_slice(&xid.to_be_bytes());
     pkt[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // BROADCAST flag
+    if let Some(ip) = ciaddr {
+        pkt[12..16].copy_from_slice(&ip.0);
+    }
     pkt[28..34].copy_from_slice(&mac);
     pkt[236..240].copy_from_slice(&DHCP_MAGIC);
 
@@ -160,6 +164,7 @@ struct DhcpReply {
     router: Option<Ipv4Addr>,
     dns: Option<Ipv4Addr>,
     server_id: Option<Ipv4Addr>,
+    lease_secs: u32,
 }
 
 fn parse_dhcp_reply(xid: u32, pkt: &[u8]) -> Option<DhcpReply> {
@@ -172,6 +177,7 @@ fn parse_dhcp_reply(xid: u32, pkt: &[u8]) -> Option<DhcpReply> {
     let mut router = None;
     let mut dns = None;
     let mut server_id = None;
+    let mut lease_secs = 0u32;
 
     let mut i = 240usize;
     while i < pkt.len() {
@@ -197,6 +203,7 @@ fn parse_dhcp_reply(xid: u32, pkt: &[u8]) -> Option<DhcpReply> {
             3 if len >= 4 => router = Some(Ipv4Addr([val[0], val[1], val[2], val[3]])),
             6 if len >= 4 => dns = Some(Ipv4Addr([val[0], val[1], val[2], val[3]])),
             53 if len >= 1 => msg_type = val[0],
+            51 if len >= 4 => lease_secs = u32::from_be_bytes([val[0], val[1], val[2], val[3]]),
             54 if len >= 4 => server_id = Some(Ipv4Addr([val[0], val[1], val[2], val[3]])),
             _ => {}
         }
@@ -212,6 +219,7 @@ fn parse_dhcp_reply(xid: u32, pkt: &[u8]) -> Option<DhcpReply> {
         router,
         dns,
         server_id,
+        lease_secs,
     })
 }
 
@@ -228,7 +236,7 @@ fn send_udp_bcast(data_fd: r::Fd, payload: &[u8]) -> Result<(), &'static str> {
     r::write(data_fd, &msg).map(drop).map_err(|_| "dhcp udp send failed")
 }
 
-fn run_dhcp(netdir: &str, ifc_ctl: r::Fd, mac: [u8; 6], debug: bool) -> Result<(), &'static str> {
+fn run_dhcp(netdir: &str, ifc_ctl: r::Fd, mac: [u8; 6], debug: bool) -> Result<Lease, &'static str> {
     let clone_path = format!("{netdir}/udp/clone");
     let cclone = r::cstr(clone_path.as_bytes()).map_err(|_| "bad udp clone")?;
     let ctl = r::open(&cclone, RDWR).map_err(|_| "open udp clone failed")?;
@@ -250,7 +258,7 @@ fn run_dhcp(netdir: &str, ifc_ctl: r::Fd, mac: [u8; 6], debug: bool) -> Result<(
     let _ = r::getrandom(&mut xid_bytes);
     let xid = u32::from_be_bytes(xid_bytes);
 
-    let discover = build_dhcp_packet(xid, mac, 1, None, None);
+    let discover = build_dhcp_packet(xid, mac, 1, None, None, None);
     let mut offer: Option<DhcpReply> = None;
     let mut rx = [0u8; 1024];
 
@@ -278,7 +286,7 @@ fn run_dhcp(netdir: &str, ifc_ctl: r::Fd, mac: [u8; 6], debug: bool) -> Result<(
         r::eprintln!("dhcp: offer {} mask {}", off.yiaddr, off.subnet);
     }
 
-    let request = build_dhcp_packet(xid, mac, 3, Some(off.yiaddr), off.server_id);
+    let request = build_dhcp_packet(xid, mac, 3, Some(off.yiaddr), off.server_id, None);
     let mut ack: Option<DhcpReply> = None;
     for _attempt in 0..3 {
         send_udp_bcast(data_fd, &request)?;
@@ -316,6 +324,137 @@ fn run_dhcp(netdir: &str, ifc_ctl: r::Fd, mac: [u8; 6], debug: bool) -> Result<(
             lease.dns
         );
     }
+    Ok(Lease {
+        yiaddr: lease.yiaddr,
+        secs: lease.lease_secs,
+    })
+}
+
+/// What the server granted: the address and how long it is ours.
+struct Lease {
+    yiaddr: Ipv4Addr,
+    secs: u32,
+}
+
+/// One DHCPREQUEST in the RENEWING/REBINDING form (RFC 2131 4.3.2): our
+/// address in `ciaddr`, no requested-IP or server-id option, broadcast so any
+/// server that holds the lease may answer. `Some(ack)` on a DHCPACK for the
+/// same address; `None` on silence, a NAK or a different address.
+fn renew_once(netdir: &str, mac: [u8; 6], have: Ipv4Addr) -> Option<DhcpReply> {
+    let clone = r::cstr(format!("{netdir}/udp/clone").as_bytes()).ok()?;
+    let ctl = r::open(&clone, RDWR).ok()?;
+    let mut cbuf = [0u8; 32];
+    let n = r::read(ctl, &mut cbuf).ok()?;
+    let conv = core::str::from_utf8(&cbuf[..n]).unwrap_or("0").trim().to_string();
+    if r::write(ctl, b"announce *!68").is_err() || r::write(ctl, b"headers").is_err() {
+        let _ = r::close(ctl);
+        return None;
+    }
+    let data = r::cstr(format!("{netdir}/udp/{conv}/data").as_bytes()).ok();
+    let data_fd = data.and_then(|p| r::open(&p, RDWR).ok());
+    let mut ack = None;
+    if let Some(fd) = data_fd {
+        let mut xb = [0u8; 4];
+        let _ = r::getrandom(&mut xb);
+        let xid = u32::from_be_bytes(xb);
+        let req = build_dhcp_packet(xid, mac, 3, None, None, Some(have));
+        let mut rx = [0u8; 1024];
+        for _ in 0..3 {
+            if send_udp_bcast(fd, &req).is_err() {
+                break;
+            }
+            r::alarm(1500);
+            let got = r::read(fd, &mut rx);
+            r::alarm(0);
+            if let Ok(rn) = got
+                && rn > UDPHDR_LEN
+                && let Some(rep) = parse_dhcp_reply(xid, &rx[UDPHDR_LEN..rn])
+            {
+                if rep.msg_type == 5 && rep.yiaddr == have {
+                    ack = Some(rep);
+                }
+                // A NAK (6) or another address ends the attempt too.
+                break;
+            }
+        }
+        let _ = r::close(fd);
+    }
+    let _ = r::close(ctl);
+    ack
+}
+
+const RETRY_MS: u64 = 30_000;
+
+/// The background lease keeper: renew at half the lease, retry every 30 s
+/// until it runs out, then drop the address and start again from DISCOVER.
+fn keep_lease(netdir: &str, dev: &str, mac: [u8; 6], first: &Lease, debug: bool) -> ! {
+    let mut lease = Lease {
+        yiaddr: first.yiaddr,
+        secs: first.secs,
+    };
+    loop {
+        let secs = u64::from(lease.secs.max(60));
+        let granted = r::nsec() / 1_000_000;
+        let _ = r::sleep(secs * 500);
+        loop {
+            if let Some(ack) = renew_once(netdir, mac, lease.yiaddr) {
+                if debug {
+                    r::eprintln!("dhcp: renewed {} for {} s", lease.yiaddr, ack.lease_secs);
+                }
+                lease.secs = if ack.lease_secs == 0 {
+                    lease.secs
+                } else {
+                    ack.lease_secs
+                };
+                break;
+            }
+            if r::nsec() / 1_000_000 >= granted + secs * 1000 {
+                r::eprintln!("dhcp: lease on {} expired; starting over", lease.yiaddr);
+                if let Ok((ifc, _)) = ensure_ipifc(netdir, dev) {
+                    let _ = r::write(ifc, format!("remove {}", lease.yiaddr).as_bytes());
+                    loop {
+                        match run_dhcp(netdir, ifc, mac, debug) {
+                            Ok(l) => {
+                                lease = l;
+                                break;
+                            }
+                            Err(e) => {
+                                r::eprintln!("dhcp: {e}");
+                                let _ = r::sleep(RETRY_MS);
+                            }
+                        }
+                    }
+                    let _ = r::close(ifc);
+                } else {
+                    let _ = r::sleep(RETRY_MS);
+                }
+                break;
+            }
+            let _ = r::sleep(RETRY_MS);
+        }
+        if lease.secs == 0 || lease.secs == u32::MAX {
+            r::exits(None);
+        }
+    }
+}
+
+/// Leaves a keeper running after a successful DHCP, unless the lease is
+/// infinite. The parent returns at once.
+fn start_keeper(netdir: &str, dev: &str, mac: [u8; 6], lease: &Lease, debug: bool) {
+    if lease.secs == 0 || lease.secs == u32::MAX {
+        return;
+    }
+    if let Ok(0) = r::rfork(
+        r::RforkFlags::PROC | r::RforkFlags::FDG | r::RforkFlags::NAMEG | r::RforkFlags::NOTEG | r::RforkFlags::NOWAIT,
+    ) {
+        keep_lease(netdir, dev, mac, lease, debug);
+    }
+}
+
+fn dhcp_and_keep(netdir: &str, dev: &str, ifc_ctl: r::Fd, debug: bool) -> Result<(), &'static str> {
+    let mac = read_ether_mac(dev);
+    let lease = run_dhcp(netdir, ifc_ctl, mac, debug)?;
+    start_keeper(netdir, dev, mac, &lease, debug);
     Ok(())
 }
 
@@ -365,14 +504,8 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     let tail = &rest[idx..];
 
     let res = match tail {
-        [] => {
-            let mac = read_ether_mac(&dev);
-            run_dhcp(&netdir, ifc_ctl, mac, debug)
-        }
-        [verb] if verb == "dhcp" => {
-            let mac = read_ether_mac(&dev);
-            run_dhcp(&netdir, ifc_ctl, mac, debug)
-        }
+        [] => dhcp_and_keep(&netdir, &dev, ifc_ctl, debug),
+        [verb] if verb == "dhcp" => dhcp_and_keep(&netdir, &dev, ifc_ctl, debug),
         [verb] if verb == "ra6" => r::write(ifc_ctl, b"ra6").map(drop).map_err(|_| "ra6 failed"),
         [verb, ip, rest_mask @ ..] if verb == "add" => {
             let cmd = if let Some(m) = rest_mask.first() {

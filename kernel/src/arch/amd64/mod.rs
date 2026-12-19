@@ -496,6 +496,9 @@ pub(crate) fn alloc_msi(_dev_id: u32, _event_id: u32) -> crate::port::error::Res
     Err("no free MSI vectors".into())
 }
 
+/// An IDT vector needs no release beyond unregistering its handler.
+pub(crate) fn free_msi(_dev_id: u32, _event_id: u32, _vector: usize) {}
+
 /// Routes GSI `gsi` through the I/O APIC to the boot CPU and returns its IDT
 /// vector.
 pub(crate) fn enable_gsi(gsi: u32, level: bool, active_low: bool) -> crate::port::error::Result<usize> {

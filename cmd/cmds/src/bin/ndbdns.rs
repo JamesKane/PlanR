@@ -180,15 +180,14 @@ impl DnsFs {
 
         let servers = self.upstream.clone();
         for srv in servers {
-            let txid = self.next_txid;
-            self.next_txid = self.next_txid.wrapping_add(1);
+            let txid = fresh_txid(&mut self.next_txid);
             let pkt = encode_dns_query(txid, &qname, qtype);
             if let Some(resp) = send_dns_udp(&self.netdir, &srv, &pkt)
-                && let Some((truncated, ttl, lines)) = parse_dns_response(txid, name, &resp)
+                && let Some((truncated, ttl, lines)) = parse_dns_response(txid, name, &qname, qtype, &resp)
             {
                 let final_lines = if truncated {
                     send_dns_tcp(&self.netdir, &srv, &pkt)
-                        .and_then(|r| parse_dns_response(txid, name, &r))
+                        .and_then(|r| parse_dns_response(txid, name, &qname, qtype, &r))
                         .map_or(lines, |(_, _, l)| l)
                 } else {
                     lines
@@ -297,7 +296,52 @@ fn decode_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize)> {
     None
 }
 
-fn parse_dns_response(txid: u16, req_name: &str, pkt: &[u8]) -> Option<(bool, u32, Vec<String>)> {
+/// An unpredictable transaction id: an off-path host that cannot guess it
+/// cannot forge an answer. Falls back to a counter only if the kernel has no
+/// randomness to give.
+fn fresh_txid(fallback: &mut u16) -> u16 {
+    let mut b = [0u8; 2];
+    if r::getrandom(&mut b).is_ok() {
+        u16::from_be_bytes(b)
+    } else {
+        *fallback = fallback.wrapping_add(1);
+        *fallback
+    }
+}
+
+/// The offset just past the question, if the packet carries exactly one and
+/// it is the question we asked.
+fn question_end(pkt: &[u8], qdcount: u16, qname: &str, qtype: u16) -> Option<usize> {
+    if qdcount != 1 {
+        return None;
+    }
+    let (asked, next) = decode_dns_name(pkt, 12)?;
+    let end = next.checked_add(4)?;
+    if end > pkt.len()
+        || !same_name(&asked, qname)
+        || u16::from_be_bytes([pkt[next], pkt[next + 1]]) != qtype
+        || u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]) != 1
+    {
+        return None;
+    }
+    Some(end)
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.').eq_ignore_ascii_case(b.trim_end_matches('.'))
+}
+
+/// Parses a response to the query `(qname, qtype)` with id `txid`. It must be
+/// a response (QR set) carrying exactly our question, and only answer records
+/// owned by the name we asked for, or by a name a CNAME chain from it reaches,
+/// are used. `req_name` only labels the output lines.
+fn parse_dns_response(
+    txid: u16,
+    req_name: &str,
+    qname: &str,
+    qtype: u16,
+    pkt: &[u8],
+) -> Option<(bool, u32, Vec<String>)> {
     if pkt.len() < 12 {
         return None;
     }
@@ -306,6 +350,9 @@ fn parse_dns_response(txid: u16, req_name: &str, pkt: &[u8]) -> Option<(bool, u3
         return None;
     }
     let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    if flags & 0x8000 == 0 {
+        return None;
+    }
     let truncated = (flags & 0x0200) != 0;
     let rcode = flags & 0x000f;
     if rcode != 0 {
@@ -314,22 +361,19 @@ fn parse_dns_response(txid: u16, req_name: &str, pkt: &[u8]) -> Option<(bool, u3
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
 
-    let mut off = 12usize;
-    for _ in 0..qdcount {
-        let (_, next) = decode_dns_name(pkt, off)?;
-        off = next.checked_add(4)?;
-        if off > pkt.len() {
-            return None;
-        }
-    }
+    let off = question_end(pkt, qdcount, qname, qtype)?;
+    let mut off = off;
+    let mut owners: Vec<String> = alloc::vec![String::from(qname)];
 
     let mut min_ttl = u32::MAX;
     let mut lines = Vec::new();
     for _ in 0..ancount {
-        let (_, next) = decode_dns_name(pkt, off)?;
+        let (owner, next) = decode_dns_name(pkt, off)?;
         if next + 10 > pkt.len() {
             break;
         }
+        let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+        let ours = rclass == 1 && owners.iter().any(|o| same_name(o, &owner));
         let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
         let ttl = u32::from_be_bytes([pkt[next + 4], pkt[next + 5], pkt[next + 6], pkt[next + 7]]);
         let rdlen = usize::from(u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]));
@@ -338,6 +382,11 @@ fn parse_dns_response(txid: u16, req_name: &str, pkt: &[u8]) -> Option<(bool, u3
             break;
         }
         let rdata = &pkt[rdata_off..rdata_off + rdlen];
+        if !ours {
+            // An answer about some other name: skip it, never use it.
+            off = rdata_off + rdlen;
+            continue;
+        }
         min_ttl = min_ttl.min(ttl);
         match rtype {
             TYPE_A if rdlen == 4 => {
@@ -352,6 +401,7 @@ fn parse_dns_response(txid: u16, req_name: &str, pkt: &[u8]) -> Option<(bool, u3
             }
             TYPE_CNAME => {
                 if let Some((target, _)) = decode_dns_name(pkt, rdata_off) {
+                    owners.push(target.clone());
                     lines.push(format!("{req_name} cname {target}"));
                 }
             }

@@ -727,6 +727,32 @@ impl NetStack {
         let Some(arp) = ArpPacket::parse(payload) else {
             return;
         };
+        // What a sender may claim: a real unicast station that is not us.
+        // It is cached only when the frame is addressed to one of our
+        // addresses, or when we are waiting to resolve exactly that address;
+        // an unsolicited reply or broadcast about someone else is ignored,
+        // so a neighbour cannot rewrite entries by announcing them.
+        if arp.sender_ip.is_unspecified()
+            || arp.sender_ip.is_broadcast()
+            || arp.sender_ip.is_multicast()
+            || arp.sender_mac.is_broadcast()
+            || arp.sender_mac.is_multicast()
+            || arp.sender_mac.0 == [0; 6]
+            || self.is_local_ip(IpAddr::V4(arp.sender_ip))
+        {
+            return;
+        }
+        if arp.op != ARP_OP_REQUEST && arp.op != ARP_OP_REPLY {
+            return;
+        }
+        let to_us = self
+            .ifaces
+            .get(iface_id)
+            .is_some_and(|i| i.has_addr(IpAddr::V4(arp.target_ip)));
+        let awaited = arp.op == ARP_OP_REPLY && self.arp.is_awaited(arp.sender_ip);
+        if !to_us && !awaited {
+            return;
+        }
         let queued = self.arp.insert(arp.sender_ip, arp.sender_mac, now_ms);
         if let Some(src_mac) = self.ifaces.get(iface_id).map(|i| i.mac) {
             for (q_ifc, ip_pkt) in queued {

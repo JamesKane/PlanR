@@ -362,6 +362,11 @@ pub(crate) fn alloc_msi(dev_id: u32, event_id: u32) -> crate::port::error::Resul
     gic::its_alloc_msi(dev_id, event_id)
 }
 
+/// Gives back what [`alloc_msi`] allocated.
+pub(crate) fn free_msi(dev_id: u32, event_id: u32, vector: usize) {
+    gic::its_free_msi(dev_id, event_id, vector);
+}
+
 /// Enables a GIC SPI for `gsi` and returns its interrupt ID.
 pub(crate) fn enable_gsi(gsi: u32, level: bool, _active_low: bool) -> crate::port::error::Result<usize> {
     if !gic::is_spi(gsi) {

@@ -1832,6 +1832,51 @@ the Ryzen.
 - **Still not covered:** the Orange Pi's storage, persistent-root, USB and
   desktop paths have no automated test. They are checked by hand over serial.
 
+
+## Audit group E: hard-coded shortcuts (2026-12-18)
+
+Fixed:
+- **rio layout.** `riostart` computed nothing: fixed 1024x768 rectangles.
+  rio now exports `$screenw` and `$screenh`, and `riostart` lays the side
+  column and work area out from them (the same numbers at 1024x768). The font
+  was already sized in points and scaled by the display's DPI.
+- **MSI teardown and the LPI limit.** Dropping an MSI `IrqGrant` now issues an
+  ITS `DISCARD` and returns the LPI. LPIs were handed out in one direction
+  only, so 256 allocations over the machine's life ran them out. The 256 is now
+  a limit on LPIs live at once (`intr::LPI_COUNT`).
+- **NVMe namespace.** The driver takes the first active namespace from
+  Identify CNS=2, and falls back to 1 if the controller will not list them.
+- **ARP.** `ingest_arp` cached every sender it saw, so any neighbour could
+  rewrite entries. It now ignores impossible senders (zero, broadcast, multicast
+  or our own address or MAC) and learns only from frames addressed to one of our
+  addresses, or a reply for an address we are resolving.
+- **DNS.** The client's transaction id was a counter starting at 0x4242; it is
+  random now. A response must have QR set and carry exactly the question asked
+  (name, type, class), and only records owned by that name or reached through a
+  CNAME chain from it are used.
+- **DHCP.** `ip/ipconfig` never renewed. After a lease it leaves a background
+  keeper that renews at half the lease (RENEWING form, ciaddr set), retries every
+  30 s, and on expiry removes the address and starts again from DISCOVER. An
+  infinite lease needs none.
+
+Checked and already fine: AHCI refuses a 4Kn disk with a message; NVMe reads the
+LBA size and `devsd` uses it for the GPT. FAT still assumes 512-byte sectors.
+
+Not done, and why:
+- **No INTx/GSI path for most drivers.** Everything except `rge` polls.
+  `irq::claim_gsi` exists and has no callers. Moving each driver to interrupts
+  is a change per driver and wants hardware to test on.
+- **Hubs are not driven.** A device behind a hub is not enumerated. It needs
+  hub class requests, port power and reset, and route strings in the xHCI slot
+  context; a feature, not a patch.
+- **USB keyboard handles boot reports only.** Boot-subclass keyboards must
+  speak them, so only unusual devices are affected.
+- **Little of this has a test.** ARP has
+  `arp_only_learns_what_it_asked_for_or_was_addressed`. The CI boots run
+  `ip/ipconfig` (so DHCP acquisition still works with the keeper in place), but
+  nothing exercises renewal, expiry, a forged DNS answer, LPI reuse or the
+  riostart layout. None of it has run on the boards.
+
 ## Open caveats
 
 - TSC calibration falls back to the PIT, but some recent Intel platforms

@@ -901,6 +901,15 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         }
     }
     let _ = r::putenv(b"wsys", format!("/srv/{srv_name}").as_bytes());
+    // The screen's size, for a start-up script that lays windows out by it.
+    let _ = r::putenv(
+        b"screenw",
+        format!("{}", screen_rect.max.x - screen_rect.min.x).as_bytes(),
+    );
+    let _ = r::putenv(
+        b"screenh",
+        format!("{}", screen_rect.max.y - screen_rect.min.y).as_bytes(),
+    );
 
     {
         let wsys_state = Arc::clone(&state);

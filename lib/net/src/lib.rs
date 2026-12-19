@@ -94,6 +94,67 @@ mod tests {
     }
 
     #[test]
+    fn arp_only_learns_what_it_asked_for_or_was_addressed() {
+        use crate::arp::{ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket};
+        use crate::eth::{ETHERTYPE_ARP, EthHeader};
+        let me = MacAddr([2, 0, 0, 0, 0, 1]);
+        let mut a = NetStack::new();
+        let ia = a.add_interface("ether0", "/net/ether0", me, 1500, false);
+        a.add_addr(ia, IpCidr::v4(Ipv4Addr::new(10, 0, 0, 1), 24));
+        let frame = |op, smac: [u8; 6], sip: Ipv4Addr, tip: Ipv4Addr| {
+            let p = ArpPacket {
+                op,
+                sender_mac: MacAddr(smac),
+                sender_ip: sip,
+                target_mac: MacAddr([0; 6]),
+                target_ip: tip,
+            }
+            .encode();
+            EthHeader {
+                dst: MacAddr::BROADCAST,
+                src: MacAddr(smac),
+                ethertype: ETHERTYPE_ARP,
+            }
+            .encode_frame(&p)
+        };
+        let gw = Ipv4Addr::new(10, 0, 0, 254);
+        let other = Ipv4Addr::new(10, 0, 0, 77);
+        // An unsolicited announcement about a third party is ignored.
+        a.ingest_frame(ia, &frame(ARP_OP_REPLY, [2, 9, 9, 9, 9, 9], gw, other), 1);
+        assert!(a.arp.lookup(gw, 1).is_none());
+        // So is one claiming our own address, a broadcast MAC or the zero address.
+        a.ingest_frame(
+            ia,
+            &frame(
+                ARP_OP_REQUEST,
+                [2, 9, 9, 9, 9, 9],
+                Ipv4Addr::new(10, 0, 0, 1),
+                Ipv4Addr::new(10, 0, 0, 1),
+            ),
+            1,
+        );
+        a.ingest_frame(ia, &frame(ARP_OP_REQUEST, [0xff; 6], gw, Ipv4Addr::new(10, 0, 0, 1)), 1);
+        a.ingest_frame(
+            ia,
+            &frame(
+                ARP_OP_REQUEST,
+                [2, 9, 9, 9, 9, 9],
+                Ipv4Addr::new(0, 0, 0, 0),
+                Ipv4Addr::new(10, 0, 0, 1),
+            ),
+            1,
+        );
+        assert_eq!(a.arp.snapshot().len(), 0);
+        // A request addressed to us is learned.
+        a.ingest_frame(
+            ia,
+            &frame(ARP_OP_REQUEST, [2, 7, 7, 7, 7, 7], gw, Ipv4Addr::new(10, 0, 0, 1)),
+            2,
+        );
+        assert_eq!(a.arp.lookup(gw, 2), Some(MacAddr([2, 7, 7, 7, 7, 7])));
+    }
+
+    #[test]
     fn two_node_ndp_icmpv6_and_udpv6_over_wire() {
         let mut a = NetStack::new();
         let mut b = NetStack::new();

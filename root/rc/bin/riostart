@@ -1,8 +1,25 @@
 #!/bin/rc
 # Default Plan R rio desktop layout (launch with: plumber; rio -i /rc/bin/riostart)
-window -r 16 16 336 160 stats -lm
-window -r 16 172 336 420 winwatch
-window -r 16 432 336 752 rc
+# The layout follows the screen: rio exports its size as $screenw and
+# $screenh. Without them (rio run by hand under something older) it
+# assumes 1024x768.
+if(~ $#screenw 0)
+	screenw=1024
+if(~ $#screenh 0)
+	screenh=768
+# A side column of three windows, then the work area to its right.
+# l = [side column right edge, stats bottom, winwatch top/bottom, rc top],
+# all as fractions of the screen so a small and a large display both fit.
+l=`{awk -v w^'='^$screenw -v h^'='^$screenh 'BEGIN{
+	m = 16
+	c = int(w / 6); if(c < 320) c = 320
+	if(c > w / 2) c = int(w / 2)
+	a = int(h * 0.21); b = int(h * 0.55); d = int(h * 0.57)
+	print m, m+c, a, a+m, b, d, h-m, m+c+12, w-m
+}'}
+window -r $l(1) $l(1) $l(2) $l(3) stats -lm
+window -r $l(1) $l(4) $l(2) $l(5) winwatch
+window -r $l(1) $l(6) $l(2) $l(7) rc
 # Under acme; Alt-Tab brings it up (rio cycles the lowest window to the top).
-window -r 348 16 1008 752 klogwin
-window -r 348 16 1008 752 acme
+window -r $l(8) $l(1) $l(9) $l(7) klogwin
+window -r $l(8) $l(1) $l(9) $l(7) acme
