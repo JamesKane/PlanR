@@ -13,7 +13,11 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::port::clock;
+use alloc::sync::Arc;
+
 use crate::port::error::Result;
+use crate::port::irq::IntxMember;
+use crate::port::lock::SpinLock;
 use crate::port::proc::{self, Rendez};
 
 /// One command on a device.
@@ -42,6 +46,9 @@ pub(crate) struct IoGate {
     wait: Rendez,
     /// An interrupt is wired to `irq`; without one the waiter spins.
     armed: AtomicBool,
+    /// On a legacy `INTx` line, the function's membership, re-armed before each sleep: its
+    /// handler masks the function, and only the waiter knows when the device is acknowledged.
+    intx: SpinLock<Option<Arc<IntxMember>>>,
 }
 
 impl IoGate {
@@ -52,12 +59,18 @@ impl IoGate {
             pending: AtomicBool::new(false),
             wait: Rendez::new(),
             armed: AtomicBool::new(false),
+            intx: SpinLock::new(None),
         }
     }
 
     /// Records that the device's interrupt reaches [`IoGate::irq`], so waiters may sleep.
     pub(crate) fn arm(&self) {
         self.armed.store(true, Ordering::Release);
+    }
+
+    /// Records the legacy-line membership to re-arm; see the field.
+    pub(crate) fn set_intx(&self, m: Arc<IntxMember>) {
+        *self.intx.lock() = Some(m);
     }
 
     /// Called from the interrupt handler: lock-free.
@@ -93,7 +106,16 @@ impl IoGate {
         r
     }
 
+    /// Lets a masked legacy-line function interrupt again (the previous command has been
+    /// acknowledged, or this one is about to be posted).
+    fn rearm(&self) {
+        if let Some(m) = self.intx.lock().as_ref() {
+            m.rearm();
+        }
+    }
+
     fn execute(&self, op: &mut dyn IoOp, may_sleep: bool, deadline: u64) -> Result<()> {
+        self.rearm();
         op.start()?;
         let mut spins = 0u32;
         loop {
@@ -110,6 +132,7 @@ impl IoGate {
             }
             if may_sleep && spins >= SPIN_POLLS {
                 if let Some(s) = proc::sleepable() {
+                    self.rearm();
                     let until = deadline.min(now.saturating_add(SLICE_NS));
                     let _ = self
                         .wait

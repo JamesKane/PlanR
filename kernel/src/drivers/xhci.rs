@@ -20,7 +20,7 @@ use crate::port::devmgr::{self, AttachCx, DriverBinding, Gate, StopCx};
 use crate::port::devusb::{self, EpKind, UsbEndpoint, UsbEndpointOps};
 use crate::port::dma::{DmaBuf, KernelMmio};
 use crate::port::error::Result;
-use crate::port::irq::{self, IrqGrant};
+use crate::port::irq::{self, IntxMember, PciIrq};
 use crate::port::lock::SpinLock;
 use crate::port::pci;
 use crate::port::proc::{self, Rendez, Sleepable, Spawn};
@@ -914,8 +914,10 @@ struct XhciHost {
     inner: SpinLock<Option<Controller>>,
     stopped: AtomicBool,
     poll_wait: Rendez,
-    /// The `IRQ_SLOTS` entry the controller's MSI wakes, if it has one.
+    /// The `IRQ_SLOTS` entry the controller's interrupt wakes, if it has one.
     irq_slot: Option<usize>,
+    /// On a legacy `INTx` line, re-armed after each acknowledge (its handler masks the function).
+    intx: Option<Arc<IntxMember>>,
 }
 
 impl XhciHost {
@@ -1528,7 +1530,12 @@ impl XhciHost {
             if let Some(sl) = slot {
                 sl.pending.store(false, Ordering::Release);
             }
-            if !self.poll_once(&s) {
+            let more = self.poll_once(&s);
+            if let Some(m) = &self.intx {
+                // The controller was acknowledged at the top of `poll_once`.
+                m.rearm();
+            }
+            if !more {
                 break;
             }
         }
@@ -1608,7 +1615,7 @@ impl UsbEndpointOps for XhciEpOps {
 struct XhciBinding {
     host: Arc<XhciHost>,
     /// Held so the vector is released when the binding goes.
-    _irq: Option<IrqGrant>,
+    _irq: Option<PciIrq>,
 }
 
 impl DriverBinding for XhciBinding {
@@ -1700,9 +1707,10 @@ fn find_mmio_bar(cx: &AttachCx) -> Result<(u64, usize)> {
     Err("xhci missing MMIO resource".into())
 }
 
-/// One MSI/MSI-X vector for a PCI controller, waking its kproc. None (polling only) for a
-/// controller that is not on PCI, has no MSI, or when the vectors or slots are used up.
-fn wire_msi(cx: &AttachCx) -> (Option<usize>, Option<IrqGrant>) {
+/// One interrupt for a PCI controller, waking its kproc: an MSI or MSI-X vector, else the legacy
+/// `INTx` pin. None (polling only) for a controller that is not on PCI, has neither, or when the
+/// slots are used up.
+fn wire_msi(cx: &AttachCx) -> (Option<usize>, Option<PciIrq>) {
     let Ok(pdev) = pci::device(cx.id) else {
         return (None, None);
     };
@@ -1711,14 +1719,16 @@ fn wire_msi(cx: &AttachCx) -> (Option<usize>, Option<IrqGrant>) {
     if slot >= MAX_IRQ_SLOTS {
         return (None, None);
     }
-    let Ok((target, grant)) = irq::alloc_msi(Some(cx.id), pdev.addr.requester_id(), 0, "xhci", xhci_irq, slot) else {
-        return (None, None);
-    };
-    if pci::enable_msix(&pdev, 0, target).is_ok() || pci::enable_msi(pdev.addr, target).is_ok() {
-        (Some(slot), Some(grant))
-    } else {
-        (None, None)
+    if !crate::port::config::no_msi()
+        && let Ok((target, grant)) = irq::alloc_msi(Some(cx.id), pdev.addr.requester_id(), 0, "xhci", xhci_irq, slot)
+        && (pci::enable_msix(&pdev, 0, target).is_ok() || pci::enable_msi(pdev.addr, target).is_ok())
+    {
+        return (Some(slot), Some(PciIrq::Msi(grant)));
     }
+    if let Ok(g) = irq::alloc_intx(&pdev, xhci_irq, slot) {
+        return (Some(slot), Some(PciIrq::Intx(g)));
+    }
+    (None, None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1845,6 +1855,7 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         inner: SpinLock::new(Some(ctrl)),
         stopped: AtomicBool::new(false),
         poll_wait: Rendez::new(),
+        intx: irq_grant.as_ref().and_then(PciIrq::intx),
         irq_slot,
     });
 
@@ -1860,7 +1871,11 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         "usb: {}: xHCI {:#x}, {max_ports} ports, {attached_count} device(s), {}",
         cx.unit_name,
         hciversion,
-        if irq_slot.is_some() { "MSI" } else { "polled" }
+        match &irq_grant {
+            Some(PciIrq::Msi(_)) => "MSI",
+            Some(PciIrq::Intx(_)) => "INTx",
+            None => "polled",
+        }
     );
     Ok(Box::new(XhciBinding { host, _irq: irq_grant }))
 }

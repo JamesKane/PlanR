@@ -17,7 +17,7 @@ use crate::port::devsd::{self, SdDevice};
 use crate::port::dma::DmaBuf;
 use crate::port::error::Result;
 use crate::port::iowait;
-use crate::port::irq::{self, IrqGrant};
+use crate::port::irq::{self, PciIrq};
 use crate::port::lock::SpinLock;
 use crate::port::pci;
 
@@ -193,7 +193,7 @@ struct VirtioBlkBinding {
     sd_name: String,
     dev: Arc<VirtioBlkDev>,
     /// Held so the vector is released when the binding goes.
-    _irq: Option<IrqGrant>,
+    _irq: Option<PciIrq>,
 }
 
 /// MSI-X handler: only wakes the waiter, which polls the used ring itself.
@@ -218,16 +218,31 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let cap_lo = dev_cfg.read32(0).map_err(|_| "virtio-blk cap")?;
     let cap_hi = dev_cfg.read32(4).map_err(|_| "virtio-blk cap")?;
     let sectors = (u64::from(cap_hi) << 32) | u64::from(cap_lo);
-    // One MSI-X vector for the request queue; without it the waiter spins.
+    // One MSI-X vector for the request queue, else the legacy INTx pin; without either the
+    // waiter spins.
     let (gate, irq_grant) = match iowait::alloc_gate() {
         Some((slot, gate)) => {
-            match irq::alloc_msi(Some(cx.id), pdev.addr.requester_id(), 0, "virtio-blk", blk_irq, slot) {
-                Ok((target, grant)) if pci::enable_msix(&pdev, 0, target).is_ok() && vpci.set_queue_vector(0, 0) => {
-                    gate.arm();
-                    (gate, Some(grant))
-                }
-                _ => (gate, None),
+            let mut got = None;
+            if !crate::port::config::no_msi()
+                && let Ok((target, grant)) =
+                    irq::alloc_msi(Some(cx.id), pdev.addr.requester_id(), 0, "virtio-blk", blk_irq, slot)
+                && pci::enable_msix(&pdev, 0, target).is_ok()
+                && vpci.set_queue_vector(0, 0)
+            {
+                got = Some(PciIrq::Msi(grant));
             }
+            if got.is_none() {
+                // Without MSI-X enabled the device raises its pin; `ack_isr` clears it.
+                pci::disable_msi(pdev.addr);
+                if let Ok(g) = irq::alloc_intx(&pdev, blk_irq, slot) {
+                    gate.set_intx(g.member());
+                    got = Some(PciIrq::Intx(g));
+                }
+            }
+            if got.is_some() {
+                gate.arm();
+            }
+            (gate, got)
         }
         None => (iowait::private_gate(), None),
     };

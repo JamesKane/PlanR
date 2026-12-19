@@ -18,7 +18,7 @@ use crate::port::devsd::{self, SdDevice};
 use crate::port::dma::{DmaBuf, KernelMmio};
 use crate::port::error::Result;
 use crate::port::iowait;
-use crate::port::irq::{self, IrqGrant};
+use crate::port::irq::{self, PciIrq};
 use crate::port::lock::SpinLock;
 use crate::port::pci;
 
@@ -424,7 +424,7 @@ struct AhciBinding {
     units: Vec<(String, Arc<AhciDev>)>,
     hba: Option<Arc<HbaRegs<KernelMmio>>>,
     /// Held so the vector is released when the binding goes.
-    _irq: Option<IrqGrant>,
+    _irq: Option<PciIrq>,
 }
 
 impl DriverBinding for AhciBinding {
@@ -485,20 +485,24 @@ fn ahci_irq(slot: usize) {
     iowait::irq(slot);
 }
 
-/// The controller's gate, armed if an MSI or MSI-X vector now reaches it.
-fn wire_irq(owner: devtree::DeviceId, pdev: &pci::PciDevice) -> (&'static iowait::IoGate, Option<IrqGrant>) {
+/// The controller's gate, armed if an interrupt now reaches it: MSI or MSI-X, else the legacy `INTx` pin.
+fn wire_irq(owner: devtree::DeviceId, pdev: &pci::PciDevice) -> (&'static iowait::IoGate, Option<PciIrq>) {
     let Some((slot, gate)) = iowait::alloc_gate() else {
         return (iowait::private_gate(), None);
     };
-    let Ok((target, grant)) = irq::alloc_msi(Some(owner), pdev.addr.requester_id(), 0, "ahci", ahci_irq, slot) else {
-        return (gate, None);
-    };
-    if pci::enable_msi(pdev.addr, target).is_ok() || pci::enable_msix(pdev, 0, target).is_ok() {
+    if !crate::port::config::no_msi()
+        && let Ok((target, grant)) = irq::alloc_msi(Some(owner), pdev.addr.requester_id(), 0, "ahci", ahci_irq, slot)
+        && (pci::enable_msi(pdev.addr, target).is_ok() || pci::enable_msix(pdev, 0, target).is_ok())
+    {
         gate.arm();
-        (gate, Some(grant))
-    } else {
-        (gate, None)
+        return (gate, Some(PciIrq::Msi(grant)));
     }
+    if let Ok(g) = irq::alloc_intx(pdev, ahci_irq, slot) {
+        gate.set_intx(g.member());
+        gate.arm();
+        return (gate, Some(PciIrq::Intx(g)));
+    }
+    (gate, None)
 }
 
 /// Brings up one SATA port. `Ok(None)` is a port with no usable ATA disk.
@@ -697,7 +701,15 @@ pub(crate) mod ktests {
                 unit.write_range(0, unit.sectors, off, &orig)
                     .map_err(|_| "sdE0 restore failed")?;
                 unit.dev.flush().map_err(|_| "sdE0 restore flush failed")?;
-                if crate::port::iowait::irq_count() == irqs_before {
+                // A level-triggered INTx pin can drop (the polled completion acknowledges it) before
+                // a command-sized window sees it, so there the line need only have delivered
+                // some interrupt since boot.
+                let taken = if crate::port::config::no_msi() {
+                    crate::port::irq::intx_count() != 0
+                } else {
+                    crate::port::iowait::irq_count() != irqs_before
+                };
+                if !taken {
                     return Err("sdE0: no completion interrupt was taken".into());
                 }
                 true

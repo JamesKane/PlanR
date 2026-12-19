@@ -1906,9 +1906,18 @@ Fixed:
   degenerate case remains: a spinning caller that finds a sleeping caller's
   command in flight, on a single CPU with interrupts off, waits out the 2 s
   timeout and returns an error rather than hanging.
-- **Legacy INTx.** `irq::claim_gsi` still has no callers. A device with no MSI
-  would need its pin routed through ACPI `_PRT`; every device we drive has MSI,
-  so none needs it.
+- **Legacy INTx.** A device with no MSI, or any device under `nomsi=1`, now
+  shares its pin's line (`irq::alloc_intx`). `acpi::init_bus` keeps each root
+  bridge's `_PRT`, with interrupt-link entries resolved to the link's `_CRS`
+  GSI; a device behind a bridge or on an unresolvable link gets no route and is
+  polled (a line is printed). The line is claimed level, active-low. The
+  handler cannot know each device's acknowledge, so it sets the function's
+  PCI Interrupt Disable bit if its Interrupt Status bit is set and wakes the
+  driver; the gate re-arms the function (`IntxMember::rearm`) before each
+  command and each sleep. The xHCI kproc re-arms after acknowledging. Boot test
+  `intx` (`nomsi=1`) runs every driver on pins on both architectures. A
+  level pin can drop before a command-sized window sees it, so the NVMe/AHCI
+  ktests there only require that the line delivered some interrupt.
 
 Not done:
 - **Consumer-page keys** (volume, media) from a descriptor keyboard.

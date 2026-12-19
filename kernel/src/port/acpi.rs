@@ -292,6 +292,88 @@ impl AmlHost for KernelHost {
 
 /// Loads DSDT + SSDTs into [`AmlContext`], records `\_S5` for power-off, and
 /// populates [`devmgr`] with present ACPI platform devices (`_HID`/`_CRS`).
+/// The `_PRT` of one PCI root bridge: which segment and first bus it serves, and its routes.
+struct PrtRoute {
+    seg: u16,
+    bus: u8,
+    entries: Vec<acpi::aml::PrtEntry>,
+}
+
+static PRT: SpinLock<Vec<PrtRoute>> = SpinLock::new(Vec::new());
+
+/// The GSI that the interrupt pin `pin` (1 = INTA .. 4 = INTD) of device `dev` on the root bus
+/// `(seg, bus)` is wired to, from the firmware's `_PRT`. None for a device behind a bridge, for
+/// a route through a PCI interrupt link device (only direct GSIs are used), or with no route.
+pub(crate) fn pci_intx_gsi(seg: u16, bus: u8, dev: u8, pin: u8) -> Option<u32> {
+    let idx = pin.checked_sub(1).filter(|p| *p < 4)?;
+    let routes = PRT.lock();
+    routes
+        .iter()
+        .find(|r| r.seg == seg && r.bus == bus)?
+        .entries
+        .iter()
+        .find(|e| e.device == u16::from(dev) && e.pin == idx && e.source.is_none())
+        .map(|e| e.gsi)
+}
+
+/// The last name segment of an ACPI path: `\\_SB_.GSIA` and `GSIA` are both `GSIA`.
+fn last_segment(path: &str) -> &str {
+    path.rsplit(['.', '\\', '^']).next().unwrap_or(path)
+}
+
+/// Replaces each `_PRT` entry that names an interrupt link device with the link's own interrupt
+/// (its `_CRS`, element `gsi` of the entry's source index), so every kept entry is a direct GSI.
+/// An entry whose link cannot be found is dropped: the device stays polled.
+fn resolve_links(entries: Vec<acpi::aml::PrtEntry>, devs: &[acpi::aml::AcpiDevice]) -> Vec<acpi::aml::PrtEntry> {
+    entries
+        .into_iter()
+        .filter_map(|mut e| {
+            let Some(src) = e.source.take() else {
+                return Some(e);
+            };
+            let name = last_segment(&src);
+            let link = devs.iter().find(|d| last_segment(&d.path) == name)?;
+            let gsis: Vec<u32> = link
+                .crs
+                .iter()
+                .filter_map(|r| match r {
+                    acpi::aml::CrsResource::Irq { gsi, .. } => Some(*gsi),
+                    _ => None,
+                })
+                .collect();
+            e.gsi = *gsis.get(e.gsi as usize)?;
+            Some(e)
+        })
+        .collect()
+}
+
+/// Keeps each PCI root bridge's interrupt routing table for [`pci_intx_gsi`].
+fn record_pci_routes(ctx: &mut AmlContext, devs: &[acpi::aml::AcpiDevice], host: &mut KernelHost) {
+    let mut routes = Vec::new();
+    for d in devs {
+        let root = d.hid.as_deref().is_some_and(|h| h == "PNP0A03" || h == "PNP0A08")
+            || d.cid.iter().any(|c| c == "PNP0A03" || c == "PNP0A08");
+        if !root {
+            continue;
+        }
+        let entries = resolve_links(ctx.pci_routing_table(&d.path, host), devs);
+        if entries.is_empty() {
+            continue;
+        }
+        let num = |ctx: &mut AmlContext, host: &mut KernelHost, name: &str| {
+            ctx.eval(&format!("{}.{name}", d.path), &[], host)
+                .map_or(0, |v| v.as_int())
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        routes.push(PrtRoute {
+            seg: num(ctx, host, "_SEG") as u16,
+            bus: num(ctx, host, "_BBN") as u8,
+            entries,
+        });
+    }
+    *PRT.lock() = routes;
+}
+
 pub(crate) fn init_bus(sys: Option<&System>) {
     let Some(sys) = sys else {
         return;
@@ -347,7 +429,9 @@ pub(crate) fn init_bus(sys: Option<&System>) {
         .flatten()
         .map(|(ns, base)| (norm_acpi_path(&ns), base));
 
-    let (added, absent) = register_devices(ctx.devices(&mut host), dbg2.as_ref());
+    let devs = ctx.devices(&mut host);
+    record_pci_routes(&mut ctx, &devs, &mut host);
+    let (added, absent) = register_devices(devs, dbg2.as_ref());
     *AML_DEVICES.lock() = added;
     println!(
         "acpi: AML loaded ({} objects, {added} platform device(s), {absent} absent by _STA, S5 {})",

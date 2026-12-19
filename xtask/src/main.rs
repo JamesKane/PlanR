@@ -675,6 +675,18 @@ const BOOT_TESTS: &[BootTest] = &[
         machine: FOUR_CPUS,
         input: &[],
     },
+    // Every PCI driver on its legacy INTx pin instead of MSI: the pin is routed through ACPI
+    // `_PRT`, the handler masks the function and the driver re-arms it. The NVMe and AHCI
+    // tests fail unless a completion interrupt is actually taken.
+    BootTest {
+        name: "intx",
+        config: "# Plan R test image: legacy INTx, no MSI\ntest=1\nnomsi=1\n",
+        expect: Expect::Ok(&["xHCI", "INTx"]),
+        every_profile: false,
+        only: None,
+        machine: FOUR_CPUS_STORAGE,
+        input: &[],
+    },
     // A deliberate fatal page fault must produce a full trap report.
     BootTest {
         name: "trap",

@@ -15,6 +15,8 @@
 //!   mode even if the CPU has TSC-deadline mode.
 //! - `tsc=hpet` or `tsc=pit` (amd64) calibrates the TSC against that timer
 //!   only, even if CPUID reports the frequency or an HPET is present.
+//! - `nomsi=1` keeps PCI drivers off MSI and MSI-X, so they use the legacy `INTx`
+//!   pin where ACPI routes one (and poll where it does not).
 //! - `exit=halt` stops the machine where it would power off (after the
 //!   tests, or on a panic), so the report stays on screen. For boards with
 //!   no serial console.
@@ -23,8 +25,15 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Set from `exit=halt` by [`Config::apply`].
 static HALT_ON_EXIT: AtomicBool = AtomicBool::new(false);
+/// Set from `nomsi=1` by [`Config::apply`].
+static NO_MSI: AtomicBool = AtomicBool::new(false);
 /// Set from `panicreset=1` by [`Config::apply`].
 static PANIC_RESET: AtomicBool = AtomicBool::new(false);
+
+/// True if PCI drivers must not use MSI or MSI-X (`nomsi=1`).
+pub(crate) fn no_msi() -> bool {
+    NO_MSI.load(Ordering::Relaxed)
+}
 
 /// True if the kernel should halt rather than power off (`exit=halt`).
 pub(crate) fn halt_on_exit() -> bool {
@@ -103,6 +112,7 @@ impl<'a> Config<'a> {
     pub(crate) fn apply(&self) {
         HALT_ON_EXIT.store(self.is("exit", "halt"), Ordering::Relaxed);
         PANIC_RESET.store(self.is("panicreset", "1"), Ordering::Relaxed);
+        NO_MSI.store(self.is("nomsi", "1"), Ordering::Relaxed);
     }
 
     /// True if `key` is set to `value`.
