@@ -1811,6 +1811,27 @@ needs it and hits the step limit under `NullHost`. `init_namespace` has run on
 QEMU (q35, virt) and, under `NullHost`, on the four corpora; it has not run on
 the Ryzen.
 
+
+## Audit group D: silent failures and false-confidence tests (2026-12-18)
+
+- **Driver attach failures print.** `devmgr::attach_one` writes a
+  `devmgr: <unit> (<ident>): driver <name> attach|start failed: <why>` line to
+  the console when a driver's `attach` or `start` fails. It used to only set
+  the node state readable at `#$/<id>/status`.
+- **`disk/parts` fails loudly.** An unreadable disk, a `ctl` that refuses a
+  `part` command, or (for a unit named on the command line) a missing or bad
+  GPT now gives a nonzero exit. A disk found by discovery with no GPT prints a
+  note and is skipped, since a raw disk is legitimate.
+- **`root/sys/test/run`:**
+  - `checkinput` no longer calls `exit`, which ended the whole script
+    (the other `exit`s sit inside `@{}` subshells and were fine).
+  - `checkusb` fails when an xhci controller has logged a device but
+    `/dev/usb` has no `epN.0`. The old check looked for `ep1.0`, which does not exist once the kernel self-test has taken the first number, so it skipped silently. With no controller it says so instead of
+    passing silently.
+  - `checksd` prints `no disks, nothing checked` instead of passing in silence.
+- **Still not covered:** the Orange Pi's storage, persistent-root, USB and
+  desktop paths have no automated test. They are checked by hand over serial.
+
 ## Open caveats
 
 - TSC calibration falls back to the PIT, but some recent Intel platforms

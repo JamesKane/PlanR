@@ -396,6 +396,12 @@ pub(crate) fn attach_one(id: DeviceId) -> Result<()> {
                 if let Some(n) = mgr.tree.node_mut(id) {
                     n.state = NodeState::Failed(String::from(e.as_str()));
                 }
+                drop(mgr);
+                crate::println!(
+                    "devmgr: {} ({ident_str}): driver {drv_name} start failed: {}",
+                    cx.unit_name,
+                    e.as_str()
+                );
                 return Err(e);
             }
             let mut mgr = DEVMGR.lock();
@@ -407,7 +413,6 @@ pub(crate) fn attach_one(id: DeviceId) -> Result<()> {
                 String::new()
             };
             mgr.emit(format!("attach {id} {unit} {ident_str}"));
-            let _ = drv_name;
             Ok(())
         }
         Err(e) => {
@@ -415,6 +420,12 @@ pub(crate) fn attach_one(id: DeviceId) -> Result<()> {
             if let Some(n) = mgr.tree.node_mut(id) {
                 n.state = NodeState::Failed(String::from(e.as_str()));
             }
+            drop(mgr);
+            crate::println!(
+                "devmgr: {} ({ident_str}): driver {drv_name} attach failed: {}",
+                cx.unit_name,
+                e.as_str()
+            );
             Err(e)
         }
     }

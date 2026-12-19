@@ -44,7 +44,19 @@ fn pread_exact(fd: r::Fd, mut off: u64, buf: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn process_unit(unit: &str, print_only: bool) -> Result<(), String> {
+/// Reads `unit`'s GPT and (unless `print_only`) hands each partition to the
+/// driver. An unreadable unit is an error. A unit with no valid GPT is an error
+/// when the caller named it (`explicit`), and a note otherwise, since a
+/// discovered disk may legitimately be unpartitioned.
+fn process_unit(unit: &str, print_only: bool, explicit: bool) -> Result<(), String> {
+    let no_gpt = |why: &str| -> Result<(), String> {
+        if explicit {
+            Err(format!("{unit}: no GPT ({why})"))
+        } else {
+            r::eprintln!("disk/parts: {unit}: no GPT ({why}), skipped");
+            Ok(())
+        }
+    };
     let data_path = format!("{unit}/data");
     let data_c = r::cstr(data_path.as_bytes()).map_err(|_| String::from("bad path"))?;
     let fd = r::open(&data_c, rdonly()).map_err(|e| format!("{data_path}: {e}"))?;
@@ -52,25 +64,25 @@ fn process_unit(unit: &str, print_only: bool) -> Result<(), String> {
     let mut hdr_sec = [0u8; 512];
     if pread_exact(fd, 512, &mut hdr_sec).is_err() {
         let _ = r::close(fd);
-        return Ok(());
+        return Err(format!("{data_path}: cannot read the GPT header"));
     }
     let Ok(hdr) = gpt::parse_header(&hdr_sec) else {
         let _ = r::close(fd);
-        return Ok(());
+        return no_gpt("bad header");
     };
     let elen = (hdr.num_entries as usize).saturating_mul(hdr.entry_size as usize);
     if elen == 0 || elen > 128 * 1024 {
         let _ = r::close(fd);
-        return Ok(());
+        return no_gpt("implausible entry table");
     }
     let mut entries = vec![0u8; elen];
     let read_res = pread_exact(fd, hdr.entries_lba * gpt::SECTOR, &mut entries);
     let _ = r::close(fd);
     if read_res.is_err() {
-        return Ok(());
+        return Err(format!("{data_path}: cannot read the GPT entries"));
     }
     let Ok(tbl) = gpt::parse(&hdr_sec, &entries) else {
-        return Ok(());
+        return no_gpt("bad table");
     };
 
     let names = gpt::assign_sd_names(&tbl.partitions);
@@ -86,7 +98,10 @@ fn process_unit(unit: &str, print_only: bool) -> Result<(), String> {
     let cfd = r::open(&ctl_c, wronly()).map_err(|e| format!("{ctl_path}: {e}"))?;
     for (p, name) in tbl.partitions.iter().zip(names.iter()) {
         let cmd = format!("part {name} {} {}\n", p.first_lba, p.last_lba + 1);
-        let _ = r::write(cfd, cmd.as_bytes());
+        if r::write(cfd, cmd.as_bytes()).is_err() {
+            let _ = r::close(cfd);
+            return Err(format!("{ctl_path}: refused `part {name}`"));
+        }
     }
     let _ = r::close(cfd);
     Ok(())
@@ -126,13 +141,16 @@ fn run(args: r::Args) -> Result<(), &'static str> {
             units.push(String::from(s));
         }
     }
-    if units.is_empty() {
+    let explicit = !units.is_empty();
+    if !explicit {
         units = discover_units();
     }
+    let mut failed = false;
     for u in &units {
-        if let Err(e) = process_unit(u, print_only) {
+        if let Err(e) = process_unit(u, print_only, explicit) {
             r::eprintln!("disk/parts: {e}");
+            failed = true;
         }
     }
-    Ok(())
+    if failed { Err("disk/parts failed") } else { Ok(()) }
 }

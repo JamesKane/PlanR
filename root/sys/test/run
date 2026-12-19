@@ -49,11 +49,19 @@ fn checksd {
 	if(isvirtio)
 		disk/parts /dev/sdF0 && test -e /dev/sdF0/esp && disk/gpt /dev/sdF0/data | grep -s esp
 	if not {
-		disk/parts
-		st=$status
-		if(! ~ $st '')
-			echo checksd: disk/parts status: $"st
-		~ $st ''
+		# disk/parts fails on an unreadable disk; a machine with no disk at
+		# all has nothing to check, and says so rather than passing silently.
+		if(! ls '#S' >[2]/dev/null | grep -s sd){
+			echo checksd: no disks, nothing checked
+			status=''
+		}
+		if not {
+			disk/parts
+			st=$status
+			if(! ~ $st '')
+				echo checksd: disk/parts status: $"st
+			~ $st ''
+		}
 	}
 }
 check /dev/sd checksd
@@ -103,20 +111,37 @@ check gefs checkgefs
 fn checkusb {
 	if(! usb/kb -t)
 		status=usbkb
-	if not if(test -e /dev/usb/ep1.0)
+	# The endpoint number comes from a counter the kernel's own tests also
+	# advance, so match any epN.0 rather than ep1.0, which this check once
+	# looked for and so skipped silently.
+	if not if(ls /dev/usb >[2]/dev/null | grep -s 'ep[0-9]*[.]0')
 		usb/usbd -l | grep -s 03/01/01
-	if not
+	if not if(grep -s 'usb: xhci[0-9]*: xHCI.*[1-9] device' /dev/kmesg){
+		# A controller is up but no device endpoint appeared.
+		echo checkusb: an xhci controller is up and /dev/usb has no epN.0
+		status=noep
+	}
+	if not{
+		echo checkusb: no USB controller, nothing checked
 		status=''
+	}
 }
 check /dev/usb checkusb
 fn checkinput {
+	# No exit here: check runs this in the script's own shell, so exit
+	# would end the whole run.
 	if(! test -e /dev/mouse || ! test -e /dev/kbd)
-		exit missing
-	echo 'A 120 240 1' >/dev/mousein
-	got=`{cat /dev/mousein}
-	if(! ~ $got(1) m || ! ~ $got(2) 120 || ! ~ $got(3) 240 || ! ~ $got(4) 1)
-		exit mousein
-	echo 'A 120 240 0' >/dev/mousein
+		status=missing
+	if not {
+		echo 'A 120 240 1' >/dev/mousein
+		got=`{cat /dev/mousein}
+		if(! ~ $got(1) m || ! ~ $got(2) 120 || ! ~ $got(3) 240 || ! ~ $got(4) 1)
+			status=mousein
+		if not {
+			echo 'A 120 240 0' >/dev/mousein
+			status=''
+		}
+	}
 }
 check '#m+#c/kbd' checkinput
 check '#i/draw' tdraw
