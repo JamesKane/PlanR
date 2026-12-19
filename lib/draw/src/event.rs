@@ -26,6 +26,22 @@ pub const KPGDOWN: char = '\u{F013}';
 pub const KINS: char = '\u{F014}';
 pub const KEND: char = '\u{F018}';
 pub const KDOWN: char = '\u{F800}';
+/// Consumer-control (media) keys, as a descriptor keyboard reports them. Plan R has no audio or
+/// media service yet, so rio takes and drops them: no window sees them as text.
+pub const KMUTE: char = '\u{F0B0}';
+pub const KVOLDOWN: char = '\u{F0B1}';
+pub const KVOLUP: char = '\u{F0B2}';
+pub const KPLAYPAUSE: char = '\u{F0B3}';
+pub const KNEXTTRACK: char = '\u{F0B4}';
+pub const KPREVTRACK: char = '\u{F0B5}';
+pub const KSTOPMEDIA: char = '\u{F0B6}';
+
+/// True for the media keys above.
+#[must_use]
+pub const fn is_media_key(c: char) -> bool {
+    matches!(c, '\u{F0B0}'..='\u{F0B6}')
+}
+
 /// Alt-Tab: rio takes it and moves focus to the next window; no window sees it.
 pub const KALTTAB: char = '\u{F0A7}';
 

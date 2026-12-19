@@ -151,6 +151,38 @@ struct KbMap {
     bitmap: Field,
     nbits: u32,
     bit_base: u32,
+    /// The consumer-control (media key) report, if the device has one.
+    cons: ConsMap,
+}
+
+/// A Consumer Control collection's input report: the report ID, one-bit flags each for a usage,
+/// and arrays of 16-bit usage codes.
+#[derive(Default)]
+struct ConsMap {
+    id: u8,
+    bits: Vec<(u32, u16)>,
+    /// `(offset, count)` of arrays of 16-bit usages.
+    arrays: Vec<(u32, u32)>,
+}
+
+impl ConsMap {
+    fn is_empty(&self) -> bool {
+        self.bits.is_empty() && self.arrays.is_empty()
+    }
+}
+
+/// The rune for a consumer-page usage, if it is a media key rio knows (`draw::KMUTE` and friends).
+fn consumer_rune(usage: u16) -> Option<char> {
+    Some(match usage {
+        0xe2 => '\u{F0B0}', // Mute
+        0xea => '\u{F0B1}', // Volume Decrement
+        0xe9 => '\u{F0B2}', // Volume Increment
+        0xcd => '\u{F0B3}', // Play/Pause
+        0xb5 => '\u{F0B4}', // Scan Next Track
+        0xb6 => '\u{F0B5}', // Scan Previous Track
+        0xb7 => '\u{F0B6}', // Stop
+        _ => return None,
+    })
 }
 
 /// Reads the bits `size` wide at bit `off` of `report` (little-endian, LSB first); bits past the
@@ -187,6 +219,7 @@ struct DescState {
     found: bool,
     in_kbd: bool,
     kfound: bool,
+    in_cons: bool,
     /// Usage Minimum since the last main item.
     umin: Option<u32>,
     kmap: KbMap,
@@ -262,7 +295,34 @@ impl DescState {
                 }
             }
         }
+        if self.in_cons && flags & 1 == 0 && self.page == 12 {
+            self.consumer_input(flags, start);
+        }
         self.pos.insert(self.id, start + self.size * self.count);
+    }
+
+    /// A non-constant Input item of the Consumer Control collection.
+    fn consumer_input(&mut self, flags: u32, start: u32) {
+        let cons = &mut self.kmap.cons;
+        if cons.is_empty() {
+            cons.id = self.id;
+        } else if cons.id != self.id {
+            return;
+        }
+        if flags & 2 == 0 && self.size == 16 {
+            cons.arrays.push((start, self.count));
+        } else if flags & 2 != 0 && self.size == 1 {
+            for n in 0..self.count {
+                let usage = self
+                    .usages
+                    .get(n as usize)
+                    .map(|u| u & 0xffff)
+                    .or(self.umin.map(|m| m + n));
+                if let Some(u) = usage.and_then(|u| u16::try_from(u).ok()) {
+                    cons.bits.push((start + n, u));
+                }
+            }
+        }
     }
 
     /// A main item other than Input: collections open and close; the usages are used up.
@@ -272,6 +332,7 @@ impl DescState {
                 if self.depth == 0 {
                     self.in_mouse = !self.found && self.page == 1 && self.usages.last() == Some(&((1 << 16) | 2));
                     self.in_kbd = !self.kfound && self.page == 1 && self.usages.last() == Some(&((1 << 16) | 6));
+                    self.in_cons = self.page == 12 && self.usages.last() == Some(&((12 << 16) | 1));
                 }
                 self.depth += 1;
             }
@@ -280,6 +341,9 @@ impl DescState {
                 if self.depth == 0 && self.in_mouse {
                     self.in_mouse = false;
                     self.found = self.map.x.present && self.map.y.present;
+                }
+                if self.depth == 0 {
+                    self.in_cons = false;
                 }
                 if self.depth == 0 && self.in_kbd {
                     self.in_kbd = false;
@@ -302,7 +366,7 @@ fn parse_mouse(desc: &[u8]) -> Option<MouseMap> {
 /// key array or key bitmap.
 fn parse_keyboard(desc: &[u8]) -> Option<KbMap> {
     let st = parse_desc(desc);
-    st.kfound.then_some(st.kmap)
+    (st.kfound || !st.kmap.cons.is_empty()).then_some(st.kmap)
 }
 
 fn parse_desc(desc: &[u8]) -> DescState {
@@ -538,6 +602,34 @@ fn keyboard_self_test() -> Result<(), &'static str> {
     if map_keys(&n, &rep).is_some() {
         return Err("hid nkro foreign report id not skipped");
     }
+    // A keyboard (ID 1) with a Consumer Control report of 1-bit flags (ID 2: Volume Up, Volume
+    // Down, Mute, Play/Pause) and one of 16-bit usage codes (ID 3).
+    let media = unhex(
+        b"05010906a1018501050719e029e71500250175019508810295067508150025650507190029658100c0\
+          050c0901a1018502150025017501950409e909ea09e209cd810295048101c0\
+          050c0901a1018503150026ff037510950219002aff038100c0",
+    );
+    let Some(m) = parse_keyboard(&media) else {
+        return Err("hid consumer descriptor not found");
+    };
+    if map_consumer(&m, &[2, 0b0101]) != Some(alloc::vec!['\u{F0B0}', '\u{F0B2}']) {
+        return Err("hid consumer flags decode failed");
+    }
+    if map_consumer(&m, &[2, 0]) != Some(Vec::new()) {
+        return Err("hid consumer release failed");
+    }
+    // The array report has its own ID; a flags report is not read as an array.
+    if map_consumer(&m, &[3, 0xcd, 0x00, 0, 0]).is_some() {
+        return Err("hid consumer second report id not skipped");
+    }
+    // Consumer Control as an array of 16-bit usages alone: Volume Up, then Play/Pause.
+    let arr = unhex(b"050c0901a1018503150026ff037510950219002aff038100c0");
+    let Some(a) = parse_keyboard(&arr) else {
+        return Err("hid consumer array descriptor not found");
+    };
+    if map_consumer(&a, &[3, 0xe9, 0x00, 0xcd, 0x00]) != Some(alloc::vec!['\u{F0B2}', '\u{F0B3}']) {
+        return Err("hid consumer array decode failed");
+    }
     Ok(())
 }
 
@@ -630,6 +722,7 @@ fn run_mouse(ep_fd: r::Fd, map: Option<&MouseMap>) -> Result<(), &'static str> {
 fn run(args: r::Args) -> Result<(), &'static str> {
     let mut ep_dir = None;
     let mut mouse_mode = false;
+    let mut media_only = false;
     let mut report_desc: Option<Vec<u8>> = None;
     let mut it = args.iter().skip(1);
     while let Some(arg) = it.next() {
@@ -644,6 +737,11 @@ fn run(args: r::Args) -> Result<(), &'static str> {
             // A keyboard laid out by `-d`'s report descriptor; the default already is a keyboard.
             continue;
         }
+        if arg == b"-c" {
+            // Only the media keys of `-d`'s descriptor: another interface already types the keys.
+            media_only = true;
+            continue;
+        }
         if arg == b"-d" {
             // The device's report descriptor, in hex, as `usb/usbd` read it.
             report_desc = it.next().map(unhex);
@@ -652,7 +750,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         ep_dir = core::str::from_utf8(arg).ok();
     }
     let Some(dir) = ep_dir else {
-        r::eprintln!("usage: usb/kb [-t] [-m|-k [-d <report descriptor hex>]] <ep_dir>");
+        r::eprintln!("usage: usb/kb [-t] [-m|-k|-c [-d <report descriptor hex>]] <ep_dir>");
         return Err("usage");
     };
 
@@ -687,7 +785,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     .map_err(|_| "cannot open #c/kbdin")?;
 
     if let Some(map) = report_desc.as_deref().and_then(parse_keyboard) {
-        return run_keyboard_map(ep_fd, kbdin_fd, &map);
+        return run_keyboard_map(ep_fd, kbdin_fd, &map, media_only);
     }
 
     let mut prev = [0u8; 6];
@@ -770,14 +868,61 @@ fn map_keys(map: &KbMap, report: &[u8]) -> Option<(u8, Vec<u8>)> {
     Some((mods, codes))
 }
 
+/// The media keys held down in `report`, if it is the consumer-control report of `map`.
+fn map_consumer(map: &KbMap, report: &[u8]) -> Option<Vec<char>> {
+    let c = &map.cons;
+    if c.is_empty() || (c.id != 0 && report.first() != Some(&c.id)) {
+        return None;
+    }
+    let mut down = Vec::new();
+    for &(off, usage) in &c.bits {
+        if extract(report, off, 1, false) == 1
+            && let Some(ch) = consumer_rune(usage)
+        {
+            down.push(ch);
+        }
+    }
+    for &(off, count) in &c.arrays {
+        for i in 0..count {
+            if let Ok(u) = u16::try_from(extract(report, off + i * 16, 16, false))
+                && let Some(ch) = consumer_rune(u)
+            {
+                down.push(ch);
+            }
+        }
+    }
+    down.sort_unstable();
+    down.dedup();
+    Some(down)
+}
+
+/// Writes each key of `down` that was not in `prev` to `#c/kbdin`.
+fn deliver_media(kbdin_fd: r::Fd, down: &[char], prev: &[char]) {
+    for &ch in down.iter().filter(|c| !prev.contains(c)) {
+        let mut msg = [0u8; 8];
+        msg[0] = b'c';
+        let len = 1 + ch.encode_utf8(&mut msg[1..5]).len();
+        msg[len] = 0;
+        let _ = r::write(kbdin_fd, &msg[..=len]);
+    }
+}
+
 /// A keyboard whose reports are laid out by its report descriptor (not the 8-byte boot form).
-fn run_keyboard_map(ep_fd: r::Fd, kbdin_fd: r::Fd, map: &KbMap) -> Result<(), &'static str> {
+fn run_keyboard_map(ep_fd: r::Fd, kbdin_fd: r::Fd, map: &KbMap, media_only: bool) -> Result<(), &'static str> {
     let mut prev: Vec<u8> = Vec::new();
+    let mut prev_media: Vec<char> = Vec::new();
     let mut buf = [0u8; 64];
     loop {
         match r::read(ep_fd, &mut buf) {
             Ok(n) if n > 0 => {
-                if let Some((mods, codes)) = map_keys(map, &buf[..n]) {
+                if let Some(down) = map_consumer(map, &buf[..n]) {
+                    deliver_media(kbdin_fd, &down, &prev_media);
+                    prev_media = down;
+                }
+                if !media_only
+                    && (map.keys.present || map.bitmap.present || map.mods.present)
+                    && let Some((mods, codes)) = map_keys(map, &buf[..n])
+                {
                     deliver(kbdin_fd, mods, &codes, &prev);
                     prev = codes;
                 }

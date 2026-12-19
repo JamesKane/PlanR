@@ -19,8 +19,9 @@ pub use display::{
     Display,
 };
 pub use event::{
-    KALTTAB, KBS, KDEL, KDOWN, KEND, KEOF, KESC, KHOME, KINS, KLEFT, KNAK, KPGDOWN, KPGUP, KRIGHT, KSOH, KUP, KWORD,
-    KeyboardCtl, Mouse, MouseCtl, parse_kbd_msg, parse_mouse_msg, read_snarf, set_cursor, warp_mouse, write_snarf,
+    KALTTAB, KBS, KDEL, KDOWN, KEND, KEOF, KESC, KHOME, KINS, KLEFT, KMUTE, KNAK, KNEXTTRACK, KPGDOWN, KPGUP,
+    KPLAYPAUSE, KPREVTRACK, KRIGHT, KSOH, KSTOPMEDIA, KUP, KVOLDOWN, KVOLUP, KWORD, KeyboardCtl, Mouse, MouseCtl,
+    is_media_key, parse_kbd_msg, parse_mouse_msg, read_snarf, set_cursor, warp_mouse, write_snarf,
 };
 pub use font::{DEFAULT_MONO_PATH, DEFAULT_SANS_PATH, Font};
 pub use frame::{Frame, FrameColors, VisualLine};

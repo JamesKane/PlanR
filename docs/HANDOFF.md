@@ -1919,8 +1919,14 @@ Fixed:
   level pin can drop before a command-sized window sees it, so the NVMe/AHCI
   ktests there only require that the line delivered some interrupt.
 
-Not done:
-- **Consumer-page keys** (volume, media) from a descriptor keyboard.
+- **Consumer-page (media) keys.** `usb/kb` parses a Consumer Control
+  collection (flags or 16-bit arrays, own report ID) and writes Mute, Volume
+  Up/Down, Play/Pause, Next, Previous and Stop to `#c/kbdin` as the runes
+  `draw::KMUTE`..`KSTOPMEDIA` (`U+F0B0`..`U+F0B6`, Plan R's own). rio drops them
+  (`draw::is_media_key`) because nothing plays or mixes sound yet; when an audio
+  service exists, handle them in `rio`'s `handle_kbd`. `usb/kb -c` reads only the
+  media keys, which `usbd` uses for a second keyboard interface (the boot interface
+  already types) or a media-only interface. `usb/kb -t` covers flag and array reports.
 
 The oracle test `rc/pipefd` is flaky (seen once failing on amd64, passing on
 rerun): `into >{cat}` and the next `echo` race for the output order.

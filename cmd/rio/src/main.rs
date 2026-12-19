@@ -414,6 +414,10 @@ impl RioApp {
             self.cycle_focus();
             return;
         }
+        if draw::is_media_key(ch) {
+            // Nothing in the system plays or mixes sound yet; the key is not text.
+            return;
+        }
         let Some(fid) = self.state.lock().focused else {
             return;
         };

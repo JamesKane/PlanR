@@ -121,6 +121,11 @@ fn has_keyboard(desc: &[u8]) -> bool {
     desc.windows(6).any(|w| w == [0x05, 0x01, 0x09, 0x06, 0xa1, 0x01])
 }
 
+/// Whether a report descriptor opens a Consumer Control application collection (media keys).
+fn has_consumer(desc: &[u8]) -> bool {
+    desc.windows(6).any(|w| w == [0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01])
+}
+
 fn spawn_hid_driver(intr_dir: &str, proto: u8) {
     if proto == 1 {
         // HID Boot Keyboard
@@ -402,6 +407,20 @@ fn enumerate_ep0(ep_name: &str, list_only: bool) -> Result<(), String> {
                 ep.cls.0, ep.cls.1, ep.cls.2, ep.iface_num
             ));
             spawn_report_keyboard(&intr_dir, d);
+        } else if let Some(d) = reports
+            .iter()
+            .find(|(n, _, _)| *n == ep.iface_num)
+            .map(|(_, _, d)| d)
+            .filter(|d| ep.cls.0 == 3 && !(ep.cls.1 == 1 && ep.cls.2 > 0) && has_consumer(d) && !has_mouse(d))
+        {
+            // Media keys: alone on an interface of their own, or on a second keyboard interface
+            // whose keys the boot interface already types (so only the media keys are read).
+            let intr_dir = format!("#u/usb/{prefix}.{}", ep.ep_num);
+            klog(&format!(
+                "{ep_name}: HID {}/{}/{} (interface {}) on {intr_dir}: starting usb/kb -c with its report descriptor",
+                ep.cls.0, ep.cls.1, ep.cls.2, ep.iface_num
+            ));
+            spawn_report_driver("-c", &intr_dir, d);
         } else if ep.cls.0 == 3 && ep.cls.1 == 1 {
             let intr_dir = format!("#u/usb/{prefix}.{}", ep.ep_num);
             klog(&format!(
