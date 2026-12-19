@@ -236,7 +236,7 @@ impl<B: BlockIo> FatFs<B> {
         let root_cluster = le32(&bs, 44);
         let fsinfo_sector = le16(&bs, 48);
 
-        if bytes_per_sector != 512
+        if !matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096)
             || sectors_per_cluster == 0
             || num_fats == 0
             || fat16_sz != 0
@@ -256,7 +256,9 @@ impl<B: BlockIo> FatFs<B> {
         let mut next_free = 2u32;
         if fsinfo_sector != 0 {
             let mut fsi = [0u8; 512];
-            if io.read_at(u64::from(fsinfo_sector) * 512, &mut fsi).is_ok()
+            if io
+                .read_at(u64::from(fsinfo_sector) * u64::from(bytes_per_sector), &mut fsi)
+                .is_ok()
                 && le32(&fsi, 0) == 0x4161_5252
                 && le32(&fsi, 484) == 0x6141_7272
             {

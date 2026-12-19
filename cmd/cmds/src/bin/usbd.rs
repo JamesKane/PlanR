@@ -85,6 +85,16 @@ type HidReport = (u8, (u8, u8, u8), Vec<u8>);
 /// Starts `usb/kb -m -d <report descriptor>` on `intr_dir`: a mouse whose reports are laid out by
 /// its report descriptor, as a mouse that has a report-protocol interface of its own is.
 fn spawn_report_mouse(intr_dir: &str, desc: &[u8]) {
+    spawn_report_driver("-m", intr_dir, desc);
+}
+
+/// Starts `usb/kb -k -d <report descriptor>` on `intr_dir`: a keyboard with no boot interface,
+/// whose reports are laid out by its report descriptor.
+fn spawn_report_keyboard(intr_dir: &str, desc: &[u8]) {
+    spawn_report_driver("-k", intr_dir, desc);
+}
+
+fn spawn_report_driver(mode: &str, intr_dir: &str, desc: &[u8]) {
     let mut hex = String::new();
     for b in desc {
         let _ = write!(hex, "{b:02x}");
@@ -92,7 +102,7 @@ fn spawn_report_mouse(intr_dir: &str, desc: &[u8]) {
     if let Ok(0) = r::rfork(F::PROC | F::FDG | F::NOWAIT) {
         let prog = r::cstr(b"/bin/usb/kb").expect("cstr");
         let arg0 = r::cstr(b"kb").expect("cstr");
-        let arg1 = r::cstr(b"-m").expect("cstr");
+        let arg1 = r::cstr(mode.as_bytes()).expect("cstr");
         let arg2 = r::cstr(b"-d").expect("cstr");
         let arg3 = r::cstr(hex.as_bytes()).expect("cstr");
         let arg4 = r::cstr(intr_dir.as_bytes()).expect("cstr");
@@ -104,6 +114,11 @@ fn spawn_report_mouse(intr_dir: &str, desc: &[u8]) {
 /// Whether a report descriptor opens a Generic Desktop Mouse application collection.
 fn has_mouse(desc: &[u8]) -> bool {
     desc.windows(6).any(|w| w == [0x05, 0x01, 0x09, 0x02, 0xa1, 0x01])
+}
+
+/// Whether a report descriptor opens a Generic Desktop Keyboard application collection.
+fn has_keyboard(desc: &[u8]) -> bool {
+    desc.windows(6).any(|w| w == [0x05, 0x01, 0x09, 0x06, 0xa1, 0x01])
 }
 
 fn spawn_hid_driver(intr_dir: &str, proto: u8) {
@@ -325,6 +340,7 @@ fn enumerate_ep0(ep_name: &str, list_only: bool) -> Result<(), String> {
     }
 
     let prefix = ep_name.strip_suffix(".0").unwrap_or(ep_name);
+    let has_boot_keyboard = intr_eps.iter().any(|e| e.cls == (3, 1, 1));
     for ep in &intr_eps {
         r::println!(
             "{ep_name}: vid={vid:04x} pid={pid:04x} class={:02x}/{:02x}/{:02x} ep=0x{:02x}",
@@ -368,6 +384,24 @@ fn enumerate_ep0(ep_name: &str, list_only: bool) -> Result<(), String> {
                 ep.cls.0, ep.cls.1, ep.cls.2, ep.iface_num
             ));
             spawn_report_mouse(&intr_dir, d);
+        } else if let Some(d) = (!has_boot_keyboard)
+            .then(|| {
+                reports
+                    .iter()
+                    .find(|(n, _, _)| *n == ep.iface_num)
+                    .map(|(_, _, d)| d)
+                    .filter(|d| ep.cls.0 == 3 && !(ep.cls.1 == 1 && ep.cls.2 == 2) && has_keyboard(d))
+            })
+            .flatten()
+        {
+            // A keyboard with no boot interface; with one, that interface carries the keys and
+            // a second keyboard interface (n-key rollover, media keys) would type them twice.
+            let intr_dir = format!("#u/usb/{prefix}.{}", ep.ep_num);
+            klog(&format!(
+                "{ep_name}: HID {}/{}/{} (interface {}) on {intr_dir}: starting usb/kb -k with its report descriptor",
+                ep.cls.0, ep.cls.1, ep.cls.2, ep.iface_num
+            ));
+            spawn_report_keyboard(&intr_dir, d);
         } else if ep.cls.0 == 3 && ep.cls.1 == 1 {
             let intr_dir = format!("#u/usb/{prefix}.{}", ep.ep_num);
             klog(&format!(

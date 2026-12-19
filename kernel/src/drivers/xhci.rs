@@ -10,7 +10,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
 
 use devtree::{DeviceId, DriverSpec, MatchEntry, Naming, PciMatch, Rank, Resource};
 use regs::MmioSpace as _;
@@ -20,6 +20,7 @@ use crate::port::devmgr::{self, AttachCx, DriverBinding, Gate, StopCx};
 use crate::port::devusb::{self, EpKind, UsbEndpoint, UsbEndpointOps};
 use crate::port::dma::{DmaBuf, KernelMmio};
 use crate::port::error::Result;
+use crate::port::irq::{self, IrqGrant};
 use crate::port::lock::SpinLock;
 use crate::port::pci;
 use crate::port::proc::{self, Rendez, Sleepable, Spawn};
@@ -47,9 +48,37 @@ const RING_TRBS: usize = 256;
 const MAX_HUB_DEPTH: u8 = 3;
 const POLL_INTERVAL_NS: u64 = 200_000_000;
 
+/// A controller's interrupt wakeup, in a static slot so that the MSI handler (which gets one
+/// word of context) needs no lock and no pointer. `pending` is the kproc's wake condition.
+struct IrqSlot {
+    pending: AtomicBool,
+    wait: Rendez,
+}
+
+const MAX_IRQ_SLOTS: usize = 16;
+static IRQ_SLOTS: [IrqSlot; MAX_IRQ_SLOTS] = [const {
+    IrqSlot {
+        pending: AtomicBool::new(false),
+        wait: Rendez::new(),
+    }
+}; MAX_IRQ_SLOTS];
+static NEXT_IRQ_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+/// MSI handler: only says an event is waiting. The kproc acknowledges the controller.
+fn xhci_irq(slot: usize) {
+    if let Some(s) = IRQ_SLOTS.get(slot) {
+        s.pending.store(true, Ordering::Release);
+        s.wait.wakeup_all();
+    }
+}
+
 const USBCMD_RS: u32 = 1 << 0;
 const USBCMD_HCRST: u32 = 1 << 1;
 const USBSTS_HCH: u32 = 1 << 0;
+const USBSTS_EINT: u32 = 1 << 3;
+const USBCMD_INTE: u32 = 1 << 2;
+const IMAN_IP: u32 = 1 << 0;
+const IMAN_IE: u32 = 1 << 1;
 const USBSTS_CNR: u32 = 1 << 11;
 
 const PORTSC_CCS: u32 = 1 << 0;
@@ -225,6 +254,13 @@ impl Controller {
         self.mmio
             .write32(self.op_off + off, val)
             .map_err(|_| "xhci op write failed".into())
+    }
+
+    /// Clears the interrupter's pending bit and USBSTS.EINT (both write-1-to-clear) so the next
+    /// event raises the MSI again. Harmless when interrupts are off.
+    fn ack_interrupt(&self) {
+        let _ = self.op_w32(0x04, USBSTS_EINT);
+        let _ = self.rt_w32(0x20, IMAN_IP | IMAN_IE);
     }
 
     fn op_w64(&self, off: usize, val: u64) -> Result<()> {
@@ -878,6 +914,8 @@ struct XhciHost {
     inner: SpinLock<Option<Controller>>,
     stopped: AtomicBool,
     poll_wait: Rendez,
+    /// The `IRQ_SLOTS` entry the controller's MSI wakes, if it has one.
+    irq_slot: Option<usize>,
 }
 
 impl XhciHost {
@@ -1328,6 +1366,7 @@ impl XhciHost {
             let Some(ctrl) = g.as_mut() else {
                 return false;
             };
+            ctrl.ack_interrupt();
             let _ = ctrl.drain_events();
             ctrl.max_ports
         };
@@ -1468,14 +1507,26 @@ impl XhciHost {
             return;
         };
         while !self.stopped.load(Ordering::Acquire) {
-            let _ = self.poll_wait.tsleep(
-                &s,
-                || self.stopped.load(Ordering::Acquire),
-                clock::now_ns().saturating_add(POLL_INTERVAL_NS),
-                false,
-            );
+            // The interrupt, when there is one, ends the sleep early; the interval stays as
+            // the fallback for a controller whose MSI never arrives.
+            let slot = self.irq_slot.map(|i| &IRQ_SLOTS[i]);
+            let deadline = clock::now_ns().saturating_add(POLL_INTERVAL_NS);
+            let _ = if let Some(sl) = slot {
+                sl.wait.tsleep(
+                    &s,
+                    || self.stopped.load(Ordering::Acquire) || sl.pending.load(Ordering::Acquire),
+                    deadline,
+                    false,
+                )
+            } else {
+                self.poll_wait
+                    .tsleep(&s, || self.stopped.load(Ordering::Acquire), deadline, false)
+            };
             if self.stopped.load(Ordering::Acquire) {
                 break;
+            }
+            if let Some(sl) = slot {
+                sl.pending.store(false, Ordering::Release);
             }
             if !self.poll_once(&s) {
                 break;
@@ -1556,12 +1607,17 @@ impl UsbEndpointOps for XhciEpOps {
 
 struct XhciBinding {
     host: Arc<XhciHost>,
+    /// Held so the vector is released when the binding goes.
+    _irq: Option<IrqGrant>,
 }
 
 impl DriverBinding for XhciBinding {
     fn stop(&mut self, _cx: &mut StopCx) {
         self.host.stopped.store(true, Ordering::Release);
         self.host.poll_wait.wakeup_all();
+        if let Some(i) = self.host.irq_slot {
+            IRQ_SLOTS[i].wait.wakeup_all();
+        }
         let mut gates = Vec::new();
         if let Some(mut ctrl) = self.host.inner.lock().take() {
             for name in ctrl.published_eps.drain(..) {
@@ -1642,6 +1698,26 @@ fn find_mmio_bar(cx: &AttachCx) -> Result<(u64, usize)> {
         }
     }
     Err("xhci missing MMIO resource".into())
+}
+
+/// One MSI/MSI-X vector for a PCI controller, waking its kproc. None (polling only) for a
+/// controller that is not on PCI, has no MSI, or when the vectors or slots are used up.
+fn wire_msi(cx: &AttachCx) -> (Option<usize>, Option<IrqGrant>) {
+    let Ok(pdev) = pci::device(cx.id) else {
+        return (None, None);
+    };
+    let slot = NEXT_IRQ_SLOT.fetch_add(1, Ordering::AcqRel);
+    if slot >= MAX_IRQ_SLOTS {
+        return (None, None);
+    }
+    let Ok((target, grant)) = irq::alloc_msi(Some(cx.id), pdev.addr.requester_id(), 0, "xhci", xhci_irq, slot) else {
+        return (None, None);
+    };
+    if pci::enable_msix(&pdev, 0, target).is_ok() || pci::enable_msi(pdev.addr, target).is_ok() {
+        (Some(slot), Some(grant))
+    } else {
+        (None, None)
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1755,7 +1831,11 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     ctrl.rt_w32(0x20 + 0x08, 1)?;
     ctrl.rt_w64(0x20 + 0x18, ctrl.evt_ring.phys())?;
     ctrl.rt_w64(0x20 + 0x10, ctrl.erst.phys())?;
-    ctrl.op_w32(0x00, USBCMD_RS)?;
+    let (irq_slot, irq_grant) = wire_msi(cx);
+    if irq_slot.is_some() {
+        ctrl.rt_w32(0x20, IMAN_IP | IMAN_IE)?;
+    }
+    ctrl.op_w32(0x00, USBCMD_RS | if irq_slot.is_some() { USBCMD_INTE } else { 0 })?;
     if !wait_ms(200, || ctrl.op_r32(0x04).is_ok_and(|s| s & USBSTS_HCH == 0)) {
         return Err("xhci failed to start (HCH stayed set)".into());
     }
@@ -1764,6 +1844,7 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         inner: SpinLock::new(Some(ctrl)),
         stopped: AtomicBool::new(false),
         poll_wait: Rendez::new(),
+        irq_slot,
     });
 
     let mut attached_count = 0usize;
@@ -1775,11 +1856,12 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
     let _ = proc::spawn(Spawn::kproc("xhcid"), move || host_for_kproc.poll_kproc());
 
     crate::println!(
-        "usb: {}: xHCI {:#x}, {max_ports} ports, {attached_count} device(s)",
+        "usb: {}: xHCI {:#x}, {max_ports} ports, {attached_count} device(s), {}",
         cx.unit_name,
-        hciversion
+        hciversion,
+        if irq_slot.is_some() { "MSI" } else { "polled" }
     );
-    Ok(Box::new(XhciBinding { host }))
+    Ok(Box::new(XhciBinding { host, _irq: irq_grant }))
 }
 
 const SPEC: DriverSpec = DriverSpec {

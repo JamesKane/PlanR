@@ -104,7 +104,36 @@ fn print_gpt(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses a device whose logical sector is not 512 bytes: the tables built
+/// here are laid out for 512, and on a 4Kn disk they would land in the wrong
+/// places. A path that is not `<unit>/data` (an image file) has no `ctl` and is
+/// taken as 512.
+fn require_512(path: &str) -> Result<(), String> {
+    let Some(unit) = path.strip_suffix("/data") else {
+        return Ok(());
+    };
+    let ctl = format!("{unit}/ctl");
+    let c = r::cstr(ctl.as_bytes()).map_err(|_| String::from("bad ctl path"))?;
+    let fd = r::open(&c, rdonly()).map_err(|e| format!("{ctl}: {e}"))?;
+    let mut buf = [0u8; 512];
+    let n = r::read(fd, &mut buf).map_err(|e| format!("{ctl}: {e}"));
+    let _ = r::close(fd);
+    let text = core::str::from_utf8(&buf[..n?]).unwrap_or("");
+    let ss = text.lines().find_map(|l| {
+        let mut w = l.split_whitespace();
+        (w.next() == Some("geometry")).then(|| w.nth(1).and_then(|v| v.parse::<u64>().ok()))?
+    });
+    match ss {
+        Some(512) => Ok(()),
+        Some(n) => Err(format!(
+            "{path}: sectors are {n} bytes; disk/gpt only writes 512-byte layouts"
+        )),
+        None => Err(format!("{ctl}: no geometry line; refusing to guess the sector size")),
+    }
+}
+
 fn write_gpt(path: &str, specs: &[String], force: bool) -> Result<(), String> {
+    require_512(path)?;
     let c = r::cstr(path.as_bytes()).map_err(|_| String::from("bad path"))?;
     let fd = r::open(&c, rdwr()).map_err(|e| format!("{path}: {e}"))?;
     let dir = r::dirfstat(fd).map_err(|e| format!("{path}: stat: {e}"))?;

@@ -31,6 +31,31 @@ const fn wronly() -> OpenMode {
     }
 }
 
+/// The unit's logical sector size, from the `geometry <sectors> <size>` line
+/// of its `ctl`. A disk whose `ctl` will not say is an error, not a guess.
+fn sector_size(unit: &str) -> Result<u64, String> {
+    let path = format!("{unit}/ctl");
+    let c = r::cstr(path.as_bytes()).map_err(|_| String::from("bad ctl path"))?;
+    let fd = r::open(&c, rdonly()).map_err(|e| format!("{path}: {e}"))?;
+    let mut buf = [0u8; 512];
+    let n = r::read(fd, &mut buf).map_err(|e| format!("{path}: {e}"));
+    let _ = r::close(fd);
+    let text = core::str::from_utf8(&buf[..n?]).map_err(|_| format!("{path}: not text"))?;
+    for line in text.lines() {
+        let mut w = line.split_whitespace();
+        if w.next() == Some("geometry") {
+            if let (Some(_), Some(Ok(ss))) = (w.next(), w.next().map(str::parse::<u64>))
+                && (512..=65_536).contains(&ss)
+                && ss.is_power_of_two()
+            {
+                return Ok(ss);
+            }
+            break;
+        }
+    }
+    Err(format!("{path}: no usable geometry line"))
+}
+
 fn pread_exact(fd: r::Fd, mut off: u64, buf: &mut [u8]) -> Result<(), String> {
     let mut done = 0usize;
     while done < buf.len() {
@@ -61,8 +86,15 @@ fn process_unit(unit: &str, print_only: bool, explicit: bool) -> Result<(), Stri
     let data_c = r::cstr(data_path.as_bytes()).map_err(|_| String::from("bad path"))?;
     let fd = r::open(&data_c, rdonly()).map_err(|e| format!("{data_path}: {e}"))?;
 
+    let ss = match sector_size(unit) {
+        Ok(ss) => ss,
+        Err(e) => {
+            let _ = r::close(fd);
+            return Err(e);
+        }
+    };
     let mut hdr_sec = [0u8; 512];
-    if pread_exact(fd, 512, &mut hdr_sec).is_err() {
+    if pread_exact(fd, ss, &mut hdr_sec).is_err() {
         let _ = r::close(fd);
         return Err(format!("{data_path}: cannot read the GPT header"));
     }
@@ -76,7 +108,7 @@ fn process_unit(unit: &str, print_only: bool, explicit: bool) -> Result<(), Stri
         return no_gpt("implausible entry table");
     }
     let mut entries = vec![0u8; elen];
-    let read_res = pread_exact(fd, hdr.entries_lba * gpt::SECTOR, &mut entries);
+    let read_res = pread_exact(fd, hdr.entries_lba * ss, &mut entries);
     let _ = r::close(fd);
     if read_res.is_err() {
         return Err(format!("{data_path}: cannot read the GPT entries"));

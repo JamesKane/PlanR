@@ -1859,23 +1859,45 @@ Fixed:
   30 s, and on expiry removes the address and starts again from DISCOVER. An
   infinite lease needs none.
 
-Checked and already fine: AHCI refuses a 4Kn disk with a message; NVMe reads the
-LBA size and `devsd` uses it for the GPT. FAT still assumes 512-byte sectors.
+- **Sector sizes.** `disk/parts` reads the unit's real sector size from `ctl`
+  (it used 512), `disk/gpt` refuses a device that is not 512-byte instead of
+  writing a wrong layout, and FAT opens volumes of 512, 1024, 2048 and 4096
+  bytes per sector (it refused all but 512). AHCI refuses a 4Kn disk with a
+  message and virtio-blk is 512 by spec; NVMe already read the LBA size.
+  `fat::mkfs` still writes 512-byte volumes.
+- **USB keyboards.** `usb/kb -k -d <descriptor>` decodes a keyboard from its
+  report descriptor (modifier byte, key array or per-usage bitmap, report ID).
+  `usbd` starts it for a HID interface with a keyboard collection when the device
+  has no boot keyboard interface; with one, the boot interface carries the keys
+  and a second interface would type them twice. Self-tested in `usb/kb -t` with
+  the standard boot descriptor and an NKRO one. Media keys (the consumer page)
+  are still not decoded.
+- **xHCI interrupts.** A PCI xHCI controller takes one MSI/MSI-X that wakes its
+  kproc at once, which acknowledges the controller (IMAN.IP, USBSTS.EINT) before
+  draining events. The 200 ms poll stays as the fallback, so a lost MSI costs
+  latency, not events. The attach line says `MSI` or `polled`. A controller
+  matched through ACPI (no PCI function) is polled.
+- **Hubs were already driven.** The audit's "hubs are not driven" was wrong:
+  the xHCI driver configures hubs (route strings, TT, hub init, recursive
+  teardown), and the `usb-hotplug` CI test plugs a hub with a mouse behind it.
+  `usbd` skips hub class devices only because the kernel does that work.
 
-Not done, and why:
-- **No INTx/GSI path for most drivers.** Everything except `rge` polls.
-  `irq::claim_gsi` exists and has no callers. Moving each driver to interrupts
-  is a change per driver and wants hardware to test on.
-- **Hubs are not driven.** A device behind a hub is not enumerated. It needs
-  hub class requests, port power and reset, and route strings in the xHCI slot
-  context; a feature, not a patch.
-- **USB keyboard handles boot reports only.** Boot-subclass keyboards must
-  speak them, so only unusual devices are affected.
-- **Little of this has a test.** ARP has
-  `arp_only_learns_what_it_asked_for_or_was_addressed`. The CI boots run
-  `ip/ipconfig` (so DHCP acquisition still works with the keeper in place), but
-  nothing exercises renewal, expiry, a forged DNS answer, LPI reuse or the
-  riostart layout. None of it has run on the boards.
+Not done:
+- **INTx/GSI for the other drivers.** NVMe, AHCI and virtio-blk complete by
+  polling a status word, and virtio-net and the other pollers likewise.
+  `irq::claim_gsi` still has no callers. Each driver needs its own change and
+  a board to test it on.
+- **Consumer-page keys** (volume, media) from a descriptor keyboard.
+
+The oracle test `rc/pipefd` is flaky (seen once failing on amd64, passing on
+rerun): `into >{cat}` and the next `echo` race for the output order.
+
+Little of this has a test. ARP has
+`arp_only_learns_what_it_asked_for_or_was_addressed`, and the keyboard decoder
+has `usb/kb -t`. The CI boots run `ip/ipconfig` (so DHCP acquisition still works
+with the keeper in place) and the xHCI MSI path on both architectures, but
+nothing exercises renewal, expiry, a forged DNS answer, LPI reuse, the riostart
+layout or a non-512 sector size. None of it has run on the boards.
 
 ## Open caveats
 

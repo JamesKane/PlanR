@@ -138,6 +138,21 @@ struct MouseMap {
     wheel: Field,
 }
 
+/// A keyboard's input report, as its report descriptor lays it out: the modifier byte, and the
+/// pressed keys either as an array of usage codes or as one bit per usage.
+#[derive(Default)]
+struct KbMap {
+    id: u8,
+    mods: Field,
+    /// An array of `nkeys` one-byte usage codes starting at `keys`.
+    keys: Field,
+    nkeys: u32,
+    /// `nbits` one-bit flags starting at `bitmap`, the first for usage `bit_base`.
+    bitmap: Field,
+    nbits: u32,
+    bit_base: u32,
+}
+
 /// Reads the bits `size` wide at bit `off` of `report` (little-endian, LSB first); bits past the
 /// end of the report read as 0.
 fn extract(report: &[u8], off: u32, size: u32, signed: bool) -> i32 {
@@ -156,7 +171,9 @@ fn extract(report: &[u8], off: u32, size: u32, signed: bool) -> i32 {
 }
 
 /// The state a report descriptor's items build up while it is read.
+// The four flags are independent: a mouse and a keyboard collection are tracked side by side.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct DescState {
     page: u32,
     logical_min: i32,
@@ -168,6 +185,11 @@ struct DescState {
     depth: u32,
     in_mouse: bool,
     found: bool,
+    in_kbd: bool,
+    kfound: bool,
+    /// Usage Minimum since the last main item.
+    umin: Option<u32>,
+    kmap: KbMap,
     /// Bit position in the next input item, per report ID.
     pos: BTreeMap<u8, u32>,
     map: MouseMap,
@@ -211,6 +233,35 @@ impl DescState {
                 }
             }
         }
+        if self.in_kbd && self.page == 7 && flags & 1 == 0 {
+            let first = self.usages.first().map(|u| u & 0xffff).or(self.umin).unwrap_or(0);
+            if flags & 2 == 0 && self.size == 8 {
+                // An array of usage codes.
+                self.kmap.id = self.id;
+                self.kmap.keys = Field {
+                    off: start,
+                    size: 8,
+                    signed: false,
+                    present: true,
+                };
+                self.kmap.nkeys = self.count;
+            } else if flags & 2 != 0 && self.size == 1 {
+                self.kmap.id = self.id;
+                let f = Field {
+                    off: start,
+                    size: self.count,
+                    signed: false,
+                    present: true,
+                };
+                if first == 0xe0 {
+                    self.kmap.mods = Field { size: 8, ..f };
+                } else if first >= 4 {
+                    self.kmap.bitmap = f;
+                    self.kmap.nbits = self.count;
+                    self.kmap.bit_base = first;
+                }
+            }
+        }
         self.pos.insert(self.id, start + self.size * self.count);
     }
 
@@ -220,6 +271,7 @@ impl DescState {
             0xa => {
                 if self.depth == 0 {
                     self.in_mouse = !self.found && self.page == 1 && self.usages.last() == Some(&((1 << 16) | 2));
+                    self.in_kbd = !self.kfound && self.page == 1 && self.usages.last() == Some(&((1 << 16) | 6));
                 }
                 self.depth += 1;
             }
@@ -228,6 +280,10 @@ impl DescState {
                 if self.depth == 0 && self.in_mouse {
                     self.in_mouse = false;
                     self.found = self.map.x.present && self.map.y.present;
+                }
+                if self.depth == 0 && self.in_kbd {
+                    self.in_kbd = false;
+                    self.kfound = self.kmap.keys.present || self.kmap.bitmap.present;
                 }
             }
             _ => {}
@@ -238,13 +294,26 @@ impl DescState {
 /// Finds the first Generic Desktop Mouse application collection in a HID report descriptor and
 /// where its buttons, X, Y and wheel are in the input report. None if it has no mouse with X and Y.
 fn parse_mouse(desc: &[u8]) -> Option<MouseMap> {
+    let st = parse_desc(desc);
+    st.found.then_some(st.map)
+}
+
+/// The first Generic Desktop Keyboard application collection's input layout. None if it has no
+/// key array or key bitmap.
+fn parse_keyboard(desc: &[u8]) -> Option<KbMap> {
+    let st = parse_desc(desc);
+    st.kfound.then_some(st.kmap)
+}
+
+fn parse_desc(desc: &[u8]) -> DescState {
     let mut st = DescState::default();
     let mut at = 0usize;
     while at < desc.len() {
         let prefix = desc[at];
         if prefix == 0xfe {
             // A long item: length byte, tag byte, then the data.
-            at += 3 + usize::from(*desc.get(at + 1)?);
+            let Some(&l) = desc.get(at + 1) else { break };
+            at += 3 + usize::from(l);
             continue;
         }
         let len = match prefix & 3 {
@@ -277,6 +346,7 @@ fn parse_mouse(desc: &[u8]) -> Option<MouseMap> {
                 _ => {}
             },
             2 if tag == 0 => st.usages.push((st.page << 16) | (value & 0xffff)),
+            2 if tag == 1 => st.umin = Some(value & 0xffff),
             0 => {
                 if tag == 0x8 {
                     st.input(value);
@@ -284,11 +354,12 @@ fn parse_mouse(desc: &[u8]) -> Option<MouseMap> {
                     st.main_item(tag);
                 }
                 st.usages.clear();
+                st.umin = None;
             }
             _ => {}
         }
     }
-    st.found.then_some(st.map)
+    st
 }
 
 /// A report from a mouse with a report descriptor, as a `#m/mousein` line; None for a report of
@@ -343,9 +414,13 @@ fn unhex(hex: &[u8]) -> Vec<u8> {
 /// Decodes newly pressed keys from an 8-byte USB HID boot keyboard report
 /// compared to the previous report's 6-key array.
 fn decode_report(prev: [u8; 6], report: [u8; 8]) -> Vec<u8> {
+    decode_keys(&prev, report[0], &report[2..8])
+}
+
+/// The characters for the keys in `codes` that were not in `prev`, with modifier byte `mods`.
+fn decode_keys(prev: &[u8], mods: u8, codes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    let mods = report[0];
-    for &code in &report[2..8] {
+    for &code in codes {
         if code < 4 || prev.contains(&code) || is_alt_tab(mods, code) {
             continue;
         }
@@ -424,6 +499,44 @@ fn self_test() -> Result<(), &'static str> {
     }
     if decode_mouse_map(&m, &[0x01, 0x05, 0xfb, 0x00, 0, 0, 0]).as_deref() != Some("m 5 -5 1") {
         return Err("hid boot report decode failed");
+    }
+    keyboard_self_test()
+}
+
+/// The descriptor-driven keyboard: the standard boot keyboard descriptor, and an NKRO one (a
+/// Report ID, modifiers, then one bit per usage).
+fn keyboard_self_test() -> Result<(), &'static str> {
+    let boot = unhex(
+        b"05010906a101050719e029e715002501750195088102950175088101950575010508\
+          19012905910295017503910195067508150025650507190029658100c0",
+    );
+    let Some(k) = parse_keyboard(&boot) else {
+        return Err("hid keyboard descriptor not found");
+    };
+    if k.mods.off != 0 || (k.keys.off, k.nkeys) != (16, 6) || k.bitmap.present {
+        return Err("hid keyboard descriptor layout wrong");
+    }
+    // Shift + H.
+    if map_keys(&k, &[0x02, 0, 0x0b, 0, 0, 0, 0, 0]) != Some((0x02, alloc::vec![0x0b])) {
+        return Err("hid keyboard report decode failed");
+    }
+    let nkro = unhex(b"05010906a1018502050719e029e7150025017501950881021904296f956c75018102c0");
+    let Some(n) = parse_keyboard(&nkro) else {
+        return Err("hid nkro descriptor not found");
+    };
+    if n.id != 2 || n.bitmap.off != 16 || n.nbits != 108 || n.bit_base != 4 {
+        return Err("hid nkro descriptor layout wrong");
+    }
+    // Usage 0x0b is bit 7 of the map: byte 2, bit 7. Usage 0x04 is bit 0 of byte 2.
+    let mut rep = [0u8; 16];
+    rep[0] = 2;
+    rep[2] = 0x81;
+    if map_keys(&n, &rep) != Some((0, alloc::vec![0x04, 0x0b])) {
+        return Err("hid nkro report decode failed");
+    }
+    rep[0] = 3;
+    if map_keys(&n, &rep).is_some() {
+        return Err("hid nkro foreign report id not skipped");
     }
     Ok(())
 }
@@ -527,6 +640,10 @@ fn run(args: r::Args) -> Result<(), &'static str> {
             mouse_mode = true;
             continue;
         }
+        if arg == b"-k" {
+            // A keyboard laid out by `-d`'s report descriptor; the default already is a keyboard.
+            continue;
+        }
         if arg == b"-d" {
             // The device's report descriptor, in hex, as `usb/usbd` read it.
             report_desc = it.next().map(unhex);
@@ -535,7 +652,7 @@ fn run(args: r::Args) -> Result<(), &'static str> {
         ep_dir = core::str::from_utf8(arg).ok();
     }
     let Some(dir) = ep_dir else {
-        r::eprintln!("usage: usb/kb [-t] [-m [-d <report descriptor hex>]] <ep_dir>");
+        r::eprintln!("usage: usb/kb [-t] [-m|-k [-d <report descriptor hex>]] <ep_dir>");
         return Err("usage");
     };
 
@@ -569,33 +686,101 @@ fn run(args: r::Args) -> Result<(), &'static str> {
     )
     .map_err(|_| "cannot open #c/kbdin")?;
 
+    if let Some(map) = report_desc.as_deref().and_then(parse_keyboard) {
+        return run_keyboard_map(ep_fd, kbdin_fd, &map);
+    }
+
     let mut prev = [0u8; 6];
     let mut buf = [0u8; 8];
     loop {
         match r::read(ep_fd, &mut buf) {
             Ok(n) if n >= 8 => {
-                let bytes = decode_report(prev, buf);
-                for &b in &bytes {
-                    let ch = if b == b'\r' { b'\n' } else { b };
-                    let _ = r::write(kbdin_fd, &[b'c', ch, 0]);
-                }
-                for &code in &buf[2..8] {
-                    if code >= 4
-                        && !prev.contains(&code)
-                        && let Some(sp) = if is_alt_tab(buf[0], code) {
-                            Some('\u{F0A7}') // KALTTAB
-                        } else {
-                            decode_hid_special(code)
-                        }
-                    {
-                        let mut msg = [0u8; 8];
-                        msg[0] = b'c';
-                        let len = 1 + sp.encode_utf8(&mut msg[1..5]).len();
-                        msg[len] = 0;
-                        let _ = r::write(kbdin_fd, &msg[..=len]);
-                    }
-                }
+                deliver(kbdin_fd, buf[0], &buf[2..8], &prev);
                 prev.copy_from_slice(&buf[2..8]);
+            }
+            Ok(_) => {
+                let _ = r::sleep(10);
+            }
+            Err(_) => {
+                let _ = r::close(kbdin_fd);
+                let _ = r::close(ep_fd);
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Writes to `#c/kbdin` what pressing `codes` (modifiers `mods`) adds to `prev`.
+fn deliver(kbdin_fd: r::Fd, mods: u8, codes: &[u8], prev: &[u8]) {
+    for b in decode_keys(prev, mods, codes) {
+        let ch = if b == b'\r' { b'\n' } else { b };
+        let _ = r::write(kbdin_fd, &[b'c', ch, 0]);
+    }
+    for &code in codes {
+        if code >= 4
+            && !prev.contains(&code)
+            && let Some(sp) = if is_alt_tab(mods, code) {
+                Some('\u{F0A7}') // KALTTAB
+            } else {
+                decode_hid_special(code)
+            }
+        {
+            let mut msg = [0u8; 8];
+            msg[0] = b'c';
+            let len = 1 + sp.encode_utf8(&mut msg[1..5]).len();
+            msg[len] = 0;
+            let _ = r::write(kbdin_fd, &msg[..=len]);
+        }
+    }
+}
+
+/// The pressed key usages in `report`, as the descriptor's `map` lays them out; None for a
+/// report of another ID.
+fn map_keys(map: &KbMap, report: &[u8]) -> Option<(u8, Vec<u8>)> {
+    if map.id != 0 && report.first() != Some(&map.id) {
+        return None;
+    }
+    let mods = if map.mods.present {
+        u8::try_from(extract(report, map.mods.off, 8, false)).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut codes = Vec::new();
+    if map.keys.present {
+        for i in 0..map.nkeys {
+            let c = extract(report, map.keys.off + i * 8, 8, false);
+            // 0 is no key; 1-3 are the rollover-error codes.
+            if let Ok(c) = u8::try_from(c)
+                && c >= 4
+            {
+                codes.push(c);
+            }
+        }
+    }
+    if map.bitmap.present {
+        for i in 0..map.nbits {
+            if extract(report, map.bitmap.off + i, 1, false) == 1
+                && let Ok(c) = u8::try_from(map.bit_base + i)
+                && c >= 4
+            {
+                codes.push(c);
+            }
+        }
+    }
+    Some((mods, codes))
+}
+
+/// A keyboard whose reports are laid out by its report descriptor (not the 8-byte boot form).
+fn run_keyboard_map(ep_fd: r::Fd, kbdin_fd: r::Fd, map: &KbMap) -> Result<(), &'static str> {
+    let mut prev: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 64];
+    loop {
+        match r::read(ep_fd, &mut buf) {
+            Ok(n) if n > 0 => {
+                if let Some((mods, codes)) = map_keys(map, &buf[..n]) {
+                    deliver(kbdin_fd, mods, &codes, &prev);
+                    prev = codes;
+                }
             }
             Ok(_) => {
                 let _ = r::sleep(10);
