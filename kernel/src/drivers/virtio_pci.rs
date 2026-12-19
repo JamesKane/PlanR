@@ -25,6 +25,7 @@ const COMMON_GF: usize = 0x0c;
 const COMMON_STATUS: usize = 0x14;
 const COMMON_Q_SELECT: usize = 0x16;
 const COMMON_Q_SIZE: usize = 0x18;
+const COMMON_Q_MSIX_VECTOR: usize = 0x1a;
 const COMMON_Q_ENABLE: usize = 0x1c;
 const COMMON_Q_NOTIFY_OFF: usize = 0x1e;
 const COMMON_Q_DESC_LO: usize = 0x20;
@@ -366,6 +367,17 @@ impl VirtioPci {
         }
         self.common.write16(COMMON_Q_ENABLE, 1).map_err(|_| "virtio qenable")?;
         Ok(vq)
+    }
+
+    /// Routes queue `qidx`'s interrupt to MSI-X table entry `vector`. False if the device
+    /// refuses (it answers `0xffff`, no vector), in which case the queue stays polled.
+    pub(crate) fn set_queue_vector(&self, qidx: u16, vector: u16) -> bool {
+        if self.common.write16(COMMON_Q_SELECT, qidx).is_err()
+            || self.common.write16(COMMON_Q_MSIX_VECTOR, vector).is_err()
+        {
+            return false;
+        }
+        self.common.read16(COMMON_Q_MSIX_VECTOR).is_ok_and(|v| v == vector)
     }
 
     pub(crate) fn set_driver_ok(&self) -> Result<()> {

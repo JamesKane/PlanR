@@ -1882,11 +1882,21 @@ Fixed:
   teardown), and the `usb-hotplug` CI test plugs a hub with a mouse behind it.
   `usbd` skips hub class devices only because the kernel does that work.
 
+- **virtio-net interrupts.** One MSI-X vector on the RX queue calls
+  `devip::wake_rx`, as `rge` does, so a frame is served at once instead of at
+  `ipkproc`'s 5 ms tick. If the device refuses the vector it stays polled.
+
 Not done:
-- **INTx/GSI for the other drivers.** NVMe, AHCI and virtio-blk complete by
-  polling a status word, and virtio-net and the other pollers likewise.
-  `irq::claim_gsi` still has no callers. Each driver needs its own change and
-  a board to test it on.
+- **Storage completion is still polled (NVMe, AHCI, virtio-blk).** Each waits
+  for its completion by spinning on a status word, up to a timeout, with the
+  device lock held. Waiting on an interrupt instead means sleeping with that lock
+  held, so the lock must become a `QLock`, and every caller that cannot sleep
+  (early boot, a spin lock held above it, shutdown) needs a spinning path that
+  cannot deadlock against a sleeping holder on the same CPU. That is a change to
+  the path under the root file system, and it has only QEMU to test on.
+- **Legacy INTx.** `irq::claim_gsi` has no callers. A device with no MSI would
+  need its pin routed through ACPI `_PRT`; every device we drive has MSI, so none
+  needs it yet.
 - **Consumer-page keys** (volume, media) from a descriptor keyboard.
 
 The oracle test `rc/pipefd` is flaky (seen once failing on amd64, passing on

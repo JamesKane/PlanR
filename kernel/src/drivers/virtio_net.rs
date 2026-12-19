@@ -13,9 +13,11 @@ use regs::MmioSpace as _;
 
 use crate::drivers::virtio_pci::{VirtioPci, Virtqueue};
 use crate::port::devether::{self, NetDevice};
+use crate::port::devip;
 use crate::port::devmgr::{self, AttachCx, DriverBinding, StopCx};
 use crate::port::dma::DmaBuf;
 use crate::port::error::Result;
+use crate::port::irq::{self, IrqGrant};
 use crate::port::lock::SpinLock;
 use crate::port::pci;
 
@@ -96,6 +98,13 @@ impl NetDevice for VirtioNetDev {
 struct VirtioNetBinding {
     unit_name: String,
     dev: Arc<VirtioNetDev>,
+    /// Held so the vector is released when the binding goes.
+    _irq: Option<IrqGrant>,
+}
+
+/// Lock-free MSI-X handler: a frame is waiting, so wake `ipkproc` now rather than at its next tick.
+fn virtio_net_irq(_ctx: usize) {
+    devip::wake_rx();
 }
 
 impl DriverBinding for VirtioNetBinding {
@@ -124,6 +133,19 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
 
     let rx_buf = DmaBuf::alloc(Some(cx.id), RX_SLOTS * RX_SLOT_BYTES)?;
     let tx_buf = DmaBuf::alloc(Some(cx.id), 4096)?;
+    // One MSI-X vector for receive; transmit completes by polling. Without it receive waits for
+    // `ipkproc`'s tick.
+    let irq_grant = match irq::alloc_msi(
+        Some(cx.id),
+        pdev.addr.requester_id(),
+        0,
+        "virtio-net",
+        virtio_net_irq,
+        0,
+    ) {
+        Ok((target, grant)) if pci::enable_msix(&pdev, 0, target).is_ok() && vpci.set_queue_vector(0, 0) => Some(grant),
+        _ => None,
+    };
     vpci.set_driver_ok()?;
 
     // Pre-populate RX ring with device-writable buffers.
@@ -155,7 +177,11 @@ fn attach(cx: &AttachCx) -> Result<Box<dyn DriverBinding>> {
         mac[4],
         mac[5]
     );
-    Ok(Box::new(VirtioNetBinding { unit_name, dev }))
+    Ok(Box::new(VirtioNetBinding {
+        unit_name,
+        dev,
+        _irq: irq_grant,
+    }))
 }
 
 const SPEC: DriverSpec = DriverSpec {
