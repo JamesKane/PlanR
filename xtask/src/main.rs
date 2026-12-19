@@ -1230,7 +1230,7 @@ fn run_net_two_vm_test(built: &[Built], timeout: u64, failed: &mut Vec<String>) 
                 b"ramfs && ip/ipconfig ether /net/ether0 10.10.0.1 255.255.255.0 && ip/ipconfig ether /net/ether0 add fd00::1/64 && echo from-vm-server >/tmp/srvfile && echo vm-^net-ok\r",
             )?;
             srv_vm.wait_for("vm-net-ok", timeout)?;
-            srv_vm.send(b"exportfs -1 -a 'tcp!*!17007' -p planr &\r")?;
+            srv_vm.send(b"exportfs -1 -r / -a 'tcp!*!17007' -p planr &\r")?;
             srv_vm.send(b"cpu -R -1 -a 'tcp!*!17019' -u alice -p planr &\r")?;
             srv_vm.send(b"sleep 0.5 && echo vm-^srv-ready\r")?;
             srv_vm.wait_for("vm-srv-ready", timeout)?;
